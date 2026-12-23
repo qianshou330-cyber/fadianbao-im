@@ -24,6 +24,29 @@ let hasInvalidWebLogin = false;
 
 captureInitialLocation();
 
+export function resolveBrandedInitialHashTarget(navigation: string, origin: string): string | undefined {
+  const cleanOrigin = origin.replace(/\/+$/, '');
+  const msgHashMatch = navigation.match(/^\/?msg\/([^/?#]+)\/(\d+)$/i);
+  if (msgHashMatch) {
+    return `${cleanOrigin}/#msg/${msgHashMatch[1]}/${msgHashMatch[2]}`;
+  }
+  const brandedHashMatch = navigation.match(/^\/?(u|join|joinchat|contact|addlist|call)\/([^/?#]+)$/i);
+  if (brandedHashMatch) {
+    const kind = brandedHashMatch[1].toLowerCase();
+    const val = brandedHashMatch[2];
+    if (kind === 'addlist' || kind === 'call') {
+      return `${cleanOrigin}/#${kind}/${val}`;
+    }
+    const canonicalKind = kind === 'joinchat' ? 'join' : kind;
+    return `https://aiwl2027.com/${canonicalKind}/${val}`;
+  }
+  const phoneHashMatch = navigation.match(/^\/?(\+\d+)$/);
+  if (phoneHashMatch) {
+    return `https://aiwl2027.com/${phoneHashMatch[1]}`;
+  }
+  return undefined;
+}
+
 function captureInitialLocation() {
   const url = new URL(window.location.href);
   const hash = url.hash.slice(1);
@@ -44,28 +67,21 @@ function captureInitialLocation() {
   url.hash = navigation;
   if (hasAuth || parameters.size) window.history.replaceState(window.history.state, '', url);
 
-  const brandedHashMatch = navigation.match(/^\/?(u|join|joinchat|contact)\/([^/?#]+)$/i);
-  const phoneHashMatch = !brandedHashMatch ? navigation.match(/^\/?(\+\d+)$/) : undefined;
-  if (brandedHashMatch) {
-    const kind = brandedHashMatch[1].toLowerCase();
-    const val = brandedHashMatch[2];
+  const pathCandidate = !navigation && url.pathname && url.pathname !== '/'
+    ? url.pathname.replace(/^\/+/, '')
+    : '';
+  const brandedTarget = resolveBrandedInitialHashTarget(navigation || pathCandidate, url.origin);
+  if (brandedTarget) {
     const baseParams = parameters.size ? Object.fromEntries(parameters) : {};
     parsedInitialLocationHash = {
       ...baseParams,
-      tgaddr: `https://aiwl2027.com/${kind}/${val}`,
+      tgaddr: brandedTarget,
     };
     messageHash = undefined;
     url.hash = '';
-    window.history.replaceState(window.history.state, '', url);
-  } else if (phoneHashMatch) {
-    const phoneSeg = phoneHashMatch[1];
-    const baseParams = parameters.size ? Object.fromEntries(parameters) : {};
-    parsedInitialLocationHash = {
-      ...baseParams,
-      tgaddr: `https://aiwl2027.com/${phoneSeg}`,
-    };
-    messageHash = undefined;
-    url.hash = '';
+    if (!navigation && pathCandidate) {
+      url.pathname = '/';
+    }
     window.history.replaceState(window.history.state, '', url);
   } else {
     messageHash = navigation;

@@ -322,7 +322,7 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 		SELECT m.channel_id, m.channel_type, m.from_uid, m.msg_type, m.payload_json, COALESCE(g.protect_content, FALSE)
 		FROM message_audit_logs m
 		LEFT JOIN groups g ON m.channel_type = 2 AND g.group_id = m.channel_id
-		WHERE m.msg_type <> $5
+		WHERE (m.msg_type <> $5 OR m.payload_json LIKE '%"edited_msg_type"%')
 		  AND m.payload_json LIKE $1 ESCAPE '\'
 		  AND (
 			(m.channel_type = 1 AND (m.channel_id LIKE $2 ESCAPE '\' OR m.channel_id LIKE $3 ESCAPE '\' OR m.from_uid = $4))

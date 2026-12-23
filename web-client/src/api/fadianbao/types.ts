@@ -160,9 +160,13 @@ export interface GoDialogSummary {
   is_pinned?: boolean;
   is_archived?: boolean;
   is_muted?: boolean;
+  mute_until?: string | null;
   marked_unread?: boolean;
+  protect_content?: boolean;
   ttl_sec?: number;
   unread_count?: number;
+  unread_mentions_count?: number;
+  unread_reactions_count?: number;
   last_read_outbox_msg_id?: string;
   last_read_outbox_msg_at?: string;
   last_read_outbox_tg_msg_id?: number;
@@ -220,6 +224,7 @@ export interface GoAuditMessage {
   views_count?: number;
   comment_count?: number;
   link_preview_json?: string;
+  reactions?: Record<string, string[]>;
   created_at?: string;
 }
 

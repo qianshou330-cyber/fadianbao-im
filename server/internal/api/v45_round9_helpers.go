@@ -347,17 +347,109 @@ func applyAntiRecallToMessages(msgs []models.AuditMessage, settings models.Syste
 	return msgs
 }
 
-// hydrateAuditMessageMedia dynamically re-signs and hydrates media URLs inside a message payload
-// using the 50k LRU mediaCache so historical media never breaks after 7-day signature rotation or CDN changes.
-func (s *Server) hydrateAuditMessageMedia(ctx context.Context, msg *models.AuditMessage) {
-	if s == nil || msg == nil || msg.PayloadJSON == "" {
+// signLinkPreviewImageInMap re-signs verified server-cached wpt_* webpage_thumb URLs ONLY.
+// Any non-webpage_thumb media reference is stripped to prevent HMAC signing oracles.
+func (s *Server) signLinkPreviewImageInMap(ctx context.Context, lp map[string]any) bool {
+	if s == nil || lp == nil {
+		return false
+	}
+	rawImg, _ := lp["image_url"].(string)
+	rawImg = strings.TrimSpace(rawImg)
+	rawFID, _ := lp["image_file_id"].(string)
+	rawFID = strings.TrimSpace(rawFID)
+	if rawImg == "" && rawFID == "" {
+		return false
+	}
+	fid, _ := extractSignedPathMediaFileID(rawImg)
+	if fid == "" {
+		fid = rawFID
+	}
+	validThumb := false
+	if strings.HasPrefix(fid, "wpt_") {
+		var mf *models.MediaFile
+		if s.mediaCache != nil {
+			if cached, ok := s.mediaCache.Get(fid); ok && cached != nil {
+				mf = cached
+			}
+		}
+		if mf == nil && s.store != nil {
+			if loaded, err := s.store.GetMediaFile(ctx, fid); err == nil && loaded != nil {
+				mf = loaded
+				if s.mediaCache != nil {
+					s.mediaCache.Put(loaded)
+				}
+			}
+		}
+		if mf != nil && strings.EqualFold(mf.Kind, "webpage_thumb") && strings.HasPrefix(mf.FileID, "wpt_") {
+			validThumb = true
+		}
+	}
+	if !validThumb {
+		changed := false
+		if _, exists := lp["image_url"]; exists {
+			delete(lp, "image_url")
+			changed = true
+		}
+		if _, exists := lp["image_file_id"]; exists {
+			delete(lp, "image_file_id")
+			changed = true
+		}
+		return changed
+	}
+	signed := s.SignMediaURLIfLocal("/api/v1/media/" + fid)
+	changed := false
+	if rawImg != signed {
+		lp["image_url"] = signed
+		changed = true
+	}
+	if rawFID != fid {
+		lp["image_file_id"] = fid
+		changed = true
+	}
+	return changed
+}
+
+// hydrateAuditMessageMediaOnly dynamically re-signs and hydrates media URLs and cached link_preview
+// image URLs inside a message payload without triggering per-message reaction queries.
+func (s *Server) hydrateAuditMessageMediaOnly(ctx context.Context, msg *models.AuditMessage) {
+	if s == nil || msg == nil {
 		return
 	}
-	if !strings.Contains(msg.PayloadJSON, "file_id") && !strings.Contains(msg.PayloadJSON, "/api/v1/media/") && !strings.Contains(msg.PayloadJSON, "chat_edit_photo") {
+	hydrateColumnLinkPreview := func() {
+		if strings.TrimSpace(msg.LinkPreviewJSON) == "" {
+			return
+		}
+		if !strings.Contains(msg.LinkPreviewJSON, "/api/v1/media/") &&
+			!strings.Contains(msg.LinkPreviewJSON, "image_url") &&
+			!strings.Contains(msg.LinkPreviewJSON, "image_file_id") {
+			return
+		}
+		var lp map[string]any
+		if err := json.Unmarshal([]byte(msg.LinkPreviewJSON), &lp); err == nil && lp != nil {
+			if s.signLinkPreviewImageInMap(ctx, lp) {
+				if raw, mErr := json.Marshal(lp); mErr == nil {
+					msg.LinkPreviewJSON = string(raw)
+				}
+			}
+		}
+	}
+	if msg.PayloadJSON == "" {
+		hydrateColumnLinkPreview()
+		return
+	}
+	if !strings.Contains(msg.PayloadJSON, "file_id") &&
+		!strings.Contains(msg.PayloadJSON, "/api/v1/media/") &&
+		!strings.Contains(msg.PayloadJSON, "chat_edit_photo") &&
+		!strings.Contains(msg.PayloadJSON, "link_preview") &&
+		!strings.Contains(msg.PayloadJSON, "no_webpage") &&
+		!strings.Contains(msg.PayloadJSON, "edited_msg_type") &&
+		!strings.Contains(msg.PayloadJSON, "ttl_read") {
+		hydrateColumnLinkPreview()
 		return
 	}
 	var pm map[string]any
 	if err := json.Unmarshal([]byte(msg.PayloadJSON), &pm); err != nil || pm == nil {
+		hydrateColumnLinkPreview()
 		return
 	}
 	lookupMF := func(fileID string) *models.MediaFile {
@@ -379,6 +471,49 @@ func (s *Server) hydrateAuditMessageMedia(ctx context.Context, msg *models.Audit
 	}
 
 	changed := false
+	if ttlRead, _ := pm["ttl_read"].(bool); ttlRead {
+		for _, k := range []string{
+			"transcription", "url", "thumb_url", "thumb_path", "media_url",
+			"preview_url", "display_url", "poster_url",
+			"file_id", "media_file_id", "thumb_file_id", "video_file_id", "thumb_data_uri",
+		} {
+			if _, exists := pm[k]; exists {
+				delete(pm, k)
+				changed = true
+			}
+		}
+		if changed {
+			if raw, err := json.Marshal(pm); err == nil {
+				msg.PayloadJSON = string(raw)
+			}
+		}
+		return
+	}
+	noWebpage, _ := pm["no_webpage"].(bool)
+	_, hasEditedMsgType := pm["edited_msg_type"]
+	if noWebpage || hasEditedMsgType {
+		msg.LinkPreviewJSON = ""
+		if _, hasLP := pm["link_preview"]; hasLP {
+			delete(pm, "link_preview")
+			changed = true
+		}
+	} else {
+		// Sign cached verified wpt_* URL inside payload.link_preview
+		if lpMap, ok := pm["link_preview"].(map[string]any); ok && lpMap != nil {
+			if s.signLinkPreviewImageInMap(ctx, lpMap) {
+				changed = true
+			}
+			if msg.IsEdited {
+				if raw, mErr := json.Marshal(lpMap); mErr == nil {
+					msg.LinkPreviewJSON = string(raw)
+				}
+			} else {
+				hydrateColumnLinkPreview()
+			}
+		} else {
+			hydrateColumnLinkPreview()
+		}
+	}
 	// P1-4: Hydrate and sign MsgTypeService chat_edit_photo avatar_url & video_file_id -> avatar_video_url / is_video.
 	if svcAct, _ := pm["service_action"].(string); svcAct == "chat_edit_photo" {
 		if avURL, _ := pm["avatar_url"].(string); strings.TrimSpace(avURL) != "" {
@@ -469,10 +604,71 @@ func (s *Server) hydrateAuditMessageMedia(ctx context.Context, msg *models.Audit
 	}
 }
 
+// backfillAuditMessagesReactions populates AuditMessage.Reactions in a single batched store query (P0-WEB-1).
+func (s *Server) backfillAuditMessagesReactions(ctx context.Context, msgs []models.AuditMessage) {
+	if s == nil || s.store == nil || len(msgs) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(msgs))
+	for i := range msgs {
+		if msgs[i].MessageID != "" {
+			ids = append(ids, msgs[i].MessageID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	rxMap, err := s.store.GetReactionsForMessages(ctx, ids)
+	if err != nil || len(rxMap) == 0 {
+		return
+	}
+	for i := range msgs {
+		if r := rxMap[msgs[i].MessageID]; len(r) > 0 {
+			msgs[i].Reactions = r
+		}
+	}
+}
+
+// backfillAuditMessagePtrsReactions populates Reactions on a slice of *AuditMessage pointers in one batch.
+func (s *Server) backfillAuditMessagePtrsReactions(ctx context.Context, ptrs []*models.AuditMessage) {
+	if s == nil || s.store == nil || len(ptrs) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(ptrs))
+	for _, m := range ptrs {
+		if m != nil && m.MessageID != "" {
+			ids = append(ids, m.MessageID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	rxMap, err := s.store.GetReactionsForMessages(ctx, ids)
+	if err != nil || len(rxMap) == 0 {
+		return
+	}
+	for _, m := range ptrs {
+		if m != nil {
+			if r := rxMap[m.MessageID]; len(r) > 0 {
+				m.Reactions = r
+			}
+		}
+	}
+}
+
+// hydrateAuditMessageMedia hydrates media URLs, signs link_preview images, and backfills Reactions on a single message.
+func (s *Server) hydrateAuditMessageMedia(ctx context.Context, msg *models.AuditMessage) {
+	s.hydrateAuditMessageMediaOnly(ctx, msg)
+	if msg != nil && msg.MessageID != "" && msg.Reactions == nil && s.store != nil {
+		s.backfillAuditMessagePtrsReactions(ctx, []*models.AuditMessage{msg})
+	}
+}
+
 func (s *Server) hydrateAuditMessagesMedia(ctx context.Context, msgs []models.AuditMessage) {
 	for i := range msgs {
-		s.hydrateAuditMessageMedia(ctx, &msgs[i])
+		s.hydrateAuditMessageMediaOnly(ctx, &msgs[i])
 	}
+	s.backfillAuditMessagesReactions(ctx, msgs)
 }
 
 // resolveEffectiveAutoDeleteTTL determines the active auto-delete TTL (seconds) for a chat,
@@ -531,6 +727,7 @@ type apiBannedRights struct {
 	SendStickers    bool `json:"send_stickers,omitempty"`
 	SendGifs        bool `json:"send_gifs,omitempty"`
 	SendPolls       bool `json:"send_polls,omitempty"`
+	EmbedLinks      bool `json:"embed_links,omitempty"`
 	SendPhotos      bool `json:"send_photos,omitempty"`
 	SendVideos      bool `json:"send_videos,omitempty"`
 	SendRoundvideos bool `json:"send_roundvideos,omitempty"`
@@ -560,7 +757,7 @@ func decodeAPIBannedRights(raw string, isMuted bool, until *time.Time) (apiBanne
 		br.SendMessages = true
 	}
 	hasAny := br.ViewMessages || br.SendMessages || br.SendMedia || br.SendStickers ||
-		br.SendGifs || br.SendPolls || br.SendPhotos || br.SendVideos ||
+		br.SendGifs || br.SendPolls || br.EmbedLinks || br.SendPhotos || br.SendVideos ||
 		br.SendRoundvideos || br.SendAudios || br.SendVoices || br.SendDocs || br.SendPlain
 	return br, hasAny
 }
@@ -652,6 +849,39 @@ func (s *Server) checkGroupSendRestrictionsEx(ctx context.Context, claims *Claim
 	if g.SlowModeSec > 0 && recordSlowMode {
 		if ok, remain := s.CheckAndRecordSlowMode(g.GroupID, claims.UID, g.SlowModeSec); !ok {
 			return http.StatusTooManyRequests, fmt.Sprintf("群组慢速模式开启中，请 %d 秒后再发送", remain)
+		}
+	}
+	return 0, ""
+}
+
+// checkGroupStructuredMediaAndLinksAllowed enforces group SendMedia (for location/contact)
+// and EmbedLinks (for link previews / URLs) for non-admin members.
+func (s *Server) checkGroupStructuredMediaAndLinksAllowed(ctx context.Context, claims *Claims, g *models.Group, isLocationOrContact, hasLink bool) (int, string) {
+	if g == nil || claims == nil || (!isLocationOrContact && !hasLink) {
+		return 0, ""
+	}
+	if models.IsAdminRole(claims.Role) || g.OwnerUID == claims.UID || s.store.IsGroupAdminOrOwner(ctx, g.GroupID, claims.UID) {
+		return 0, ""
+	}
+	checkBR := func(br apiBannedRights) (int, string) {
+		if isLocationOrContact && br.SendMedia {
+			return http.StatusForbidden, "该群组禁止发送媒体消息"
+		}
+		if hasLink && br.EmbedLinks {
+			return http.StatusForbidden, "该群组禁止发送链接预览"
+		}
+		return 0, ""
+	}
+	if defBR, ok := decodeAPIBannedRights(g.DefaultBannedRightsJSON, g.IsMutedAll, nil); ok {
+		if code, msg := checkBR(defBR); code != 0 {
+			return code, msg
+		}
+	}
+	if info, err := s.store.GetGroupMemberInfo(ctx, g.GroupID, claims.UID); err == nil && info != nil {
+		if mbr, ok := decodeAPIBannedRights(info.BannedRightsJSON, info.IsMuted, info.BannedUntil); ok {
+			if code, msg := checkBR(mbr); code != 0 {
+				return code, msg
+			}
 		}
 	}
 	return 0, ""

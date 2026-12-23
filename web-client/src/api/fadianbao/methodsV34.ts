@@ -87,7 +87,7 @@ function mapGoPrivacyRuleToApi(raw: any): ApiPrivacySettings {
   };
 }
 
-function mapSearchTypeToMediaFilter(searchType?: string): string {
+export function mapSearchTypeToMediaFilter(searchType?: string): string {
   switch (searchType) {
     case 'media': return 'media';
     case 'photos':
@@ -101,6 +101,10 @@ function mapSearchTypeToMediaFilter(searchType?: string): string {
     case 'audio': return 'audio';
     case 'voice': return 'voice';
     case 'round': return 'round';
+    case 'gif':
+    case 'gifs': return 'gif';
+    case 'polls':
+    case 'poll': return 'polls';
     default: return '';
   }
 }
@@ -584,6 +588,7 @@ export async function dispatchFdbV34Method(
       const n = res?.notifications || {};
       const mapScope = (sc: any) => ({
         isSilent: Boolean(sc?.silent),
+        hasSound: !Boolean(sc?.silent),
         shouldShowPreviews: sc?.show_previews !== false,
         mutedUntil: Number(sc?.mute_until || 0),
       });
@@ -982,7 +987,10 @@ export async function dispatchFdbV34Method(
       if (res?.invite_slug) {
         const g = fdbClient.groupsById.get(groupId);
         if (g) g.invite_slug = res.invite_slug;
-        const link = `${typeof window !== 'undefined' ? window.location.origin : ''}/#join/${res.invite_slug}`;
+        const origin = (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location?.origin || ''))
+          ? window.location.origin.replace(/\/+$/, '')
+          : 'https://aiwl2027.com';
+        const link = `${origin}/join/${res.invite_slug}`;
         fdbClient.emit({ '@type': 'updateChatFullInfo', id: p.chat.id, fullInfo: { inviteLink: link } });
       }
       return { handled: true, value: true };
@@ -1066,6 +1074,10 @@ export async function dispatchFdbV34Method(
     }
 
     case 'setDiscussionGroup': {
+      if (!fdbFeatureFlags.isAllowed('allow_channel_comments')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用频道评论区功能', isSlowMode: false } });
+        return { handled: true, value: false };
+      }
       const channelGroupId = tgIdToGoGroupId(p?.channel?.id);
       const linkedGroupId = p?.chat?.id ? (tgIdToGoGroupId(p.chat.id) || '') : '';
       if (channelGroupId) {

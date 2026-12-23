@@ -43,6 +43,7 @@ interface FlagMeta {
   category: CategoryId;
   dangerWhenOn?: boolean;
   defaultBadge?: string;
+  globalNonBypass?: boolean;
 }
 
 const VOICE_CALL_POLICY_OPTIONS: {
@@ -121,7 +122,7 @@ function resolveAntiRecallMode(settings?: SystemSettings | null): AntiRecallMode
 }
 
 const FLAG_CATALOG: FlagMeta[] = [
-  // 1. Media & Input (15)
+  // 1. Media & Input (18)
   { key: 'allow_send_image', label: '发送图片与相册', desc: '关闭后隐藏附件与拖拽图片上传，全端与后端拒绝图片消息', category: 'media' },
   { key: 'allow_send_original_image', label: '原图无损发送', desc: '关闭后禁止以原图文件形式发送图片，仅保留标准压缩图', category: 'media' },
   { key: 'allow_send_file', label: '发送文档与文件', desc: '关闭后隐藏文件发送按钮，后端拦截文档类上传与投递', category: 'media' },
@@ -132,9 +133,30 @@ const FLAG_CATALOG: FlagMeta[] = [
     desc: '默认关闭，全局生效不豁免（含管理员）；开启后调用 AI 转写语音与圆形短视频消息内容',
     category: 'media',
     defaultBadge: '默认全局关闭',
+    globalNonBypass: true,
   },
   { key: 'allow_send_video', label: '发送视频消息', desc: '关闭后禁止上传与发送常规视频文件消息（圆形短视频由下方开关独立管控）', category: 'media' },
   { key: 'allow_video_notes', label: '圆形短视频消息', desc: '独立管控圆形即时短视频消息录制与投递，关闭后不影响常规视频发送', category: 'media' },
+  {
+    key: 'allow_location_share',
+    label: '发送位置与实时定位',
+    desc: '默认关闭；开启后允许发送静态位置、实时定位与地点商户卡片，关闭后隐藏位置发送入口并由后端拦截位置消息',
+    category: 'media',
+    defaultBadge: '默认关闭',
+  },
+  {
+    key: 'allow_contact_share',
+    label: '发送联系人名片',
+    desc: '默认关闭；开启后允许在会话中分享联系人名片卡片，关闭后隐藏名片发送入口并拦截名片消息，防止私下扩散联系方式',
+    category: 'media',
+    defaultBadge: '默认关闭',
+  },
+  {
+    key: 'allow_cloud_drafts',
+    label: '云端草稿跨端同步',
+    desc: '默认开启；自动在 Web / Windows / Android / iOS 多设备间同步未发送的会话草稿，关闭后仅本地保留并拦截云端草稿读写',
+    category: 'media',
+  },
   { key: 'allow_message_effects', label: '消息全屏动画特效', desc: '控制 6 种全屏发送动画特效（❤️🔥🎉👍👎💩），关闭后隐藏特效面板并拦截发送', category: 'media' },
   { key: 'allow_scheduled_messages', label: '定时发送消息', desc: '控制创建与定时投递消息，关闭后隐藏定时发送入口并拦截服务端定时排期', category: 'media' },
   { key: 'allow_stickers_and_gif', label: '动态贴纸与表情包', desc: '关闭后隐藏贴纸/表情面板入口并拦截贴纸发送', category: 'media' },
@@ -151,6 +173,7 @@ const FLAG_CATALOG: FlagMeta[] = [
     desc: '支持三档精准策略（仅管理员可呼叫普通用户提醒上线 / 全员关闭 / 全员开放），切换后实时热生效至全四端',
     category: 'calls',
     defaultBadge: '三档权限策略',
+    globalNonBypass: true,
   },
   {
     key: 'allow_video_call',
@@ -158,13 +181,15 @@ const FLAG_CATALOG: FlagMeta[] = [
     desc: '默认全局隐藏，含管理员；开启后四端实时生效，关闭后全端隐藏视频通话入口并拦截呼叫信令',
     category: 'calls',
     defaultBadge: '默认全局隐藏',
+    globalNonBypass: true,
   },
   {
     key: 'allow_group_call',
     label: '多人语音/视频群通话',
-    desc: '四端互通 Go Pion SFU 多人音视频群通话（默认关闭，验收后可一键开启；单房上限 30 语音 / 9 视频屏享）',
+    desc: '四端互通 Go Pion SFU 多人音视频群通话（默认关闭，全局生效不豁免含管理员；验收后可一键开启，单房上限 30 语音 / 9 视频屏享）',
     category: 'calls',
     defaultBadge: '默认全局隐藏',
+    globalNonBypass: true,
   },
   {
     key: 'allow_screen_share',
@@ -183,7 +208,7 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_read_receipts', label: '消息已读回执与已读名单', desc: '关闭后不再上报双勾已读状态与群消息已读人员列表', category: 'calls' },
   { key: 'allow_reactions', label: '消息快捷表情回应', desc: '关闭后隐藏消息气泡上的表情回应栏并禁止点赞回应', category: 'calls' },
 
-  // 3. Social, Groups & Anti-Poaching (14)
+  // 3. Social, Groups & Anti-Poaching (15)
   {
     key: 'allow_mini_apps',
     label: '小程序生态总开关',
@@ -196,6 +221,12 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_group_invite_link', label: '普通成员查看/分享群邀请链接', desc: '关闭后普通成员无法导出或转发群组邀请链接，防私下拉人进群', category: 'social' },
   { key: 'allow_create_group', label: '创建普通群组', desc: '关闭后隐藏新建群聊入口，全端与后端禁止建群', category: 'social' },
   { key: 'allow_create_channel', label: '创建广播频道', desc: '关闭后隐藏新建频道入口，普通用户无法建频道', category: 'social' },
+  {
+    key: 'allow_channel_comments',
+    label: '广播频道评论区与讨论组',
+    desc: '默认开启；允许广播频道关联讨论组并开放帖子评论区互动，关闭后隐藏频道评论入口并拦截讨论组绑定与评论拉取',
+    category: 'social',
+  },
   { key: 'allow_create_poll', label: '群内发起投票', desc: '关闭后隐藏附件菜单中的发起投票入口并拦截投票创建', category: 'social' },
   { key: 'allow_forum_topics', label: '论坛模式与多话题分区', desc: '关闭后禁止新建论坛群或新增讨论话题', category: 'social' },
   { key: 'allow_group_join_requests', label: '入群审核申请队列', desc: '关闭后禁止群主开启加群需审批功能与待审入群申请', category: 'social' },
@@ -216,7 +247,7 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_saved_messages', label: '个人收藏夹（自聊存储）', desc: '关闭后禁用「收藏夹 (Saved Messages)」自聊消息存储', category: 'profile' },
   { key: 'allow_global_search', label: '全局搜索消息与公开对象', desc: '关闭后禁止全局检索用户、公开群组与跨会话历史消息', category: 'profile' },
 
-  // 5. Security & Compliance (11)
+  // 5. Security & Compliance (12)
   { key: 'allow_message_edit', label: '编辑已发送消息', desc: '关闭后隐藏消息右键「编辑」按钮，消息发出后不可修改', category: 'security' },
   {
     key: 'allow_message_recall',
@@ -240,6 +271,14 @@ const FLAG_CATALOG: FlagMeta[] = [
     desc: '控制桌面/网页扫码登录授权，关闭后隐藏跨设备扫码登录入口并拒绝扫码 Token 签发',
     category: 'security',
   },
+  {
+    key: 'allow_custom_proxy',
+    label: '自定义代理与 MTProxy 接入',
+    desc: '默认关闭，全局生效不豁免（含管理员）；开启后允许客户端手动配置 SOCKS5/HTTP/MTProxy 代理，关闭后隐藏代理入口并锁定私有受控路由',
+    category: 'security',
+    defaultBadge: '默认全局关闭',
+    globalNonBypass: true,
+  },
   { key: 'allow_auto_delete', label: '阅后即焚定时自动清理', desc: '关闭后禁止设置会话定时自毁策略', category: 'security' },
   { key: 'allow_user_reports', label: '用户违规举报入口', desc: '关闭后禁止普通用户提交消息/群组举报，后端返回 403', category: 'security' },
   { key: 'allow_user_register', label: '登录页开放「注册新号」', desc: '关闭后客户端与网页登录页立即隐藏注册入口，后端拒绝自助注册', category: 'security' },
@@ -255,11 +294,11 @@ const CATEGORIES: {
   subtitle: string;
   icon: React.ReactNode;
 }[] = [
-  { id: 'media', title: '媒体、协作与输入控制', subtitle: '图片、原图、文件、AI 语音转文字、圆形短视频、动画特效、定时消息、贴纸、GIF、待办、快捷回复与翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400" /> },
+  { id: 'media', title: '媒体、协作与输入控制', subtitle: '图片、原图、文件、位置/名片、云草稿、AI 语音转文字、圆形短视频、动画特效、定时消息、贴纸、GIF、待办、快捷回复与翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400" /> },
   { id: 'calls', title: '音视频通话、互动与实时状态', subtitle: '1v1 语音三档策略、视频/SFU 群通话、屏幕共享、趣味骰子游戏、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400" /> },
-  { id: 'social', title: '小程序生态、社交与群防挖人', subtitle: '小程序总开关、加好友、陌生人私聊、群成员可见性、群邀请链接、建群/频道与动态', icon: <Users className="w-4 h-4 text-emerald-400" /> },
+  { id: 'social', title: '小程序生态、社交与群防挖人', subtitle: '小程序总开关、加好友、陌生人私聊、群成员可见性、群邀请链接、建群/频道、频道评论区与动态', icon: <Users className="w-4 h-4 text-emerald-400" /> },
   { id: 'profile', title: '个人资料、个性化与留痕审计', subtitle: '改昵称、动态视频头像、聊天分组、自定义主题壁纸、置顶消息、清空历史、收藏夹与全局搜索', icon: <UserCog className="w-4 h-4 text-cyan-400" /> },
-  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、防撤回、转发、媒体下载、截屏提醒、扫码登录、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400" /> },
+  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、防撤回、转发、媒体下载、截屏提醒、扫码登录、自定义代理、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400" /> },
 ];
 
 interface PendingPresetConfirm {
@@ -652,8 +691,8 @@ export default function FeatureFlagsPage({
 
   const applyPresetAllOn = () => {
     if (isBusy) return;
-    // Defaults: allow_voice_transcription=false, allow_voice_call/allow_video_call/allow_group_call=false,
-    // other 9 Round-26 flags=true, allow_message_recall=true, global_protect_content=false.
+    // Defaults (64 boolean + 2 policies = 66 keys): global non-bypass calls/transcription/custom-proxy=false,
+    // location/contact=false, cloud_drafts/channel_comments=true, allow_message_recall=true, global_protect_content=false.
     const allOn: FeatureFlags = {
       ...DEFAULT_FEATURE_FLAGS,
       allow_add_contact: true,
@@ -671,6 +710,11 @@ export default function FeatureFlagsPage({
       allow_chat_folders: true,
       allow_chat_themes: true,
       allow_qr_login: true,
+      allow_location_share: false,
+      allow_contact_share: false,
+      allow_custom_proxy: false,
+      allow_cloud_drafts: true,
+      allow_channel_comments: true,
       allow_message_recall: true,
       global_protect_content: false,
       enable_screenshot_notify: true,
@@ -678,7 +722,7 @@ export default function FeatureFlagsPage({
     const changes = buildDiffItems(allOn, 'admin_to_member', 'hide_member_revoke', true);
     setPendingConfirm({
       title: '确认应用「恢复标准默认」预设',
-      description: `将全站 ${FLAG_CATALOG.length} 项功能开关恢复为标准运营默认配置（保留管理员呼叫与默认防撤回保护；AI 语音转文字与视频/群通话保持默认关闭），变更立即生效。`,
+      description: `将全站 ${FLAG_CATALOG.length} 项功能开关恢复为标准运营默认配置（保留管理员呼叫与默认防撤回保护；AI 语音转文字、视频/群通话、位置/名片分享与自定义代理保持默认关闭，云端草稿与频道评论保持默认开启），变更立即生效。`,
       confirmText: '确认恢复标准默认',
       danger: false,
       keyTag: 'preset_all',
@@ -710,6 +754,11 @@ export default function FeatureFlagsPage({
       allow_voice_call: false,
       allow_video_call: false,
       allow_group_call: false,
+      allow_location_share: false,
+      allow_contact_share: false,
+      allow_custom_proxy: false,
+      allow_cloud_drafts: true,
+      allow_channel_comments: true,
       allow_message_recall: true,
       global_protect_content: false,
       enable_screenshot_notify: true,
@@ -717,7 +766,7 @@ export default function FeatureFlagsPage({
     const changes = buildDiffItems(antiPoach, 'admin_to_member', 'hide_member_revoke', true);
     setPendingConfirm({
       title: '确认切换「商业防挖人运营模式」',
-      description: '将统一关闭普通成员加好友、陌生人私聊、查看群成员、分享群邀请链接、建群/频道、改资料/动态视频头像及全局搜索等防挖人相关开关。',
+      description: '将统一关闭普通成员加好友、陌生人私聊、查看群成员、分享群邀请链接、发送位置/联系人名片、建群/频道、改资料/动态视频头像、自定义代理及全局搜索等防挖人相关开关（保留云端草稿与频道评论区）。',
       confirmText: '确认应用防挖人模式',
       danger: false,
       keyTag: 'preset_antipoach',
@@ -743,6 +792,11 @@ export default function FeatureFlagsPage({
       allow_video_call: false,
       allow_group_call: false,
       allow_screen_share: false,
+      allow_location_share: false,
+      allow_contact_share: false,
+      allow_custom_proxy: false,
+      allow_cloud_drafts: false,
+      allow_channel_comments: false,
       allow_add_contact: false,
       allow_stranger_dm: false,
       allow_view_group_members: false,
@@ -766,7 +820,7 @@ export default function FeatureFlagsPage({
     const changes = buildDiffItems(strict, 'disabled', 'hide_member_revoke', true);
     setPendingConfirm({
       title: '确认切换「一键高安全防泄密模式」',
-      description: '高危全局管控 preset：将立即开启全站防转发/防截屏/零本地缓存，并关闭转发、下载、通话、小程序、扫码登录、AI 转文字、注册、多账号与防挖人相关能力！',
+      description: '高危全局管控 preset：将立即开启全站防转发/防截屏/零本地缓存，并关闭转发、下载、通话、位置/名片、云端草稿、频道评论、自定义代理、小程序、扫码登录、AI 转文字、注册、多账号与防挖人相关能力！',
       confirmText: '确认开启高安全防泄密',
       danger: true,
       keyTag: 'preset_strict',
@@ -901,7 +955,7 @@ export default function FeatureFlagsPage({
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                开启时，关闭下方任意功能仅限制普通用户，管理员与超级管理员仍可正常使用；关闭后管理员客户端也同步受限。
+                开启时，关闭下方任意功能仅限制普通用户，管理员与超级管理员仍可正常使用（语音/视频/群通话、AI 转文字与自定义代理等全局开关除外）；关闭后管理员客户端也同步受限。
               </p>
             </div>
           </div>
@@ -946,7 +1000,7 @@ export default function FeatureFlagsPage({
         </div>
       </div>
 
-      {/* Categorized 59 Toggle Cards across 5 Groups */}
+      {/* Categorized 64 Toggle Cards across 5 Groups */}
       <div className="space-y-6">
         {filteredByCategory.map((group) => (
           <section key={group.id} className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
@@ -996,6 +1050,11 @@ export default function FeatureFlagsPage({
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-500/20 text-indigo-300 border border-indigo-500/35">
                               {VOICE_CALL_POLICY_OPTIONS.find((o) => o.value === voiceCallPolicy)?.shortLabel || voiceCallPolicy}
                             </span>
+                            {item.globalNonBypass && (
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/35 shrink-0">
+                                全局不豁免
+                              </span>
+                            )}
                           </div>
                           <code className="text-[11px] text-slate-500 block mt-0.5">voice_call_policy</code>
                         </div>
@@ -1130,6 +1189,11 @@ export default function FeatureFlagsPage({
                           {item.defaultBadge && (
                             <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
                               {item.defaultBadge}
+                            </span>
+                          )}
+                          {item.globalNonBypass && (
+                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/35 shrink-0">
+                              全局不豁免
                             </span>
                           )}
                         </div>

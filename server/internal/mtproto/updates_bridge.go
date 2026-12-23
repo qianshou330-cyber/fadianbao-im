@@ -1313,10 +1313,12 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			return
 		}
 		var tp struct {
-			Action string `json:"action"`
+			Action   string `json:"action"`
+			TopMsgID int    `json:"top_msg_id"`
+			Emoji    string `json:"emoji"`
 		}
 		_ = json.Unmarshal(evt.Payload, &tp)
-		act := decodeTypingActionClass(tp.Action)
+		act := decodeTypingActionClassR27(tp.Action, tp.Emoji)
 		fromID := g.idMap.UserID(ctx, g.store, fromUID)
 		settings, _ := g.store.GetSettings(ctx)
 		g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
@@ -1331,21 +1333,29 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			}
 			if evt.ChannelType == models.ChannelTypeGroup {
 				gid := g.idMap.GroupID(sessCtx, g.store, evt.ChannelID)
+				upd := &tg.UpdateChannelUserTyping{
+					ChannelID: gid,
+					FromID:    &tg.PeerUser{UserID: fromID},
+					Action:    act,
+				}
+				if tp.TopMsgID > 0 {
+					upd.SetTopMsgID(tp.TopMsgID)
+				}
 				return &tg.UpdateShort{
-					Update: &tg.UpdateChannelUserTyping{
-						ChannelID: gid,
-						FromID:    &tg.PeerUser{UserID: fromID},
-						Action:    act,
-					},
-					Date: int(time.Now().Unix()),
+					Update: upd,
+					Date:   int(time.Now().Unix()),
 				}
 			}
+			upd := &tg.UpdateUserTyping{
+				UserID: fromID,
+				Action: act,
+			}
+			if tp.TopMsgID > 0 {
+				upd.SetTopMsgID(tp.TopMsgID)
+			}
 			return &tg.UpdateShort{
-				Update: &tg.UpdateUserTyping{
-					UserID: fromID,
-					Action: act,
-				},
-				Date: int(time.Now().Unix()),
+				Update: upd,
+				Date:   int(time.Now().Unix()),
 			}
 		})
 
@@ -2115,4 +2125,63 @@ func (g *Gateway) sendServiceNotification(ctx context.Context, targetUID, title,
 		}
 	})
 }
+
+func encodeTypingActionNameR27(act tg.SendMessageActionClass) (name string, emoji string) {
+	switch v := act.(type) {
+	case *tg.SendMessageCancelAction:
+		return "cancel", ""
+	case *tg.SendMessageRecordAudioAction:
+		return "recordAudio", ""
+	case *tg.SendMessageUploadAudioAction:
+		return "uploadAudio", ""
+	case *tg.SendMessageRecordVideoAction:
+		return "recordVideo", ""
+	case *tg.SendMessageUploadVideoAction:
+		return "uploadVideo", ""
+	case *tg.SendMessageUploadPhotoAction:
+		return "uploadPhoto", ""
+	case *tg.SendMessageUploadDocumentAction:
+		return "uploadFile", ""
+	case *tg.SendMessageRecordRoundAction:
+		return "recordRound", ""
+	case *tg.SendMessageUploadRoundAction:
+		return "uploadRound", ""
+	case *tg.SendMessageChooseStickerAction:
+		return "chooseSticker", ""
+	case *tg.SendMessageGeoLocationAction:
+		return "geoLocation", ""
+	case *tg.SendMessageChooseContactAction:
+		return "chooseContact", ""
+	case *tg.SendMessageGamePlayAction:
+		return "gamePlay", ""
+	case *tg.SpeakingInGroupCallAction:
+		return "speakingInGroupCall", ""
+	case *tg.SendMessageEmojiInteraction:
+		return "emojiInteraction", v.Emoticon
+	case *tg.SendMessageEmojiInteractionSeen:
+		return "emojiInteractionSeen", v.Emoticon
+	default:
+		return encodeTypingActionName(act), ""
+	}
+}
+
+func decodeTypingActionClassR27(name, emoji string) tg.SendMessageActionClass {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "uploadfile", "upload_file", "uploaddocument", "upload_document":
+		return &tg.SendMessageUploadDocumentAction{}
+	case "choosecontact", "choose_contact":
+		return &tg.SendMessageChooseContactAction{}
+	case "gameplay", "game_play":
+		return &tg.SendMessageGamePlayAction{}
+	case "speakingingroupcall", "speaking_in_group_call":
+		return &tg.SpeakingInGroupCallAction{}
+	case "emojiinteraction", "emoji_interaction":
+		return &tg.SendMessageEmojiInteraction{Emoticon: emoji}
+	case "emojiinteractionseen", "emoji_interaction_seen":
+		return &tg.SendMessageEmojiInteractionSeen{Emoticon: emoji}
+	default:
+		return decodeTypingActionClass(name)
+	}
+}
+
 

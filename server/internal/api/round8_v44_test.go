@@ -576,7 +576,9 @@ func TestRound8MiniAppZipSecurityUploadAndRollback(t *testing.T) {
 	}
 	var launchData map[string]any
 	_ = json.Unmarshal(launchRec.Body.Bytes(), &launchData)
-	if launchData["url"] != wantV1URL || launchData["fallback_url"] != wantV1URL ||
+	launchURLStr, _ := launchData["url"].(string)
+	tgWebAppDataStr, _ := launchData["tg_web_app_data"].(string)
+	if !strings.HasPrefix(launchURLStr, wantV1URL+"#tgWebAppData=") || tgWebAppDataStr == "" || launchData["fallback_url"] != wantV1URL ||
 		launchData["route_mode"] != "cdn_first" || launchData["hosting_mode"] != "oss_static" ||
 		int(launchData["current_pkg_version"].(float64)) != 1 {
 		t.Fatalf("unexpected launch metadata: %+v", launchData)

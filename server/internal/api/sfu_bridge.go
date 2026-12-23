@@ -108,6 +108,11 @@ func (s *Server) handleGroupCallSFUJoin(w http.ResponseWriter, r *http.Request) 
 	if req.HasPresentation && !s.requireFeature(w, r, "allow_screen_share") {
 		return
 	}
+	allowVideo := s.checkFeature(r.Context(), claims, "allow_video_call")
+	allowScreen := s.checkFeature(r.Context(), claims, "allow_screen_share")
+	if !allowVideo && !req.HasPresentation {
+		hasVideo = false
+	}
 
 	var gc *models.GroupCall
 	var err error
@@ -139,13 +144,15 @@ func (s *Server) handleGroupCallSFUJoin(w http.ResponseWriter, r *http.Request) 
 	})
 	muted := req.Muted || req.IsMuted
 	joinResp, err := client.JoinSDPPeer(r.Context(), gc.CallID, sfu.JoinSDPPeerRequest{
-		PeerID:          claims.UID,
-		UserID:          claims.UID,
-		Muted:           muted,
-		HasVideo:        hasVideo,
-		HasPresentation: req.HasPresentation,
-		SDP:             sdpOffer,
-		Type:            "offer",
+		PeerID:               claims.UID,
+		UserID:               claims.UID,
+		Muted:                muted,
+		HasVideo:             hasVideo,
+		HasPresentation:      req.HasPresentation,
+		DisallowVideo:        !allowVideo,
+		DisallowPresentation: !allowScreen,
+		SDP:                  sdpOffer,
+		Type:                 "offer",
 	})
 	if err != nil {
 		writeSFUError(w, err)
@@ -155,7 +162,11 @@ func (s *Server) handleGroupCallSFUJoin(w http.ResponseWriter, r *http.Request) 
 	updated, err := s.store.JoinGroupCall(r.Context(), gc.CallID, claims.UID, muted, hasVideo)
 	if err == nil && updated != nil {
 		gc = updated
-		s.broadcastGroupCallEvent(r.Context(), "group_call.updated", updated)
+		s.persistSFUParticipantMeta(r.Context(), gc, claims.UID, muted, hasVideo, req.HasPresentation, joinResp.Participant)
+		if refreshed, rErr := s.store.GetGroupCall(r.Context(), gc.CallID); rErr == nil && refreshed != nil {
+			gc = refreshed
+		}
+		s.broadcastGroupCallEvent(r.Context(), "group_call.updated", gc)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sfu_enabled":         true,
@@ -167,9 +178,79 @@ func (s *Server) handleGroupCallSFUJoin(w http.ResponseWriter, r *http.Request) 
 		"sdp":                 joinResp.SDP,
 		"type":                "answer",
 		"needs_renegotiation": joinResp.NeedsRenegotiation,
+		"participant":         joinResp.Participant,
 		"participants":        joinResp.Participants,
-		"call":                gc,
+		"stream_ids": map[string]string{
+			"audio":        "fdb-u-" + claims.UID + "-aud",
+			"video":        "fdb-u-" + claims.UID + "-cam",
+			"presentation": "fdb-u-" + claims.UID + "-scr",
+		},
+		"call": gc,
 	})
+}
+
+func (s *Server) persistSFUParticipantMeta(ctx context.Context, gc *models.GroupCall, uid string, muted, hasVideo, hasPresentation bool, ps sfu.ParticipantState) {
+	if gc == nil || strings.TrimSpace(uid) == "" {
+		return
+	}
+	var existing models.GroupCallParticipant
+	found := false
+	for _, p := range gc.Participants {
+		if p.UID == uid {
+			existing = p
+			found = true
+			break
+		}
+	}
+	if !found {
+		existing = models.GroupCallParticipant{
+			CallID:        gc.CallID,
+			UID:           uid,
+			CanSelfUnmute: !muted || !gc.JoinMuted,
+			Volume:        10000,
+			JoinedAt:      time.Now().UTC(),
+		}
+	}
+	existing.CallID = gc.CallID
+	existing.UID = uid
+	existing.IsMuted = muted
+	existing.IsVideoOn = hasVideo
+	if !hasVideo {
+		existing.VideoPaused = false
+	}
+	existing.IsPresenting = hasPresentation
+	if !hasPresentation {
+		existing.PresentationPaused = false
+	}
+	if ps.OutboundAudioSSRC != 0 {
+		existing.Source = int(int32(ps.OutboundAudioSSRC))
+	} else if ps.AudioSSRC != 0 {
+		existing.Source = int(int32(ps.AudioSSRC))
+	}
+	if len(ps.PresentationSSRCs) > 0 {
+		existing.PresentationSource = int(int32(ps.PresentationSSRCs[0]))
+	} else if !hasPresentation {
+		existing.PresentationSource = 0
+	}
+	if raw, err := json.Marshal(struct {
+		OutboundAudioSSRC      uint32            `json:"outbound_audio_ssrc,omitempty"`
+		VideoSSRCs             []uint32          `json:"video_ssrcs,omitempty"`
+		VideoSSRCGroups        []sfu.TGSSRCGroup `json:"video_ssrc_groups,omitempty"`
+		PresentationSSRCs      []uint32          `json:"presentation_ssrcs,omitempty"`
+		PresentationSSRCGroups []sfu.TGSSRCGroup `json:"presentation_ssrc_groups,omitempty"`
+	}{
+		OutboundAudioSSRC:      ps.OutboundAudioSSRC,
+		VideoSSRCs:             ps.VideoSSRCs,
+		VideoSSRCGroups:        ps.VideoSSRCGroups,
+		PresentationSSRCs:      ps.PresentationSSRCs,
+		PresentationSSRCGroups: ps.PresentationSSRCGroups,
+	}); err == nil {
+		existing.VideoSSRCsJSON = string(raw)
+	}
+	if existing.Volume <= 0 {
+		existing.Volume = 10000
+	}
+	_ = s.store.UpsertGroupCallParticipantMeta(ctx, &existing)
 }
 
 // handleGroupCallSFURenegotiate handles POST /api/v1/groups/{groupID}/call/sfu-renegotiate.
@@ -179,7 +260,13 @@ func (s *Server) handleGroupCallSFURenegotiate(w http.ResponseWriter, r *http.Re
 	}
 	claims := getClaims(r.Context())
 	gid := strings.TrimSpace(chi.URLParam(r, "groupID"))
-	if !s.requireGroupMember(w, r, gid) {
+	if gid == "" {
+		writeErr(w, http.StatusBadRequest, "groupID required")
+		return
+	}
+	isSysAdmin := models.IsAdminRole(claims.Role)
+	if !isSysAdmin && (!s.isUserInGroup(r.Context(), gid, claims.UID) || s.store.IsGroupBanned(r.Context(), gid, claims.UID)) {
+		writeErr(w, http.StatusForbidden, "仅群成员可操作群通话")
 		return
 	}
 	client := s.SFUClient()
@@ -204,26 +291,49 @@ func (s *Server) handleGroupCallSFURenegotiate(w http.ResponseWriter, r *http.Re
 	if req.HasPresentation != nil && *req.HasPresentation && !s.requireFeature(w, r, "allow_screen_share") {
 		return
 	}
-	roomID := strings.TrimSpace(req.CallID)
-	if roomID == "" {
-		if gc, err := s.store.GetActiveGroupCallByGroup(r.Context(), gid); err == nil && gc != nil {
-			roomID = gc.CallID
+	disallowVideo := !s.checkFeature(r.Context(), claims, "allow_video_call")
+	disallowScreen := !s.checkFeature(r.Context(), claims, "allow_screen_share")
+	var gc *models.GroupCall
+	var err error
+	if cid := strings.TrimSpace(req.CallID); cid != "" {
+		gc, err = s.store.GetGroupCall(r.Context(), cid)
+		if err != nil || gc == nil || !gc.IsActive {
+			writeErr(w, http.StatusNotFound, "群通话不存在")
+			return
+		}
+		if gc.GroupID != gid {
+			writeErr(w, http.StatusForbidden, "群通话不属于当前群组")
+			return
+		}
+	} else {
+		gc, err = s.store.GetActiveGroupCallByGroup(r.Context(), gid)
+		if err != nil || gc == nil || !gc.IsActive {
+			writeErr(w, http.StatusNotFound, "群通话不存在")
+			return
 		}
 	}
-	if roomID == "" {
-		writeErr(w, http.StatusNotFound, "群通话不存在")
-		return
-	}
+	roomID := gc.CallID
 	resp, err := client.RenegotiateSDPPeer(r.Context(), roomID, sfu.RenegotiateSDPPeerRequest{
-		PeerID:          claims.UID,
-		SDP:             req.SDP,
-		Type:            req.Type,
-		HasVideo:        req.HasVideo,
-		HasPresentation: req.HasPresentation,
+		PeerID:               claims.UID,
+		SDP:                  req.SDP,
+		Type:                 req.Type,
+		HasVideo:             req.HasVideo,
+		HasPresentation:      req.HasPresentation,
+		DisallowVideo:        &disallowVideo,
+		DisallowPresentation: &disallowScreen,
 	})
 	if err != nil {
 		writeSFUError(w, err)
 		return
+	}
+	if req.HasVideo != nil || req.HasPresentation != nil {
+		if updated, uErr := s.store.UpdateGroupCallParticipant(r.Context(), roomID, claims.UID, nil, nil, req.HasPresentation, req.HasVideo); uErr == nil && updated != nil {
+			s.persistSFUParticipantMeta(r.Context(), updated, claims.UID, resp.Participant.Muted, resp.Participant.HasVideo, resp.Participant.HasPresentation, resp.Participant)
+			if refreshed, rErr := s.store.GetGroupCall(r.Context(), roomID); rErr == nil && refreshed != nil {
+				updated = refreshed
+			}
+			s.broadcastGroupCallEvent(r.Context(), "group_call.updated", updated)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sfu_enabled":         true,
@@ -233,6 +343,11 @@ func (s *Server) handleGroupCallSFURenegotiate(w http.ResponseWriter, r *http.Re
 		"type":                resp.Type,
 		"needs_renegotiation": resp.NeedsRenegotiation,
 		"participant":         resp.Participant,
+		"stream_ids": map[string]string{
+			"audio":        "fdb-u-" + claims.UID + "-aud",
+			"video":        "fdb-u-" + claims.UID + "-cam",
+			"presentation": "fdb-u-" + claims.UID + "-scr",
+		},
 	})
 }
 

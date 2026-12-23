@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"html"
 	"net/http"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -58,7 +60,7 @@ func normalizeMessageTextPayload(payload map[string]any) {
 // user (stickers, wallpapers, miniapp assets, branding). Avatars and GIFs go through CanUserAccessMediaFile.
 func isPublicMediaKind(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "sticker", "wallpaper", "miniapp", "brand", "branding":
+	case "sticker", "wallpaper", "miniapp", "brand", "branding", "webpage_thumb":
 		return true
 	default:
 		return false
@@ -217,6 +219,16 @@ func (s *Server) hydrateContactMedia(ctx context.Context, c *models.Contact) {
 // MediaFile that the caller uploaded, is an admin for, is a non-protected public media kind, or is authorized
 // to access via CanUserAccessMediaFile (strictly rejecting protect_content / noforwards media owned by others).
 func (s *Server) authorizeMediaRef(ctx context.Context, claims *Claims, explicitFileID, rawURL string) (*models.MediaFile, int, string) {
+	return s.authorizeMediaRefForScheduled(ctx, claims, explicitFileID, rawURL, "", false)
+}
+
+func (s *Server) authorizeMediaRefForScheduled(
+	ctx context.Context,
+	claims *Claims,
+	explicitFileID, rawURL string,
+	allowedScheduledID string,
+	payloadHasTTL bool,
+) (*models.MediaFile, int, string) {
 	fidExplicit := strings.TrimSpace(explicitFileID)
 	uTrim := strings.TrimSpace(rawURL)
 	fidFromURL, _ := extractSignedPathMediaFileID(uTrim)
@@ -248,6 +260,30 @@ func (s *Server) authorizeMediaRef(ctx context.Context, claims *Claims, explicit
 		}
 		return nil, 0, ""
 	}
+	if s.store != nil {
+		if burned, bErr := s.store.IsTTLMediaBurned(ctx, mf.FileID); bErr != nil || burned {
+			if bErr != nil {
+				return nil, http.StatusInternalServerError, "媒体状态校验失败"
+			}
+			return nil, http.StatusGone, "该阅后即焚媒体已销毁，无法使用"
+		}
+		kvVal, kvErr := s.store.GetSystemKV(ctx, "ttl_media_file:"+mf.FileID)
+		if kvErr != nil && !errors.Is(kvErr, store.ErrNotFound) {
+			return nil, http.StatusInternalServerError, "媒体状态校验失败"
+		}
+		if kvTrim := strings.TrimSpace(kvVal); kvTrim != "" {
+			schedID := strings.TrimSpace(allowedScheduledID)
+			allowOwnScheduled := schedID != "" &&
+				payloadHasTTL &&
+				claims != nil &&
+				mf.UploaderUID == claims.UID &&
+				(kvTrim == "sched:"+schedID+":"+claims.UID ||
+					(strings.HasPrefix(schedID, "sched_") && kvTrim == claims.UID))
+			if !allowOwnScheduled {
+				return nil, http.StatusForbidden, "阅后即焚媒体禁止转发或复用"
+			}
+		}
+	}
 	if isAdmin || (claims != nil && mf.UploaderUID == claims.UID) {
 		return mf, 0, ""
 	}
@@ -274,16 +310,21 @@ func (s *Server) authorizeMediaRef(ctx context.Context, claims *Claims, explicit
 // (including nested album items/attachments) before persisting or signing.
 // Covers every key inspected by store.mediaMapReferencesFileID (13 keys total).
 func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, payload map[string]any) (int, string) {
+	return s.authorizePayloadMediaRefsForScheduled(ctx, claims, payload, "")
+}
+
+func (s *Server) authorizePayloadMediaRefsForScheduled(ctx context.Context, claims *Claims, payload map[string]any, allowedScheduledID string) (int, string) {
 	if payload == nil {
 		return 0, ""
 	}
+	payloadHasTTL := intFromAny(payload["ttl_seconds"]) > 0 || intFromAny(payload["media_ttl"]) > 0
 	checkOptionalMediaTokenOrURL := func(raw string) (int, string) {
 		v := strings.TrimSpace(raw)
 		if v == "" {
 			return 0, ""
 		}
 		if strings.Contains(v, "/api/v1/media/") || extractOSSStorageKeyFromURL(v) != "" {
-			if _, code, msg := s.authorizeMediaRef(ctx, claims, "", v); code != 0 {
+			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, "", v, allowedScheduledID, payloadHasTTL); code != 0 {
 				return code, msg
 			}
 			return 0, ""
@@ -292,7 +333,7 @@ func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, 
 		// (so builtin sticker/gif IDs still pass while preventing bare-token injection in URL fields).
 		if !strings.Contains(v, "/") && !strings.ContainsAny(v, " \t\r\n") && s.store != nil {
 			if mf, err := s.store.GetMediaFile(ctx, v); err == nil && mf != nil {
-				if _, code, msg := s.authorizeMediaRef(ctx, claims, v, ""); code != 0 {
+				if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, v, "", allowedScheduledID, payloadHasTTL); code != 0 {
 					return code, msg
 				}
 			}
@@ -319,7 +360,7 @@ func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, 
 		avatarVideoURL, _ := m["avatar_video_url"].(string)
 
 		if strings.TrimSpace(fid) != "" || strings.TrimSpace(rawURL) != "" {
-			if _, code, msg := s.authorizeMediaRef(ctx, claims, fid, rawURL); code != 0 {
+			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, fid, rawURL, allowedScheduledID, payloadHasTTL); code != 0 {
 				return code, msg
 			}
 			if code, msg := checkOptionalMediaTokenOrURL(rawURL); code != 0 {
@@ -327,7 +368,7 @@ func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, 
 			}
 		}
 		if strings.TrimSpace(mediaFID) != "" || strings.TrimSpace(mediaURL) != "" {
-			if _, code, msg := s.authorizeMediaRef(ctx, claims, mediaFID, mediaURL); code != 0 {
+			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, mediaFID, mediaURL, allowedScheduledID, payloadHasTTL); code != 0 {
 				return code, msg
 			}
 			if code, msg := checkOptionalMediaTokenOrURL(mediaURL); code != 0 {
@@ -335,12 +376,12 @@ func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, 
 			}
 		}
 		if strings.TrimSpace(videoFID) != "" {
-			if _, code, msg := s.authorizeMediaRef(ctx, claims, videoFID, ""); code != 0 {
+			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, videoFID, "", allowedScheduledID, payloadHasTTL); code != 0 {
 				return code, msg
 			}
 		}
 		if strings.TrimSpace(thumbFID) != "" || strings.TrimSpace(thumbURL) != "" {
-			if _, code, msg := s.authorizeMediaRef(ctx, claims, thumbFID, thumbURL); code != 0 {
+			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, thumbFID, thumbURL, allowedScheduledID, payloadHasTTL); code != 0 {
 				return code, msg
 			}
 			if code, msg := checkOptionalMediaTokenOrURL(thumbURL); code != 0 {
@@ -354,7 +395,7 @@ func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, 
 		}
 		for _, u := range []string{previewURL, posterURL, avatarURL, avatarVideoURL} {
 			if strings.TrimSpace(u) != "" {
-				if _, code, msg := s.authorizeMediaRef(ctx, claims, "", u); code != 0 {
+				if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, "", u, allowedScheduledID, payloadHasTTL); code != 0 {
 					return code, msg
 				}
 				if code, msg := checkOptionalMediaTokenOrURL(u); code != 0 {
@@ -380,6 +421,29 @@ func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, 
 		case map[string]any:
 			if code, msg := checkMap(typed); code != 0 {
 				return code, msg
+			}
+		}
+	}
+	if lpMap, ok := payload["link_preview"].(map[string]any); ok && lpMap != nil {
+		rawFID, _ := lpMap["image_file_id"].(string)
+		rawFID = strings.TrimSpace(rawFID)
+		rawImg, _ := lpMap["image_url"].(string)
+		rawImg = strings.TrimSpace(rawImg)
+		urlFID, _ := extractSignedPathMediaFileID(rawImg)
+		if rawFID != "" || strings.Contains(rawImg, "/api/v1/media/") || extractOSSStorageKeyFromURL(rawImg) != "" {
+			if rawFID != "" && urlFID != "" && rawFID != urlFID {
+				return http.StatusForbidden, "无权引用该链接预览缩略图"
+			}
+			candFID := urlFID
+			if candFID == "" {
+				candFID = rawFID
+			}
+			if !strings.HasPrefix(candFID, "wpt_") || s.store == nil {
+				return http.StatusForbidden, "无权引用该链接预览缩略图"
+			}
+			mf, err := s.store.GetMediaFile(ctx, candFID)
+			if err != nil || mf == nil || !strings.EqualFold(mf.Kind, "webpage_thumb") || !strings.HasPrefix(mf.FileID, "wpt_") {
+				return http.StatusForbidden, "无权引用该链接预览缩略图"
 			}
 		}
 	}

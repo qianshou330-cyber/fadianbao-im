@@ -92,6 +92,11 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			payload = map[string]any{"type": models.MsgTypeText, "text": ""}
 		}
 		normalizeMessageTextPayload(payload)
+		if intFromAny(payload["ttl_seconds"]) <= 0 {
+			if mt := intFromAny(payload["media_ttl"]); mt > 0 {
+				payload["ttl_seconds"] = mt
+			}
+		}
 		msgType, okType := parseAndValidateClientMsgType(payload)
 		if !okType {
 			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "invalid message type")
@@ -149,7 +154,7 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 				}
 			}
 		}
-		if code, msg := s.authorizePayloadMediaRefs(ctx, senderClaims, payload); code != 0 {
+		if code, msg := s.authorizePayloadMediaRefsForScheduled(ctx, senderClaims, payload, sm.ID); code != 0 {
 			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
 			continue
 		}
@@ -172,14 +177,24 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 		}
 
 		rawBytes, _ := json.Marshal(payload)
+		topicID, _ := payload["topic_id"].(string)
+		topicID = strings.TrimSpace(topicID)
+		linkPreviewJSON := ""
+		if lpRaw, ok := payload["link_preview"]; ok && lpRaw != nil {
+			if lpBytes, lErr := json.Marshal(lpRaw); lErr == nil {
+				linkPreviewJSON = string(lpBytes)
+			}
+		}
 		audit := &models.AuditMessage{
-			MessageID:   msgID,
-			ChannelID:   auditChannelKey(sm.OwnerUID, sm.ChannelID, sm.ChannelType),
-			ChannelType: sm.ChannelType,
-			FromUID:     sm.OwnerUID,
-			MsgType:     msgType,
-			PayloadJSON: string(rawBytes),
-			ExpiresAt:   expiresAt,
+			MessageID:       msgID,
+			ChannelID:       auditChannelKey(sm.OwnerUID, sm.ChannelID, sm.ChannelType),
+			ChannelType:     sm.ChannelType,
+			TopicID:         topicID,
+			FromUID:         sm.OwnerUID,
+			MsgType:         msgType,
+			PayloadJSON:     string(rawBytes),
+			LinkPreviewJSON: linkPreviewJSON,
+			ExpiresAt:       expiresAt,
 		}
 		if saveErr := s.store.SaveAuditMessage(ctx, audit); saveErr != nil {
 			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", saveErr.Error())
@@ -196,14 +211,21 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", sendErr.Error())
 			continue
 		}
+		if intFromAny(payload["ttl_seconds"]) > 0 || intFromAny(payload["media_ttl"]) > 0 {
+			s.markTTLMediaPayloadFiles(ctx, sm.OwnerUID, payload)
+		}
 		_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "sent", "")
 		if s.hub != nil {
-			evPayload, _ := json.Marshal(map[string]any{
+			evMap := map[string]any{
 				"scheduled_id": sm.ID,
 				"message_id":   msgID,
 				"channel_id":   sm.ChannelID,
 				"channel_type": sm.ChannelType,
-			})
+			}
+			if topicID != "" {
+				evMap["topic_id"] = topicID
+			}
+			evPayload, _ := json.Marshal(evMap)
 			s.hub.PushToUIDs([]string{sm.OwnerUID}, wshub.Event{
 				Type:        "scheduled.sent",
 				ChannelID:   sm.ChannelID,
@@ -1281,6 +1303,7 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 	var req struct {
 		ChannelID          string          `json:"channel_id"`
 		ChannelType        uint8           `json:"channel_type"`
+		TopicID            string          `json:"topic_id"`
 		Payload            map[string]any  `json:"payload"`
 		SendAt             string          `json:"send_at"`
 		IsRound            bool            `json:"is_round"`
@@ -1299,6 +1322,13 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, "channel_id and payload required")
 		return
 	}
+	if tid := strings.TrimSpace(req.TopicID); tid != "" {
+		req.Payload["topic_id"] = tid
+	}
+	isStructuredMedia, hasLinkPreview, _, okStruct := s.validateAndNormalizeStructuredPayload(w, r, claims, req.Payload)
+	if !okStruct {
+		return
+	}
 	isRound, _, mediaTTL, effectID, schedWhenOnline := normalizeParityMessagePayload(
 		req.Payload,
 		req.IsRound,
@@ -1308,6 +1338,12 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 		parseEffectIDRaw(req.EffectID),
 		req.ScheduleWhenOnline,
 	)
+	if mediaTTL <= 0 {
+		if mt := intFromAny(req.Payload["media_ttl"]); mt > 0 {
+			mediaTTL = mt
+			req.Payload["ttl_seconds"] = mt
+		}
+	}
 	var sendAt time.Time
 	var err error
 	if strings.TrimSpace(req.SendAt) == "" && schedWhenOnline {
@@ -1437,6 +1473,10 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 	}
 	if req.ChannelType == models.ChannelTypeGroup {
 		if g, gErr := s.store.GetGroup(r.Context(), req.ChannelID); gErr == nil && g != nil {
+			if code, errMsg := s.checkGroupStructuredMediaAndLinksAllowed(r.Context(), claims, g, isStructuredMedia, hasLinkPreview); code != 0 {
+				writeErr(w, code, errMsg)
+				return
+			}
 			if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, g, msgType, isGIFPayload, false); code != 0 {
 				writeErr(w, code, errMsg)
 				return
@@ -1461,6 +1501,9 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 	if err := s.store.CreateScheduledMessage(r.Context(), sm); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if mediaTTL > 0 {
+		s.markTTLMediaPayloadFilesForScheduled(r.Context(), sm.ID, claims.UID, req.Payload)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"scheduled": sm})
 }
@@ -1613,7 +1656,8 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 	if req.IsMuted != nil {
 		pref.IsMuted = *req.IsMuted
 	}
-	if len(req.MuteUntil) > 0 {
+	hasMuteUntil := len(req.MuteUntil) > 0
+	if hasMuteUntil {
 		rawMU := strings.TrimSpace(string(req.MuteUntil))
 		if rawMU == "null" || rawMU == `""` || rawMU == "0" {
 			pref.MuteUntil = nil
@@ -1629,6 +1673,15 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 				}
 			}
 		}
+		if req.IsMuted == nil {
+			if pref.MuteUntil != nil && pref.MuteUntil.After(time.Now()) {
+				pref.IsMuted = true
+			} else if pref.MuteUntil == nil {
+				pref.IsMuted = false
+			}
+		}
+	} else if req.IsMuted != nil && !*req.IsMuted {
+		pref.MuteUntil = nil
 	}
 	if req.IsArchived != nil {
 		pref.IsArchived = *req.IsArchived

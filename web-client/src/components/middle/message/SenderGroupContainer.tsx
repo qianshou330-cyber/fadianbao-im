@@ -32,6 +32,7 @@ import {
   selectIsChatWithSelf,
   selectSender,
 } from '../../../global/selectors';
+import { canInteractWithPeer, useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import buildClassName from '../../../util/buildClassName';
 
 import useContextMenuHandlers from '../../../hooks/useContextMenuHandlers';
@@ -67,6 +68,7 @@ type StateProps = {
   canRemoveSender?: boolean;
   kickedMembers?: ApiChatMember[];
   chatMembers?: ApiChatMember[];
+  currentUserId?: string;
 };
 
 const SenderGroupContainer = ({
@@ -86,10 +88,12 @@ const SenderGroupContainer = ({
   canRemoveSender,
   kickedMembers,
   chatMembers,
+  currentUserId,
 }: OwnProps & StateProps) => {
   const {
     openChat, updateInsertingPeerIdMention, openMiddleSearch, openDeleteMemberModal,
   } = getActions();
+  useFdbFeatureFlags();
 
   const { forwardInfo } = message;
 
@@ -122,9 +126,12 @@ const SenderGroupContainer = ({
     && (isChatWithSelf || isRepliesChat || isAnonymousForwards || !messageSender);
   const avatarPeer = shouldPreferOriginSender ? originSender : messageSender;
   const isAvatarPeerUser = avatarPeer && isApiPeerUser(avatarPeer);
+  const canOpenAvatarChat = Boolean(
+    avatarPeer && (!isAvatarPeerUser || canInteractWithPeer(avatarPeer, currentUserId)),
+  );
 
   const handleOpenChat = useLastCallback(() => {
-    if (!avatarPeer) {
+    if (!avatarPeer || !canOpenAvatarChat) {
       return;
     }
 
@@ -187,7 +194,7 @@ const SenderGroupContainer = ({
   const canMention = canPost && avatarPeer && (isAvatarPeerUser || Boolean(getMainUsername(avatarPeer)));
   const canSearch = !isChannel;
   const shouldRenderContextMenu = Boolean(contextMenuAnchor)
-    && (isAvatarPeerUser || canMention || canSearch || canBanSender);
+    && ((isAvatarPeerUser && canOpenAvatarChat) || canMention || canSearch || canBanSender);
 
   function renderContextMenu() {
     return (
@@ -205,7 +212,7 @@ const SenderGroupContainer = ({
         autoClose
       >
         <>
-          {isAvatarPeerUser && (
+          {isAvatarPeerUser && canOpenAvatarChat && (
             <MenuItem
               icon="message"
               onClick={handleOpenChat}
@@ -252,7 +259,7 @@ const SenderGroupContainer = ({
         className={styles.senderAvatar}
         peer={avatarPeer}
         text={hiddenName}
-        onClick={avatarPeer ? handleAvatarClick : undefined}
+        onClick={canOpenAvatarChat ? handleAvatarClick : undefined}
         onContextMenu={handleContextMenu}
       />
     );
@@ -319,6 +326,7 @@ export default memo(withGlobal<OwnProps>(
       canRemoveSender,
       kickedMembers: canRemoveSender ? fullInfo?.kickedMembers : undefined,
       chatMembers: canRemoveSender && isMemberListComplete ? members : undefined,
+      currentUserId: global.currentUserId,
     };
   },
 )(SenderGroupContainer));

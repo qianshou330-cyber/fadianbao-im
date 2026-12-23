@@ -230,20 +230,69 @@ type OAuthLinkBuilderParams = Omit<BuilderParams<OAuthLink>, 'url'> & {
 const TME_HOSTNAMES = new Set([...TME_WEB_DOMAINS]);
 const RE_HTTP_PROTOCOL = /^https?:/i;
 const RE_TG_SLASHES_PROTOCOL = /^tg:\/\//i;
-const RE_FDB_HASH_LINK = /^https?:\/\/[^#]+#\/?(?:join|u)\/[^/\s?#]+/i;
+const RE_FDB_HASH_LINK = /^https?:\/\/[^#]+#\/?(?:(?:join|joinchat|contact|u|addlist|call)\/[^/\s?#]+|msg\/[^/\s?#]+\/[1-9]\d*)\/?(?:[?#].*)?$/i;
+const RE_FDB_BRANDED_HTTP_LINK = new RegExp(
+  '^https?:\\/\\/(?:www\\.)?(?:aiwl2027\\.com|fdb\\.im|fadianbao\\.im)\\/'
+  + '(?:(?:join|joinchat|contact|u|addlist|call)\\/[^/\\s?#]+\\/?(?:[?#].*)?$'
+  + '|msg\\/[^/\\s?#]+\\/[1-9]\\d*\\/?(?:[?#].*)?$'
+  + '|u\\/[^/\\s?#]+\\/s\\/[1-9]\\d*\\/?(?:[?#].*)?$'
+  + '|\\+[^/\\s?#]+\\/?(?:[?#].*)?$'
+  + '|(?!(?:api|assets|dl|downloads|get|admin|privacy|terms|join|joinchat|contact|addlist|addstickers|addemoji|addtheme|login|auth|media|msg|call)(?:[/?#]|$))[a-zA-Z][a-zA-Z0-9_]{3,31}\\/?(?:[?#].*)?$)',
+  'i',
+);
+const RE_FDB_CUSTOM_ORIGIN_PATH_LINK = /^https?:\/\/[^/\s?#]+\/(?:(?:join|joinchat|addlist|call)\/[^/\s?#]+|msg\/[^/\s?#]+\/[1-9]\d*)\/?(?:[?#].*)?$/i;
+const RE_FDB_INVALID_MSG_LINK = /^(?:https?:\/\/(?:[^#]+#\/?msg\/|[^/\s?#]+\/msg\/)|fdb:\/\/msg(?:\/|$|[?#]))(?![^/\s?#]+\/[1-9]\d*\/?(?:[?#].*)?$)/i;
+const RE_FDB_EMPTY_RESERVED_LINK = /^fdb:\/\/(?:(?:join|joinchat|addlist|call|contact|u|resolve|setlanguage)\/?)?(?:#.*)?$/i;
+const RE_INVALID_PERCENT_ENCODING = /%(?![0-9a-fA-F]{2})/;
 const MAX_BOT_START_PARAMETER_LENGTH = 64;
 // Up to nine decimals: a finer amount would round into one the link does not name
 const RE_GRAMS_AMOUNT = /^\d+(\.\d{1,9})?$/;
 export const RE_TON_TRANSFER_LINK = /^ton:\/\/transfer(?:[/?#]|$)/i;
 
+function hasMalformedPercentEncoding(link: string): boolean {
+  if (RE_INVALID_PERCENT_ENCODING.test(link)) {
+    return true;
+  }
+  if (!link.includes('%')) {
+    return false;
+  }
+  try {
+    decodeURIComponent(link);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function isCurrentOriginFdbPath(link: string): boolean {
+  if (typeof window === 'undefined' || !/^https?:\/\//i.test(window.location?.origin || '')) {
+    return false;
+  }
+  const originPrefix = `${window.location.origin.replace(/\/+$/, '')}/`;
+  if (!link.startsWith(originPrefix)) return false;
+  const rel = link.slice(originPrefix.length);
+  return /^(?:u|contact)\/[^/\s?#]+\/?(?:[?#].*)?$/i.test(rel);
+}
+
 // A `tc:` link is only followed as a platform deep link, never from message content
 export function isDeepLink(link: string): boolean {
-  return Boolean(
+  if (RE_FDB_INVALID_MSG_LINK.test(link) || RE_FDB_EMPTY_RESERVED_LINK.test(link)) {
+    return false;
+  }
+  const isFdbOrTmeLink = Boolean(
     link.match(RE_TME_LINK)
-    || link.match(RE_TG_LINK)
     || link.match(RE_FDB_LINK)
-    || link.match(RE_TON_TRANSFER_LINK)
-    || link.match(RE_FDB_HASH_LINK),
+    || link.match(RE_FDB_HASH_LINK)
+    || link.match(RE_FDB_BRANDED_HTTP_LINK)
+    || link.match(RE_FDB_CUSTOM_ORIGIN_PATH_LINK)
+    || isCurrentOriginFdbPath(link),
+  );
+  if (isFdbOrTmeLink) {
+    return !hasMalformedPercentEncoding(link);
+  }
+  return Boolean(
+    link.match(RE_TG_LINK)
+    || link.match(RE_TON_TRANSFER_LINK),
   );
 }
 
@@ -354,8 +403,11 @@ function parseFdbLink(rawUrl: string): DeepLink | undefined {
     return buildLanguageLink({ langCode: second });
   }
 
-  if (lowerFirst === 'join' || first.startsWith('+')) {
-    // Handled directly by processDeepLink via checkChatInvite
+  const reservedFdbVerbs = new Set([
+    'join', 'joinchat', 'msg', 'addlist', 'call', 'contact', 'u', 'resolve', 'setlanguage',
+  ]);
+  if (reservedFdbVerbs.has(lowerFirst) || first.startsWith('+')) {
+    // Handled directly by processDeepLink (or invalid if target/slug is missing) — never fall through to username
     return undefined;
   }
 
@@ -389,10 +441,17 @@ function parseDeepLink(url: string) {
     return parseFdbLink(correctUrl);
   }
   if (RE_FDB_HASH_LINK.test(correctUrl)) {
-    const hashMatch = correctUrl.match(/#\/?u\/([^/\s?#]+)/i);
+    const hashMatch = correctUrl.match(/#\/?u\/([^/\s?#]+)(?:[/?#]|$)/i);
     if (hashMatch?.[1]) {
+      let decodedUsername = '';
+      try {
+        decodedUsername = decodeURIComponent(hashMatch[1]);
+      } catch {
+        return undefined;
+      }
+      if (!decodedUsername) return undefined;
       return buildPublicUsernameOrBotLink({
-        username: decodeURIComponent(hashMatch[1]),
+        username: decodedUsername,
         start: undefined,
         startGroup: undefined,
         text: undefined,

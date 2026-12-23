@@ -88,7 +88,7 @@ import { buildCollectionByKey } from '../../util/iteratees.ts';
 import { MEMO_EMPTY_ARRAY } from '../../util/memo';
 import { resolveTransitionName } from '../../util/resolveTransitionName.ts';
 import { openStoryMediaPicker } from '../../util/storyPosting';
-import { fdbFeatureFlags, useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
+import { canInteractWithPeer, fdbFeatureFlags, useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { LOCAL_TGS_URLS } from '../common/helpers/animatedAssets';
 import renderText from '../common/helpers/renderText';
 import { getSenderName } from '../left/search/helpers/getSenderName';
@@ -381,6 +381,9 @@ const Profile = ({
   const allowStories = fdbFlags.isAllowed('allow_stories');
   const hasStoriesTab = Boolean(rawHasStoriesTab && allowStories);
   const canPostStories = Boolean(rawCanPostStories && allowStories);
+  const effectiveCanDownloadMedia = !isChatProtected
+    && !fdbFlags.isAllowed('global_protect_content')
+    && fdbFlags.isAllowed('allow_media_download');
 
   const [isGiftTransitionEnabled, enableGiftTransition, disableGiftTransition] = useFlag();
 
@@ -790,6 +793,10 @@ const Profile = ({
   });
 
   const handleMemberClick = useLastCallback((id: string) => {
+    const targetUser = usersById?.[id] || selectUser(getGlobal(), id);
+    if (targetUser && !canInteractWithPeer(targetUser, currentUserId)) {
+      return;
+    }
     openChat({ id });
   });
 
@@ -1167,7 +1174,7 @@ const Profile = ({
               datetime={message.date}
               fileSize="small"
               className="scroll-item"
-              noDownload={isChatProtected || message.isProtected}
+              noDownload={!effectiveCanDownloadMedia || message.isProtected}
               isDownloading={getIsDownloading(activeDownloads, getMessageDocument(message)!)}
               observeIntersection={observeIntersectionForMedia}
               onDateClick={handleMessageFocus}
@@ -1203,7 +1210,7 @@ const Profile = ({
               onPlay={handlePlayAudio}
               onDateClick={handleMessageFocus}
               contextActions={getMessageContextActions(message)}
-              canDownload={!isChatProtected && !message.isProtected}
+              canDownload={effectiveCanDownloadMedia && !message.isProtected}
               isDownloading={getIsDownloading(activeDownloads, message.content.audio!)}
             />
           ))
@@ -1226,7 +1233,7 @@ const Profile = ({
                 onPlay={handlePlayAudio}
                 onDateClick={handleMessageFocus}
                 contextActions={getMessageContextActions(message)}
-                canDownload={!isChatProtected && !message.isProtected}
+                canDownload={effectiveCanDownloadMedia && !message.isProtected}
                 isDownloading={getIsDownloading(activeDownloads, media)}
               />
             );
@@ -1243,26 +1250,33 @@ const Profile = ({
             />
           ))
         ) : resultType === 'members' ? (
-          (viewportIds as string[]).map((id, i) => (
-            <ListItem
-              key={id}
-              teactOrderKey={i}
-              className="chat-item-clickable contact-list-item scroll-item small-icon"
-              testId={`profile-member-${id}`}
-              onClick={() => handleMemberClick(id)}
-              onFileHoverOpen={() => handleMemberClick(id)}
-              contextActions={getMemberContextAction(id)}
-              withPortalForMenu
-            >
-              <PrivateChatInfo
-                userId={id}
-                chatMemberOriginId={chatId}
-                chatMember={adminMembersById?.[id] || membersById?.[id]}
-                forceShowSelf
-                withStory
-              />
-            </ListItem>
-          ))
+          (viewportIds as string[]).map((id, i) => {
+            const memberUser = usersById?.[id];
+            const canOpenMember = !memberUser || canInteractWithPeer(memberUser, currentUserId);
+            return (
+              <ListItem
+                key={id}
+                teactOrderKey={i}
+                className={buildClassName(
+                  canOpenMember && 'chat-item-clickable',
+                  'contact-list-item scroll-item small-icon',
+                )}
+                testId={`profile-member-${id}`}
+                onClick={canOpenMember ? () => handleMemberClick(id) : undefined}
+                onFileHoverOpen={canOpenMember ? () => handleMemberClick(id) : undefined}
+                contextActions={getMemberContextAction(id)}
+                withPortalForMenu
+              >
+                <PrivateChatInfo
+                  userId={id}
+                  chatMemberOriginId={chatId}
+                  chatMember={adminMembersById?.[id] || membersById?.[id]}
+                  forceShowSelf
+                  withStory
+                />
+              </ListItem>
+            );
+          })
         ) : resultType === 'commonChats' ? (
           (viewportIds as string[]).map((id, i) => (
             <ListItem
@@ -1302,19 +1316,23 @@ const Profile = ({
           </div>
         ) : resultType === 'similarBots' ? (
           <div key={resultType}>
-            {(viewportIds as string[]).map((userId, i) => (
-              <ListItem
-                key={userId}
-                teactOrderKey={i}
-                className="chat-item-clickable search-result"
-                onClick={() => openChat({ id: userId })}
-              >
-                <PrivateChatInfo
-                  userId={userId}
-                  avatarSize="medium"
-                />
-              </ListItem>
-            ))}
+            {(viewportIds as string[]).map((userId, i) => {
+              const botUser = usersById?.[userId] || selectUser(getGlobal(), userId);
+              const canOpenBot = !botUser || canInteractWithPeer(botUser, currentUserId);
+              return (
+                <ListItem
+                  key={userId}
+                  teactOrderKey={i}
+                  className={buildClassName(canOpenBot && 'chat-item-clickable', 'search-result')}
+                  onClick={canOpenBot ? () => openChat({ id: userId }) : undefined}
+                >
+                  <PrivateChatInfo
+                    userId={userId}
+                    avatarSize="medium"
+                  />
+                </ListItem>
+              );
+            })}
           </div>
         ) : resultType === 'gifts' ? (
           (renderingGifts?.map((gift) => {

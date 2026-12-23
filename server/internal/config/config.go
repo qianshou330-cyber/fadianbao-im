@@ -1,6 +1,8 @@
 package config
 
 import (
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -14,6 +16,7 @@ type Config struct {
 	WuKongAPIURL        string
 	PublicWSURL         string
 	PublicAPIURL        string
+	PublicLinkDomain    string
 	SignedRoutesFile    string
 	TrustedProxyCIDRs   string
 	RateLimitEnabled    bool
@@ -69,7 +72,10 @@ type Config struct {
 	AndroidCertSHA256        string
 }
 
-const DefaultRouteSignPublicKey = "3FVtzCDKphxRWY5Z/KaYuhJFmVjUYxxLTbF+c/FWurQ="
+const (
+	DefaultRouteSignPublicKey = "3FVtzCDKphxRWY5Z/KaYuhJFmVjUYxxLTbF+c/FWurQ="
+	DefaultPublicLinkDomain   = "aiwl2027.com"
+)
 
 func Load() Config {
 	maxMB, err := strconv.ParseInt(getEnv("MAX_UPLOAD_MB", "500"), 10, 64)
@@ -122,6 +128,13 @@ func Load() Config {
 	if pubAPI == "" {
 		pubAPI = strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL"))
 	}
+	pubLinkDomain := normalizeLinkDomain(os.Getenv("PUBLIC_LINK_DOMAIN"))
+	if pubLinkDomain == "" {
+		pubLinkDomain = extractLinkDomainFromURL(pubAPI)
+	}
+	if pubLinkDomain == "" {
+		pubLinkDomain = DefaultPublicLinkDomain
+	}
 
 	smsEnabledRaw := strings.ToLower(strings.TrimSpace(os.Getenv("SMS_ENABLED")))
 	smsEnabled := smsEnabledRaw == "true" || smsEnabledRaw == "1"
@@ -142,6 +155,7 @@ func Load() Config {
 		WuKongAPIURL:             wkURL,
 		PublicWSURL:              strings.TrimSpace(os.Getenv("PUBLIC_WS_URL")),
 		PublicAPIURL:             pubAPI,
+		PublicLinkDomain:         pubLinkDomain,
 		SignedRoutesFile:         strings.TrimSpace(os.Getenv("SIGNED_ROUTES_FILE")),
 		TrustedProxyCIDRs:        strings.TrimSpace(os.Getenv("TRUSTED_PROXY_CIDRS")),
 		RateLimitEnabled:         rlEnabled,
@@ -196,6 +210,43 @@ func Load() Config {
 		AASAAppIDs:               strings.TrimSpace(os.Getenv("AASA_APP_IDS")),
 		AndroidCertSHA256:        strings.TrimSpace(os.Getenv("ANDROID_CERT_SHA256")),
 	}
+}
+
+func (c Config) LinkDomain() string {
+	if d := normalizeLinkDomain(c.PublicLinkDomain); d != "" {
+		return d
+	}
+	if d := extractLinkDomainFromURL(c.PublicAPIURL); d != "" {
+		return d
+	}
+	return DefaultPublicLinkDomain
+}
+
+func normalizeLinkDomain(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(strings.Trim(strings.TrimSpace(u.Hostname()), "./"))
+	return host
+}
+
+func extractLinkDomainFromURL(raw string) string {
+	host := normalizeLinkDomain(raw)
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || !strings.Contains(host, ".") {
+		return ""
+	}
+	if net.ParseIP(host) != nil {
+		return ""
+	}
+	return host
 }
 
 func getEnv(key, fallback string) string {

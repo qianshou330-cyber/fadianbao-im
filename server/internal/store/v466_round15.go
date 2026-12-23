@@ -134,11 +134,11 @@ func (s *PostgresStore) GetUserByID(ctx context.Context, id int64) (*models.User
 	var u models.User
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, uid, username, phone, nickname, avatar_url, bio, birthday, online_privacy,
-		       account_ttl_days, default_history_ttl_sec, default_reaction,
+		       account_ttl_days, COALESCE(session_ttl_days, 365), default_history_ttl_sec, default_reaction,
 		       disabled_reason, last_seen_at, invited_by_uid, invited_by_code, password_hash, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 		FROM users WHERE id = $1 LIMIT 1
 	`, id).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.Birthday, &u.OnlinePrivacy,
-		&u.AccountTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
+		&u.AccountTTLDays, &u.SessionTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
 		&u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt, &u.UsernameLocked, &u.UsernameChangedAt, &u.MutedUntil, &u.MutedReason, &u.AdminRemark)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -158,13 +158,13 @@ func (s *PostgresStore) GetUserByUsername(ctx context.Context, username string) 
 	var u models.User
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, uid, username, phone, nickname, avatar_url, bio, birthday, online_privacy,
-		       account_ttl_days, default_history_ttl_sec, default_reaction,
+		       account_ttl_days, COALESCE(session_ttl_days, 365), default_history_ttl_sec, default_reaction,
 		       disabled_reason, last_seen_at, invited_by_uid, invited_by_code, password_hash, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 		FROM users
 		WHERE LOWER(username) = LOWER($1)
 		LIMIT 1
 	`, uname).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.Birthday, &u.OnlinePrivacy,
-		&u.AccountTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
+		&u.AccountTTLDays, &u.SessionTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
 		&u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt, &u.UsernameLocked, &u.UsernameChangedAt, &u.MutedUntil, &u.MutedReason, &u.AdminRemark)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound

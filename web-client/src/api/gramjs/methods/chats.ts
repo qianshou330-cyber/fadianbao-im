@@ -2260,3 +2260,13 @@ export function setChannelMainProfileTab({ chat, tab }: { chat: ApiChat; tab: Ap
     shouldReturnTrue: true,
   });
 }
+
+export function toggleSlowMode({ chat, seconds }: { chat: ApiChat; seconds: number }) {
+  return invokeRequest(new GramJs.channels.ToggleSlowMode({
+    channel: buildInputChannel(chat.id, chat.accessHash),
+    seconds,
+  }), {
+    shouldReturnTrue: true,
+  });
+}
+

@@ -19,11 +19,11 @@ import (
 )
 
 func TestRound26_VersionAnd59FeatureFlagsDefaultsAndLegacyMerge(t *testing.T) {
-	if models.ServerVersion != "4.6.17" {
-		t.Fatalf("expected ServerVersion=4.6.17, got %q", models.ServerVersion)
+	if models.ServerVersion != "4.6.18" {
+		t.Fatalf("expected ServerVersion=4.6.18, got %q", models.ServerVersion)
 	}
-	if models.ServerVersionCode != 477 {
-		t.Fatalf("expected ServerVersionCode=477, got %d", models.ServerVersionCode)
+	if models.ServerVersionCode != 478 {
+		t.Fatalf("expected ServerVersionCode=478, got %d", models.ServerVersionCode)
 	}
 
 	def := models.DefaultFeatureFlags()

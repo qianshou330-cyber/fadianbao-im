@@ -946,10 +946,14 @@ func (g *Gateway) buildThumbPhotoSizes(mf *models.MediaFile, w, h int) []tg.Phot
 }
 
 func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg.InputFileClass, kind, defaultMime string) (*models.MediaFile, int, int, error) {
-	return g.commitInputFileWithThumb(ctx, uploaderUID, in, nil, kind, defaultMime)
+	return g.commitInputFileWithThumbOpts(ctx, uploaderUID, in, nil, kind, defaultMime, false)
 }
 
 func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID string, in tg.InputFileClass, thumbIn tg.InputFileClass, kind, defaultMime string) (*models.MediaFile, int, int, error) {
+	return g.commitInputFileWithThumbOpts(ctx, uploaderUID, in, thumbIn, kind, defaultMime, false)
+}
+
+func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID string, in tg.InputFileClass, thumbIn tg.InputFileClass, kind, defaultMime string, skipDedup bool) (*models.MediaFile, int, int, error) {
 	var fileID int64
 	var partsCount int
 	var fileName string
@@ -975,6 +979,24 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 				return nil, 0, 0, tgerr.New(400, "PHOTO_INVALID")
 			}
 			return nil, 0, 0, tgerr.New(400, "MEDIA_INVALID")
+		}
+		if err := g.checkTTLMediaReuseBlocked(ctx, directMF.FileID); err != nil {
+			return nil, 0, 0, err
+		}
+		if skipDedup {
+			// R27-Iter4: Never bind a view-once (TTL) message onto a shared/deduped direct-upload file_id;
+			// allocate an isolated MediaFile record with SHA256="" so burning it cannot affect any permanent copy.
+			cloned := *directMF
+			cloned.FileID = "m_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+			cloned.SHA256 = ""
+			cloned.CreatedAt = time.Now()
+			if err := g.store.SaveMediaFile(ctx, &cloned); err != nil {
+				return nil, 0, 0, err
+			}
+			if g.store != nil {
+				_ = g.store.SetSystemKV(ctx, "ttl_media_file:"+cloned.FileID, uploaderUID)
+			}
+			directMF = &cloned
 		}
 		if thumbIn != nil {
 			if tb, tErr := g.readUploadedFileBytes(uploaderUID, thumbIn, 2<<20); tErr == nil && validateMTProtoThumbBytes(tb) {
@@ -1141,12 +1163,16 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	}
 
 	canReuseExisting := func(existing *models.MediaFile) bool {
-		if existing == nil || strings.EqualFold(kind, "voice") || !strings.EqualFold(existing.Kind, kind) {
+		if skipDedup || existing == nil || strings.EqualFold(kind, "voice") || !strings.EqualFold(existing.Kind, kind) {
 			return false
 		}
 		// P1-SRV-6: Strictly restrict MTProto SHA-256 deduplication to the same uploader account
 		// so cross-user uploads never leak private filenames or overwrite another user's thumbnail.
 		if existing.UploaderUID != uploaderUID {
+			return false
+		}
+		// R27-Iter4: Never deduplicate onto an active or burned view-once (TTL) media file.
+		if g.checkTTLMediaReuseBlocked(ctx, existing.FileID) != nil {
 			return false
 		}
 		if _, err := os.Stat(filepath.Join(mediaDir, filepath.FromSlash(existing.StorageKey))); err != nil {
@@ -1278,8 +1304,8 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			}
 		}
 
-		// SHA-256 deduplication hit — strictly skipped for voice so every voice message gets a fresh file_id & doc_id!
-		if !strings.EqualFold(kind, "voice") {
+		// SHA-256 deduplication hit — strictly skipped for voice and view-once (skipDedup) so every voice/TTL message gets a fresh file_id!
+		if !skipDedup && !strings.EqualFold(kind, "voice") {
 			if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && canReuseExisting(existing) {
 				if len(uploadedThumbBytes) > 0 && existing.ThumbKey == "" {
 					if tk := saveThumbForFile(existing.FileID, uploadedThumbBytes); tk != "" {
@@ -1509,6 +1535,12 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			thumbKey = saveThumbForFile(goFileID, uploadedThumbBytes)
 		}
 
+		storedSHA := shaHex
+		if skipDedup {
+			// R27-Iter4: Omit SHA-256 dedup indexing for view-once (TTL) uploads so they never shadow
+			// permanent media or get returned to any later upload across MemoryStore/Postgres/Direct-OSS.
+			storedSHA = ""
+		}
 		mf := &models.MediaFile{
 			FileID:         goFileID,
 			UploaderUID:    uploaderUID,
@@ -1516,7 +1548,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			FileName:       finalName,
 			MimeType:       mimeType,
 			SizeBytes:      sizeBytes,
-			SHA256:         shaHex,
+			SHA256:         storedSHA,
 			StorageKey:     relKey,
 			ThumbKey:       thumbKey,
 			PreviewKey:     previewKey,
@@ -1557,6 +1589,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 				_ = os.Remove(fullPath)
 			}
 			return nil, 0, 0, err
+		}
+		if skipDedup && g.store != nil {
+			_ = g.store.SetSystemKV(ctx, "ttl_media_file:"+mf.FileID, uploaderUID)
 		}
 		g.setMediaDims(mf.FileID, w, h)
 		g.putMediaFileCache(mf)
@@ -1606,8 +1641,8 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	sum := sha256.Sum256(assembled)
 	shaHex := hex.EncodeToString(sum[:])
 
-	// Reuse existing file on SHA-256 deduplication hit — strictly skipped for voice so every voice message gets a fresh file_id & doc_id!
-	if !strings.EqualFold(kind, "voice") {
+	// Reuse existing file on SHA-256 deduplication hit — strictly skipped for voice and view-once (skipDedup) so every voice/TTL message gets a fresh file_id!
+	if !skipDedup && !strings.EqualFold(kind, "voice") {
 		if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && canReuseExisting(existing) {
 			if len(uploadedThumbBytes) > 0 && existing.ThumbKey == "" {
 				if tk := saveThumbForFile(existing.FileID, uploadedThumbBytes); tk != "" {
@@ -1748,6 +1783,12 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		thumbKey = saveThumbForFile(goFileID, uploadedThumbBytes)
 	}
 
+	storedSHA := shaHex
+	if skipDedup {
+		// R27-Iter4: Omit SHA-256 dedup indexing for view-once (TTL) uploads so they never shadow
+		// permanent media or get returned to any later upload across MemoryStore/Postgres/Direct-OSS.
+		storedSHA = ""
+	}
 	mf := &models.MediaFile{
 		FileID:         goFileID,
 		UploaderUID:    uploaderUID,
@@ -1755,7 +1796,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		FileName:       finalName,
 		MimeType:       mimeType,
 		SizeBytes:      sizeBytes,
-		SHA256:         shaHex,
+		SHA256:         storedSHA,
 		StorageKey:     relKey,
 		ThumbKey:       thumbKey,
 		PreviewKey:     previewKey,
@@ -1771,6 +1812,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	if err := g.store.SaveMediaFile(ctx, mf); err != nil {
 		_ = os.Remove(fullPath)
 		return nil, 0, 0, err
+	}
+	if skipDedup && g.store != nil {
+		_ = g.store.SetSystemKV(ctx, "ttl_media_file:"+mf.FileID, uploaderUID)
 	}
 	_ = g.idMap.FileID(mf.FileID)
 	g.setMediaDims(mf.FileID, w, h)
@@ -1959,16 +2003,29 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		if err := g.checkMediaAllowed(r.ctx, me, "image"); err != nil {
 			return nil, true, err
 		}
-		mf, w, h, err := g.commitInputFile(r.ctx, me.UID, media.File, "image", "image/jpeg")
+		ttl, hasTTL := media.GetTTLSeconds()
+		isTTL := hasTTL && ttl > 0
+		mf, w, h, err := g.commitInputFileWithThumbOpts(r.ctx, me.UID, media.File, nil, "image", "image/jpeg", isTTL)
 		if err != nil {
 			log.Printf("[mtproto] handleUploadMedia photo commitInputFile failed uid=%s err=%v", me.UID, err)
+			var rpcErr *tgerr.Error
+			if errors.As(err, &rpcErr) {
+				return nil, true, rpcErr
+			}
 			return nil, true, tgerr.New(400, "PHOTO_INVALID")
+		}
+		if isTTL && g.store != nil {
+			_ = g.store.SetSystemKV(r.ctx, "ttl_media_file:"+mf.FileID, me.UID)
 		}
 		g.consumeDirectUploadMedia(me.UID, inputFileIDOf(media.File))
 		pid := g.idMap.FileIDNotEqual(mf.FileID, inputFileIDOf(media.File))
-		return &tg.MessageMediaPhoto{
+		mPhoto := &tg.MessageMediaPhoto{
 			Photo: g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID),
-		}, true, nil
+		}
+		if isTTL {
+			mPhoto.SetTTLSeconds(ttl)
+		}
+		return mPhoto, true, nil
 
 	case *tg.InputMediaUploadedDocument:
 		kind := "file"
@@ -2006,11 +2063,20 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		if roundMessage && !g.isFeatureAllowed(r.ctx, me, "allow_video_notes") {
 			return nil, true, tgerr.New(403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
 		}
+		ttl, hasTTL := media.GetTTLSeconds()
+		isTTL := hasTTL && ttl > 0
 		thumbIn, _ := media.GetThumb()
-		mf, w, h, err := g.commitInputFileWithThumb(r.ctx, me.UID, media.File, thumbIn, kind, media.MimeType)
+		mf, w, h, err := g.commitInputFileWithThumbOpts(r.ctx, me.UID, media.File, thumbIn, kind, media.MimeType, isTTL)
 		if err != nil {
 			log.Printf("[mtproto] handleUploadMedia doc commitInputFile failed uid=%s kind=%s mime=%s err=%v", me.UID, kind, media.MimeType, err)
+			var rpcErr *tgerr.Error
+			if errors.As(err, &rpcErr) {
+				return nil, true, rpcErr
+			}
 			return nil, true, tgerr.New(400, "FILE_INVALID")
+		}
+		if isTTL && g.store != nil {
+			_ = g.store.SetSystemKV(r.ctx, "ttl_media_file:"+mf.FileID, me.UID)
 		}
 		g.consumeDirectUploadMedia(me.UID, inputFileIDOf(media.File))
 		// Strictly guarantee returned docID != client's uploaded InputFile.ID so tdesktop clears uploadingData!
@@ -2110,9 +2176,15 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		if kind == "voice" {
 			mDoc.SetVoice(true)
 		}
+		if isTTL {
+			mDoc.SetTTLSeconds(ttl)
+		}
 		return mDoc, true, nil
 
 	case *tg.InputMediaPhoto:
+		if ttl, hasTTL := media.GetTTLSeconds(); hasTTL && ttl > 0 {
+			return nil, true, tgerr.New(400, "MEDIA_TTL_INVALID")
+		}
 		ip, ok := media.ID.(*tg.InputPhoto)
 		if !ok {
 			return nil, true, tgerr.New(400, "PHOTO_INVALID")
@@ -2127,6 +2199,9 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		}, true, nil
 
 	case *tg.InputMediaDocument:
+		if ttl, hasTTL := media.GetTTLSeconds(); hasTTL && ttl > 0 {
+			return nil, true, tgerr.New(400, "MEDIA_TTL_INVALID")
+		}
 		idoc, ok := media.ID.(*tg.InputDocument)
 		if !ok {
 			return nil, true, tgerr.New(400, "DOCUMENT_INVALID")
@@ -2158,6 +2233,22 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 	}
 }
 
+// checkTTLMediaReuseBlocked rejects reusing any burned or active view-once (TTL) media file
+// across messages, stories, profile photos, or saved GIFs (P0-SRV-1 / R27-Iter3).
+func (g *Gateway) checkTTLMediaReuseBlocked(ctx context.Context, goFileID string) error {
+	goFileID = strings.TrimSpace(goFileID)
+	if g == nil || g.store == nil || goFileID == "" {
+		return nil
+	}
+	if burned, bErr := g.store.IsTTLMediaBurned(ctx, goFileID); bErr == nil && burned {
+		return tgerr.New(400, "FILE_REFERENCE_EXPIRED")
+	}
+	if ownerUID, kvErr := g.store.GetSystemKV(ctx, "ttl_media_file:"+goFileID); kvErr == nil && strings.TrimSpace(ownerUID) != "" {
+		return tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+	}
+	return nil
+}
+
 // authorizeExistingMediaReuse verifies AccessHash, caller access (uploader/admin/CanUserAccessMediaFile),
 // and optional source protect_content/noforwards restrictions before allowing an existing tgFileID
 // to be reused in uploadMedia, sendMedia, sendMultiMedia, or saveGif (P0-SRV-1).
@@ -2186,6 +2277,9 @@ func (g *Gateway) authorizeExistingMediaReuse(
 	mf, err := g.store.GetMediaFile(ctx, goFileID)
 	if err != nil || mf == nil {
 		return nil, tgerr.New(400, invalidCode)
+	}
+	if err := g.checkTTLMediaReuseBlocked(ctx, goFileID); err != nil {
+		return nil, err
 	}
 	isAdmin := models.IsAdminRole(me.Role)
 	isUploader := mf.UploaderUID != "" && mf.UploaderUID == me.UID
@@ -2229,7 +2323,7 @@ func sliceUploadBytes(raw []byte, offset int64, limit int) []byte {
 
 func isPublicMTProtoMediaKind(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "sticker", "wallpaper", "miniapp", "brand", "branding":
+	case "sticker", "wallpaper", "miniapp", "brand", "branding", "webpage_thumb":
 		return true
 	default:
 		return false
@@ -2380,6 +2474,11 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 
 	if goFileID == "" {
 		return nil, true, tgerr.New(404, "FILE_ID_INVALID")
+	}
+	if g.store != nil {
+		if burned, bErr := g.store.IsTTLMediaBurned(ctx, goFileID); bErr == nil && burned {
+			return nil, true, tgerr.New(400, "FILE_REFERENCE_EXPIRED")
+		}
 	}
 	mf, err := g.getMediaFileCached(ctx, goFileID)
 	if err != nil || mf == nil {

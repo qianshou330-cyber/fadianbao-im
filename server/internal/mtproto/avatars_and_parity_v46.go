@@ -6,16 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"html"
 	"image"
 	"image/color"
 	"image/jpeg"
-	"io"
 	"math"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
 	"sort"
@@ -497,21 +494,7 @@ func (g *Gateway) buildAvatarVideoSizes(ctx context.Context, videoFileID string,
 // ==================== 3. SSRF-Safe messages.getWebPage ====================
 
 func isBlockedSSRFIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() || ip.IsUnspecified() {
-		return true
-	}
-	if ip4 := ip.To4(); ip4 != nil {
-		// Block CGNAT 100.64.0.0/10, 0.0.0.0/8, 192.0.2.0/24, 198.18.0.0/15, cloud metadata 169.254.169.254
-		if ip4[0] == 0 || (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) ||
-			(ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)) {
-			return true
-		}
-	}
-	return false
+	return isStrictBlockedSSRFIP(ip)
 }
 
 var (
@@ -637,88 +620,11 @@ func parseHTMLOpenGraph(rawHTML string) (title, desc, siteName, imageURL string)
 }
 
 func (g *Gateway) handleMessagesGetWebPage(ctx context.Context, me *models.User, req *tg.MessagesGetWebPageRequest) *tg.MessagesWebPage {
-	if me == nil || !g.isFeatureAllowed(ctx, me, "allow_link_preview") {
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
+	dcID := g.dcID
+	if dcID <= 0 {
+		dcID = 2
 	}
-	rawURL := strings.TrimSpace(req.URL)
-	if rawURL == "" {
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
-	}
-	if !strings.HasPrefix(strings.ToLower(rawURL), "http://") && !strings.HasPrefix(strings.ToLower(rawURL), "https://") {
-		rawURL = "https://" + rawURL
-	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
-	}
-	if ip := net.ParseIP(parsed.Hostname()); ip != nil && isBlockedSSRFIP(ip) {
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
-	}
-	lowHost := strings.ToLower(parsed.Hostname())
-	if lowHost == "localhost" || strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal") {
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
-	}
-	if !allowWebPageFetchForUser(me.UID) {
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
-	}
-
-	fetchCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	httpReq, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, parsed.String(), nil)
-	if err != nil {
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
-	}
-	httpReq.Header.Set("User-Agent", "FaDianBaoBot/4.6 (+https://aiwl2027.com)")
-	httpReq.Header.Set("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5")
-
-	client := ssrfSafeHTTPClient()
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
-	}
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-	if err != nil || len(bodyBytes) == 0 {
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
-	}
-	title, desc, siteName, _ := parseHTMLOpenGraph(string(bodyBytes))
-	if title == "" && desc == "" {
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
-	}
-	if siteName == "" {
-		siteName = parsed.Hostname()
-	}
-	title = models.TruncateRunes(title, 200)
-	desc = models.TruncateRunes(desc, 500)
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(parsed.String() + "|" + title + "|" + desc))
-	wpID := int64(h.Sum64()&0x7fffffffffffffff) + 1
-	wpHash := int(h.Sum64() & 0x7fffffff)
-	if wpHash == 0 {
-		wpHash = 1
-	}
-	if req.Hash != 0 && req.Hash == wpHash {
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageNotModified{}}
-	}
-	displayURL := parsed.Host + parsed.Path
-	wp := &tg.WebPage{
-		ID:         wpID,
-		URL:        parsed.String(),
-		DisplayURL: displayURL,
-		Hash:       wpHash,
-	}
-	wp.SetType("article")
-	wp.SetSiteName(siteName)
-	if title != "" {
-		wp.SetTitle(title)
-	}
-	if desc != "" {
-		wp.SetDescription(desc)
-	}
-	return &tg.MessagesWebPage{Webpage: wp}
+	return g.handleMessagesGetWebPageV4618(ctx, me, req, dcID)
 }
 
 // ==================== 4. Official Parity RPC Handlers ====================
@@ -779,6 +685,9 @@ func (g *Gateway) handlePhotosUpdateProfilePhoto(r *reqCtx) (bin.Encoder, bool, 
 			mf, mErr := g.store.GetMediaFile(r.ctx, goFID)
 			if mErr != nil || mf == nil || mf.UploaderUID != me.UID {
 				return nil, true, tgerr.New(403, "PHOTO_ID_INVALID")
+			}
+			if err := g.checkTTLMediaReuseBlocked(r.ctx, goFID); err != nil {
+				return nil, true, err
 			}
 			avatarURL = "/api/v1/media/" + goFID
 		} else {
@@ -1013,11 +922,44 @@ func (g *Gateway) handleAccountGetNotifyExceptions(r *reqCtx) (bin.Encoder, bool
 	userMap := map[int64]*tg.User{}
 	chatMap := map[int64]*tg.Channel{}
 
+	peerFilter, hasPeerFilter := req.GetPeer()
+	var targetPeerRP *resolvedPeer
+	if hasPeerFilter && peerFilter != nil {
+		if inp, ok := peerFilter.(*tg.InputNotifyPeer); ok && inp.Peer != nil {
+			if rp, pErr := g.resolveInputPeer(r.ctx, me, inp.Peer); pErr == nil && rp != nil {
+				targetPeerRP = rp
+			} else {
+				return &tg.Updates{Date: int(now.Unix())}, true, nil
+			}
+		}
+	}
+
 	for _, p := range prefs {
 		isMuted := p.IsMuted || (p.MuteUntil != nil && p.MuteUntil.After(now))
 		if !isMuted {
 			continue
 		}
+		if hasPeerFilter && peerFilter != nil {
+			switch peerFilter.(type) {
+			case *tg.InputNotifyUsers:
+				if p.ChannelType != models.ChannelTypePerson {
+					continue
+				}
+			case *tg.InputNotifyChats:
+				if p.ChannelType != models.ChannelTypeGroup {
+					continue
+				}
+			case *tg.InputNotifyBroadcasts:
+				if p.ChannelType != models.ChannelTypeGroup {
+					continue
+				}
+			case *tg.InputNotifyPeer:
+				if targetPeerRP == nil || p.ChannelType != targetPeerRP.ChannelType || p.ChannelID != targetPeerRP.TargetID {
+					continue
+				}
+			}
+		}
+
 		ns := tg.PeerNotifySettings{}
 		ns.SetShowPreviews(true)
 		ns.SetSilent(true)
@@ -1029,6 +971,14 @@ func (g *Gateway) handleAccountGetNotifyExceptions(r *reqCtx) (bin.Encoder, bool
 
 		if p.ChannelType == models.ChannelTypeGroup {
 			if grp, err := g.store.GetGroup(r.ctx, p.ChannelID); err == nil && grp != nil {
+				if hasPeerFilter && peerFilter != nil {
+					if _, isChats := peerFilter.(*tg.InputNotifyChats); isChats && grp.Kind == models.GroupKindChannel {
+						continue
+					}
+					if _, isBroad := peerFilter.(*tg.InputNotifyBroadcasts); isBroad && grp.Kind != models.GroupKindChannel {
+						continue
+					}
+				}
 				ch := g.mapChannel(r.ctx, grp, uid)
 				chatMap[ch.ID] = ch
 				updates = append(updates, &tg.UpdateNotifySettings{
@@ -1063,15 +1013,15 @@ func tgFilterToSearchKind(filter tg.MessagesFilterClass) string {
 	case *tg.InputMessagesFilterEmpty:
 		return ""
 	case *tg.InputMessagesFilterPhotos:
-		return "photos"
+		return "photo"
 	case *tg.InputMessagesFilterVideo:
 		return "video"
 	case *tg.InputMessagesFilterPhotoVideo:
 		return "photo_video"
 	case *tg.InputMessagesFilterDocument:
-		return "document"
+		return "file"
 	case *tg.InputMessagesFilterURL:
-		return "url"
+		return "link"
 	case *tg.InputMessagesFilterGif:
 		return "gif"
 	case *tg.InputMessagesFilterVoice:
@@ -1081,52 +1031,373 @@ func tgFilterToSearchKind(filter tg.MessagesFilterClass) string {
 	case *tg.InputMessagesFilterRoundVideo:
 		return "round_video"
 	case *tg.InputMessagesFilterMusic:
-		return "music"
+		return "audio"
+	case *tg.InputMessagesFilterPoll:
+		return "polls"
 	case *tg.InputMessagesFilterPinned:
 		return "pinned"
 	case *tg.InputMessagesFilterChatPhotos:
 		return "chat_photos"
+	case *tg.InputMessagesFilterGeo:
+		return "geo"
+	case *tg.InputMessagesFilterContacts:
+		return "contacts"
+	case *tg.InputMessagesFilterPhoneCalls:
+		return "phone_calls"
+	case *tg.InputMessagesFilterMyMentions:
+		return "my_mentions"
 	default:
 		return ""
 	}
 }
 
+func containsHTTPURLInText(s string) bool {
+	low := strings.ToLower(s)
+	return strings.Contains(low, "http://") || strings.Contains(low, "https://")
+}
+
+func effectiveAuditMsgType(m models.AuditMessage, pm map[string]any) int {
+	if pm != nil {
+		if et := int(asFloat(pm["edited_msg_type"])); et > 0 {
+			return et
+		}
+	}
+	return m.MsgType
+}
+
 // matchSearchFilter checks whether an AuditMessage matches a Telegram MessagesFilterClass.
+// For URL filters it strictly inspects extracted text/caption/link_preview and NEVER raw JSON CDN URLs.
 func matchSearchFilter(m models.AuditMessage, filter tg.MessagesFilterClass) bool {
+	return matchSearchFilterForUser(m, filter, nil, 0)
+}
+
+func matchSearchFilterForUser(m models.AuditMessage, filter tg.MessagesFilterClass, me *models.User, meTGID int64) bool {
 	if filter == nil {
 		return true
 	}
+	var pm map[string]any
+	isJSON := json.Unmarshal([]byte(m.PayloadJSON), &pm) == nil && pm != nil
+	msgType := effectiveAuditMsgType(m, pm)
+	mimeLower := ""
+	fileNameLower := ""
+	mediaKind := ""
+	isAnimated := false
+	isRound := false
+	textVal := ""
+	captionVal := ""
+	if isJSON {
+		if s, _ := pm["mime_type"].(string); s != "" {
+			mimeLower = strings.ToLower(strings.TrimSpace(s))
+		}
+		if s, _ := pm["file_name"].(string); s != "" {
+			fileNameLower = strings.ToLower(strings.TrimSpace(s))
+		}
+		if s, _ := pm["media_kind"].(string); s != "" {
+			mediaKind = strings.ToLower(strings.TrimSpace(s))
+		}
+		if b, _ := pm["is_animated"].(bool); b {
+			isAnimated = true
+		}
+		if b, _ := pm["is_gif"].(bool); b {
+			isAnimated = true
+		}
+		if b, _ := pm["round_message"].(bool); b {
+			isRound = true
+		}
+		if b, _ := pm["is_round"].(bool); b {
+			isRound = true
+		}
+		textVal, _ = pm["text"].(string)
+		captionVal, _ = pm["caption"].(string)
+	}
+	isGIF := msgType != models.MsgTypeSticker && (isAnimated || mimeLower == "image/gif" || strings.HasSuffix(fileNameLower, ".gif"))
+
 	switch filter.(type) {
 	case *tg.InputMessagesFilterEmpty:
 		return true
 	case *tg.InputMessagesFilterPhotos:
-		return m.MsgType == models.MsgTypeImage
+		return msgType == models.MsgTypeImage
 	case *tg.InputMessagesFilterVideo:
-		return m.MsgType == models.MsgTypeVideoNote && !strings.Contains(m.PayloadJSON, `"round_message":true`)
+		return (msgType == models.MsgTypeVideoNote && !isRound) || (msgType == models.MsgTypeFile && strings.HasPrefix(mimeLower, "video/") && !isGIF)
 	case *tg.InputMessagesFilterPhotoVideo:
-		return m.MsgType == models.MsgTypeImage || m.MsgType == models.MsgTypeVideoNote
+		return msgType == models.MsgTypeImage || msgType == models.MsgTypeVideoNote || (msgType == models.MsgTypeFile && strings.HasPrefix(mimeLower, "video/") && !isGIF)
 	case *tg.InputMessagesFilterDocument:
-		return m.MsgType == models.MsgTypeFile && !strings.Contains(m.PayloadJSON, `"is_animated":true`)
+		return msgType == models.MsgTypeFile && !isGIF && !strings.HasPrefix(mimeLower, "audio/") && !strings.HasPrefix(mimeLower, "video/")
 	case *tg.InputMessagesFilterURL:
-		low := strings.ToLower(m.PayloadJSON)
-		return strings.Contains(low, "http://") || strings.Contains(low, "https://")
+		lp := strings.TrimSpace(m.LinkPreviewJSON)
+		if lp != "" && lp != "{}" && !strings.EqualFold(lp, "null") {
+			return true
+		}
+		if isJSON {
+			if rawLP, ok := pm["link_preview"]; ok && rawLP != nil {
+				switch v := rawLP.(type) {
+				case map[string]any:
+					if len(v) > 0 {
+						return true
+					}
+				case string:
+					if strings.TrimSpace(v) != "" && strings.TrimSpace(v) != "{}" {
+						return true
+					}
+				}
+			}
+			return containsHTTPURLInText(textVal) || containsHTTPURLInText(captionVal)
+		}
+		return containsHTTPURLInText(m.PayloadJSON)
 	case *tg.InputMessagesFilterGif:
-		return strings.Contains(m.PayloadJSON, `"is_animated":true`) || strings.Contains(strings.ToLower(m.PayloadJSON), `"image/gif"`)
+		return isGIF
 	case *tg.InputMessagesFilterVoice:
-		return m.MsgType == models.MsgTypeVoice
+		return msgType == models.MsgTypeVoice
 	case *tg.InputMessagesFilterRoundVoice:
-		return m.MsgType == models.MsgTypeVoice || (m.MsgType == models.MsgTypeVideoNote && strings.Contains(m.PayloadJSON, `"round_message":true`))
+		return msgType == models.MsgTypeVoice || isRound
 	case *tg.InputMessagesFilterRoundVideo:
-		return m.MsgType == models.MsgTypeVideoNote && strings.Contains(m.PayloadJSON, `"round_message":true`)
+		return isRound
 	case *tg.InputMessagesFilterMusic:
-		return m.MsgType == models.MsgTypeFile && strings.Contains(strings.ToLower(m.PayloadJSON), `"audio/`)
+		return msgType == models.MsgTypeFile && strings.HasPrefix(mimeLower, "audio/")
+	case *tg.InputMessagesFilterPoll:
+		return msgType == models.MsgTypePoll
 	case *tg.InputMessagesFilterPinned:
 		return true
 	case *tg.InputMessagesFilterChatPhotos:
-		return m.MsgType == models.MsgTypeService && strings.Contains(strings.ToLower(m.PayloadJSON), `"service_action":"chat_edit_photo"`)
+		if isJSON {
+			svc, _ := pm["service_action"].(string)
+			return msgType == models.MsgTypeService && strings.EqualFold(strings.TrimSpace(svc), "chat_edit_photo")
+		}
+		return false
+	case *tg.InputMessagesFilterGeo:
+		return mediaKind == "geo" || mediaKind == "geo_live" || mediaKind == "venue"
+	case *tg.InputMessagesFilterContacts:
+		return mediaKind == "contact"
+	case *tg.InputMessagesFilterPhoneCalls:
+		return msgType == models.MsgTypeCall
+	case *tg.InputMessagesFilterMyMentions:
+		if me == nil {
+			return false
+		}
+		combined := strings.ToLower(textVal + " " + captionVal)
+		if me.Username != "" && strings.Contains(combined, "@"+strings.ToLower(me.Username)) {
+			return true
+		}
+		if isJSON {
+			if rawEnts, ok := pm["entities"].([]any); ok {
+				for _, re := range rawEnts {
+					em, ok := re.(map[string]any)
+					if !ok {
+						continue
+					}
+					et, _ := em["type"].(string)
+					if et == "mention_name" || et == "text_mention" {
+						if uidVal := asInt64(em["user_id"]); uidVal != 0 && meTGID != 0 && uidVal == meTGID {
+							return true
+						}
+						if uidStr, _ := em["user_uid"].(string); uidStr != "" && uidStr == me.UID {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
 	default:
-		return true
+		return false
 	}
+}
+
+func isStoreSupportedSearchMediaFilter(mediaFilter string) bool {
+	switch strings.ToLower(strings.TrimSpace(mediaFilter)) {
+	case "", "photo", "photos", "video", "videos", "media", "photo_video",
+		"document", "file", "documents", "audio", "music", "voice",
+		"round", "round_video", "round_voice", "gif", "gifs", "animation",
+		"poll", "polls", "link", "links", "url", "chat_photos":
+		return true
+	default:
+		return false
+	}
+}
+
+// isMediaFilterAffectedByEditOrPostFilter reports media filters that can be affected by
+// MessagesEditMessage media replacement (payload["edited_msg_type"]) or require MTProto-side
+// post-filtering beyond store m.msg_type columns.
+func isMediaFilterAffectedByEditOrPostFilter(mediaFilter string) bool {
+	switch strings.ToLower(strings.TrimSpace(mediaFilter)) {
+	case "photo", "photos", "video", "videos", "media", "photo_video",
+		"file", "document", "documents", "audio", "music", "voice",
+		"round", "round_video", "round_voice", "gif", "gifs", "animation",
+		"geo", "contacts", "phone_calls", "my_mentions":
+		return true
+	default:
+		return false
+	}
+}
+
+// searchMessagesV34Paginated queries SearchMessagesV34 in Limit: 100 chunks (avoiding the store's
+// >100 -> 40-row clamp) using AnchorID + Direction:"before", deduplicating by MessageID.
+func (g *Gateway) searchMessagesV34Paginated(ctx context.Context, flt models.MessageSearchFilter, maxScan int) ([]models.AuditMessage, int, error) {
+	if maxScan <= 0 {
+		maxScan = 1000
+	}
+	const pageSize = 100
+	cur := flt
+	if cur.AnchorID != "" && strings.TrimSpace(cur.Direction) == "" {
+		cur.Direction = "before"
+	}
+
+	collected := make([]models.AuditMessage, 0, min(maxScan, pageSize))
+	seen := make(map[string]struct{}, min(maxScan, pageSize))
+	storeTotal := 0
+	lastAnchor := cur.AnchorID
+
+	for len(collected) < maxScan {
+		rem := maxScan - len(collected)
+		if rem < pageSize {
+			cur.Limit = rem
+		} else {
+			cur.Limit = pageSize
+		}
+		page, total, err := g.store.SearchMessagesV34(ctx, cur)
+		if err != nil {
+			if len(collected) > 0 {
+				return collected, storeTotal, nil
+			}
+			return nil, 0, err
+		}
+		if storeTotal == 0 && total > 0 {
+			storeTotal = total
+		}
+		if len(page) == 0 {
+			break
+		}
+		added := 0
+		for i := range page {
+			id := page[i].MessageID
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			collected = append(collected, page[i])
+			added++
+		}
+		if len(page) < cur.Limit || added == 0 {
+			break
+		}
+		nextAnchor := page[len(page)-1].MessageID
+		if nextAnchor == "" || nextAnchor == lastAnchor {
+			break
+		}
+		lastAnchor = nextAnchor
+		cur.AnchorID = nextAnchor
+		cur.BeforeID = ""
+		cur.Direction = "before"
+	}
+	return collected, storeTotal, nil
+}
+
+func (g *Gateway) searchMessagesForCalendarOrPositions(
+	ctx context.Context,
+	me *models.User,
+	rp *resolvedPeer,
+	filter tg.MessagesFilterClass,
+	savedPeerIn tg.InputPeerClass,
+	hasSavedPeer bool,
+	offsetID int,
+	offsetDate int,
+	limit int,
+) ([]models.AuditMessage, int, error) {
+	mediaFilter, isPinned, unsupported := messagesFilterToMediaFilter(filter)
+	if unsupported {
+		return nil, 0, nil
+	}
+	var savedPeerKey string
+	if hasSavedPeer && savedPeerIn != nil && rp.ChannelType == models.ChannelTypePerson && rp.TargetID == me.UID {
+		if sp, err := g.resolveInputPeer(ctx, me, savedPeerIn); err == nil && sp != nil {
+			if sp.ChannelType == models.ChannelTypeGroup {
+				savedPeerKey = "c:" + sp.TargetID
+			} else if sp.TargetID != "" {
+				savedPeerKey = "u:" + sp.TargetID
+			}
+		}
+	}
+
+	var candidates []models.AuditMessage
+	storeTotal := 0
+	storeFilter := mediaFilter
+	if isPinned {
+		pins, _ := g.store.ListChannelPins(ctx, rp.ChannelKey, rp.ChannelType)
+		settings, _ := g.store.GetSettings(ctx)
+		retainRecalled := g.shouldRetainRecalledForViewer(ctx, settings, me.UID)
+		hiddenCache := map[string]map[string]struct{}{}
+		clearCache := map[string]*time.Time{}
+		for _, p := range pins {
+			if am, err := g.store.GetAuditMessage(ctx, p.MessageID); err == nil && am != nil {
+				if am.ChannelID != rp.ChannelKey || am.ChannelType != rp.ChannelType {
+					continue
+				}
+				if am.IsRecalled && !retainRecalled {
+					continue
+				}
+				if g.isAuditHiddenForViewer(ctx, me.UID, am, hiddenCache, clearCache) {
+					continue
+				}
+				candidates = append(candidates, *am)
+			}
+		}
+	} else {
+		if !isStoreSupportedSearchMediaFilter(storeFilter) || isMediaFilterAffectedByEditOrPostFilter(storeFilter) {
+			storeFilter = ""
+		}
+		flt := models.MessageSearchFilter{
+			UserUID:     me.UID,
+			ChannelKey:  rp.ChannelKey,
+			ChannelType: rp.ChannelType,
+			MediaFilter: storeFilter,
+		}
+		if offsetDate > 0 {
+			t := time.Unix(int64(offsetDate), 0)
+			flt.MaxDate = &t
+		}
+		if offsetID > 0 {
+			if anchorGo := g.idMap.ResolveGoMsgID(offsetID); anchorGo != "" {
+				flt.AnchorID = anchorGo
+				flt.Direction = "before"
+			}
+		}
+		var err error
+		candidates, storeTotal, err = g.searchMessagesV34Paginated(ctx, flt, 1000)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+
+	meTGID := g.idMap.UserID(ctx, g.store, me.UID)
+	filtered := make([]models.AuditMessage, 0, len(candidates))
+	for i := range candidates {
+		m := candidates[i]
+		if !isPinned && !matchSearchFilterForUser(m, filter, me, meTGID) {
+			continue
+		}
+		if savedPeerKey != "" && savedMessagePeerKey(m.PayloadJSON, me.UID) != savedPeerKey {
+			continue
+		}
+		tgID := m.TGMsgID
+		if tgID <= 0 {
+			tgID = g.idMap.MsgID(m.MessageID)
+		}
+		if offsetID > 0 && tgID >= offsetID {
+			continue
+		}
+		if offsetDate > 0 && int(m.CreatedAt.Unix()) > offsetDate {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	total := len(filtered)
+	if !isPinned && storeFilter == mediaFilter && savedPeerKey == "" && offsetID == 0 && offsetDate == 0 && len(filtered) == len(candidates) && storeTotal > total {
+		total = storeTotal
+	}
+	if limit > 0 && len(filtered) > limit {
+		filtered = filtered[:limit]
+	}
+	return filtered, total, nil
 }
 
 func (g *Gateway) handleMessagesGetSearchResultsCalendar(r *reqCtx) (bin.Encoder, bool, error) {
@@ -1146,18 +1417,10 @@ func (g *Gateway) handleMessagesGetSearchResultsCalendar(r *reqCtx) (bin.Encoder
 		return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 	}
 
-	settings, _ := g.store.GetSettings(r.ctx)
-	retainRecalled := g.shouldRetainRecalledForViewer(r.ctx, settings, me.UID)
-	matched, totalCount, err := g.store.SearchChannelMessagesByFilter(r.ctx, models.TGChannelSearchQuery{
-		ChannelID:       rp.ChannelKey,
-		ChannelType:     rp.ChannelType,
-		ViewerUID:       me.UID,
-		FilterKind:      tgFilterToSearchKind(req.Filter),
-		OffsetID:        req.OffsetID,
-		OffsetDate:      req.OffsetDate,
-		Limit:           1000,
-		ExcludeRecalled: !retainRecalled,
-	})
+	savedPeer, hasSavedPeer := req.GetSavedPeerID()
+	matched, totalCount, err := g.searchMessagesForCalendarOrPositions(
+		r.ctx, me, rp, req.Filter, savedPeer, hasSavedPeer, req.OffsetID, req.OffsetDate, 1000,
+	)
 	if err != nil {
 		return nil, true, tgerr.New(500, "INTERNAL")
 	}
@@ -1266,21 +1529,14 @@ func (g *Gateway) handleMessagesGetSearchResultsPositions(r *reqCtx) (bin.Encode
 		return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 	}
 
-	settings, _ := g.store.GetSettings(r.ctx)
-	retainRecalled := g.shouldRetainRecalledForViewer(r.ctx, settings, me.UID)
 	limit := req.Limit
 	if limit <= 0 || limit > 100 {
 		limit = 100
 	}
-	allMatched, totalCount, err := g.store.SearchChannelMessagesByFilter(r.ctx, models.TGChannelSearchQuery{
-		ChannelID:       rp.ChannelKey,
-		ChannelType:     rp.ChannelType,
-		ViewerUID:       me.UID,
-		FilterKind:      tgFilterToSearchKind(req.Filter),
-		OffsetID:        req.OffsetID,
-		Limit:           limit,
-		ExcludeRecalled: !retainRecalled,
-	})
+	savedPeer, hasSavedPeer := req.GetSavedPeerID()
+	allMatched, totalCount, err := g.searchMessagesForCalendarOrPositions(
+		r.ctx, me, rp, req.Filter, savedPeer, hasSavedPeer, req.OffsetID, 0, limit,
+	)
 	if err != nil {
 		return nil, true, tgerr.New(500, "INTERNAL")
 	}
@@ -1402,7 +1658,7 @@ func (g *Gateway) handleMessagesGetReplies(r *reqCtx) (bin.Encoder, bool, error)
 	if err != nil {
 		return nil, true, err
 	}
-	if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+	if !g.canReadChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 		return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 	}
 
@@ -1419,6 +1675,38 @@ func (g *Gateway) handleMessagesGetReplies(r *reqCtx) (bin.Encoder, bool, error)
 
 	if rp.ChannelType == models.ChannelTypeGroup {
 		grp, _ = g.store.GetGroup(r.ctx, rp.TargetID)
+		// Round 27 (P0-SRV-1): Support broadcast channel & linked discussion post comments!
+		if grp != nil {
+			var broadcastGrp, discGrp *models.Group
+			var postAudit *models.AuditMessage
+			postGoID := g.idMap.ResolveGoMsgID(req.MsgID)
+			if grp.Kind == models.GroupKindChannel {
+				broadcastGrp = grp
+				if strings.TrimSpace(grp.LinkedDiscussionGroupID) != "" {
+					discGrp, _ = g.store.GetGroup(r.ctx, grp.LinkedDiscussionGroupID)
+				}
+				if postGoID != "" {
+					if am, aErr := g.store.GetAuditMessage(r.ctx, postGoID); aErr == nil && am != nil && am.ChannelID == grp.GroupID {
+						postAudit = am
+					}
+				}
+			} else if strings.TrimSpace(grp.LinkedDiscussionGroupID) != "" && postGoID != "" {
+				if linked, lErr := g.store.GetGroup(r.ctx, grp.LinkedDiscussionGroupID); lErr == nil && linked != nil && linked.Kind == models.GroupKindChannel {
+					if am, aErr := g.store.GetAuditMessage(r.ctx, postGoID); aErr == nil && am != nil && am.ChannelID == linked.GroupID {
+						broadcastGrp = linked
+						discGrp = grp
+						postAudit = am
+					}
+				}
+			}
+
+			if broadcastGrp != nil {
+				if !g.isFeatureAllowed(r.ctx, me, "allow_channel_comments") {
+					return nil, true, tgerr.New(403, "CHANNEL_COMMENTS_DISABLED_BY_ADMIN")
+				}
+				return g.buildChannelPostCommentsResponse(r.ctx, me, broadcastGrp, discGrp, postAudit, &req, limit)
+			}
+		}
 		topicID, aliases, includeUntagged, matchedTopic = g.resolveTopicByTopMsgID(r.ctx, rp.TargetID, req.MsgID)
 	} else {
 		topicID = g.idMap.ResolveGoMsgID(req.MsgID)
@@ -1494,6 +1782,150 @@ func (g *Gateway) handleMessagesGetReplies(r *reqCtx) (bin.Encoder, bool, error)
 
 	return &tg.MessagesMessages{
 		Messages: tgMsgs,
+		Chats:    mapValuesChats(chatMap),
+		Users:    mapValuesUsers(userMap),
+	}, true, nil
+}
+
+func (g *Gateway) buildChannelPostCommentsResponse(
+	ctx context.Context,
+	me *models.User,
+	broadcastGrp *models.Group,
+	discGrp *models.Group,
+	postAudit *models.AuditMessage,
+	req *tg.MessagesGetRepliesRequest,
+	limit int,
+) (bin.Encoder, bool, error) {
+	if postAudit == nil {
+		return nil, true, tgerr.New(400, "MSG_ID_INVALID")
+	}
+	postTGID := g.idMap.MsgID(postAudit.MessageID)
+	targetGrp := discGrp
+	if targetGrp == nil {
+		targetGrp = broadcastGrp
+	}
+	userMap := map[int64]*tg.User{}
+	chatMap := map[int64]*tg.Channel{}
+	meTG := g.mapUser(ctx, me, me.UID, true)
+	userMap[meTG.ID] = meTG
+
+	bCh := g.mapChannel(ctx, broadcastGrp, me.UID)
+	chatMap[bCh.ID] = bCh
+	targetCh := bCh
+	if discGrp != nil {
+		dCh := g.mapChannel(ctx, discGrp, me.UID)
+		chatMap[dCh.ID] = dCh
+		targetCh = dCh
+	}
+
+	settings, _ := g.store.GetSettings(ctx)
+	retainRecalled := g.shouldRetainRecalledForViewer(ctx, settings, me.UID)
+
+	type commentItem struct {
+		msg       *tg.Message
+		createdAt time.Time
+	}
+	seenIDs := make(map[int]bool)
+	seenGoIDs := make(map[string]bool)
+	combined := make([]commentItem, 0, 32)
+
+	// 1. Discussion-group replies tagged with this broadcast post.
+	if discGrp != nil {
+		aliases := []string{postAudit.MessageID, "post:" + postAudit.MessageID, "top_" + strconv.Itoa(postTGID)}
+		discMsgs, _, _ := g.store.ListChannelMessagesByTGID(ctx, models.TGHistoryQuery{
+			ChannelID:       discGrp.GroupID,
+			ChannelType:     models.ChannelTypeGroup,
+			Limit:           200,
+			TopicID:         postAudit.MessageID,
+			TopicAliases:    aliases,
+			ViewerUID:       me.UID,
+			ExcludeRecalled: !retainRecalled,
+		})
+		for i := range discMsgs {
+			if discMsgs[i].IsRecalled && !retainRecalled {
+				continue
+			}
+			tgM, us, cs := g.mapAuditMessage(ctx, &discMsgs[i], me.UID)
+			if seenIDs[tgM.ID] {
+				continue
+			}
+			seenIDs[tgM.ID] = true
+			seenGoIDs[discMsgs[i].MessageID] = true
+			collectUsersAndChats(userMap, chatMap, us, cs)
+			combined = append(combined, commentItem{msg: tgM, createdAt: discMsgs[i].CreatedAt})
+		}
+	}
+
+	// 2. Store-backed REST/ChannelComment entries for this broadcast post.
+	if comments, cErr := g.store.ListChannelComments(ctx, postAudit.MessageID, 200); cErr == nil {
+		for _, c := range comments {
+			if c.CommentID != "" {
+				if seenGoIDs[c.CommentID] {
+					continue
+				}
+				if cmAudit, aErr := g.store.GetAuditMessage(ctx, c.CommentID); aErr == nil && cmAudit != nil && cmAudit.IsRecalled && !retainRecalled {
+					continue
+				}
+			}
+			cid := g.idMap.MsgID("comment:" + c.CommentID)
+			if seenIDs[cid] {
+				continue
+			}
+			seenIDs[cid] = true
+			fromTGID := g.idMap.UserID(ctx, g.store, c.FromUID)
+			if c.FromUID != "" {
+				if u, uErr := g.store.GetUserByUID(ctx, c.FromUID); uErr == nil && u != nil {
+					tu := g.mapUser(ctx, u, me.UID, u.UID == me.UID)
+					userMap[tu.ID] = tu
+					fromTGID = tu.ID
+				}
+			}
+			rh := &tg.MessageReplyHeader{}
+			rh.SetReplyToMsgID(postTGID)
+			rh.SetReplyToTopID(postTGID)
+			m := &tg.Message{
+				ID:      cid,
+				Out:     c.FromUID == me.UID,
+				FromID:  &tg.PeerUser{UserID: fromTGID},
+				PeerID:  &tg.PeerChannel{ChannelID: targetCh.ID},
+				ReplyTo: rh,
+				Date:    int(c.CreatedAt.Unix()),
+				Message: c.Text,
+			}
+			combined = append(combined, commentItem{msg: m, createdAt: c.CreatedAt})
+		}
+	}
+
+	// Sort newest-first (standard Telegram getReplies order) and apply OffsetID/MaxID/MinID/Limit.
+	sort.Slice(combined, func(i, j int) bool {
+		if !combined[i].createdAt.Equal(combined[j].createdAt) {
+			return combined[i].createdAt.After(combined[j].createdAt)
+		}
+		return combined[i].msg.ID > combined[j].msg.ID
+	})
+	total := len(combined)
+	out := make([]tg.MessageClass, 0, min(limit, total))
+	for _, item := range combined {
+		mid := item.msg.ID
+		if req.OffsetID > 0 && mid >= req.OffsetID {
+			continue
+		}
+		if req.MaxID > 0 && mid >= req.MaxID {
+			continue
+		}
+		if req.MinID > 0 && mid <= req.MinID {
+			continue
+		}
+		out = append(out, item.msg)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return &tg.MessagesChannelMessages{
+		Inexact:  false,
+		Pts:      g.currentChannelPts(targetGrp.GroupID),
+		Count:    total,
+		Messages: out,
 		Chats:    mapValuesChats(chatMap),
 		Users:    mapValuesUsers(userMap),
 	}, true, nil

@@ -1,17 +1,26 @@
 // Maps FaDianBao Go v3.4 DTOs into official Telegram Web A Api* types
 import type {
+  ApiAudio,
   ApiChat,
   ApiChatAdminRights,
   ApiChatBannedRights,
   ApiChatFullInfo,
   ApiChatMember,
+  ApiContact,
   ApiGroupCall,
+  ApiLocation,
   ApiMediaTodo,
   ApiMessage,
   ApiMessageEntity,
+  ApiMessageForwardInfo,
+  ApiPeerReaction,
+  ApiPhoneCallDiscardReason,
   ApiPhoto,
   ApiPoll,
   ApiPollResults,
+  ApiReaction,
+  ApiReactionCount,
+  ApiReactions,
   ApiSession,
   ApiSticker,
   ApiStory,
@@ -389,6 +398,7 @@ export interface ServerEntityDTO {
   language?: string;
   document_id?: string;
   user_id?: string;
+  collapsed?: boolean;
 }
 
 const API_TO_SERVER_ENTITY: Record<string, string> = {
@@ -468,6 +478,15 @@ export function apiEntitiesToServerEntities(entities?: ApiMessageEntity[]): Serv
     if ('language' in ent && ent.language) dto.language = String(ent.language);
     if ('documentId' in ent && ent.documentId) dto.document_id = String(ent.documentId);
     if ('userId' in ent && ent.userId) dto.user_id = String(ent.userId);
+    if (
+      ent.type === ApiMessageEntityTypes.Blockquote
+      && (
+        ('canCollapse' in ent && Boolean(ent.canCollapse))
+        || ('collapsed' in ent && Boolean((ent as { collapsed?: boolean }).collapsed))
+      )
+    ) {
+      dto.collapsed = true;
+    }
     out.push(dto);
   }
   return out;
@@ -526,8 +545,8 @@ export function serverEntitiesToApiEntities(raw?: any[]): ApiMessageEntity[] | u
         type: ApiMessageEntityTypes.Blockquote,
         offset,
         length,
-        ...(ent.collapsed ? { canCollapse: true } : {}),
-      } as any);
+        ...(ent.collapsed || ent.can_collapse || ent.canCollapse ? { canCollapse: true } : {}),
+      });
     } else {
       out.push({
         type: apiType as any,
@@ -1136,7 +1155,7 @@ export function mapGoSessionToApiSession(
     dateCreated: isoToUnixSec(s.created_at),
     dateActive: isoToUnixSec(s.last_active_at),
     ip: '安全加密连接',
-    country: '安全加密连接',
+    country: '',
     region: '',
     areCallsEnabled: true,
     areSecretChatsEnabled: false,
@@ -1384,11 +1403,185 @@ export function mapGoGroupCallToApiGroupCall(gc: any, currentUid?: string): ApiG
   };
 }
 
+export function parseGoReactionKey(rawKey: string): ApiReaction | undefined {
+  const trimmed = String(rawKey || '').trim();
+  if (!trimmed) return undefined;
+  const customMatch = trimmed.match(/^(?:ce|custom):(.*)$/i);
+  if (customMatch) {
+    const docId = customMatch[1].trim();
+    if (!docId) return undefined;
+    return { type: 'custom', documentId: docId };
+  }
+  return { type: 'emoji', emoticon: trimmed };
+}
+
+export function mapGoReactionsToApiReactions(
+  raw: Record<string, string[]> | undefined,
+  currentUid?: string,
+  addedDate = Math.floor(Date.now() / 1000),
+): ApiReactions | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const grouped = new Map<string, { reaction: ApiReaction; uids: Set<string> }>();
+
+  for (const [rawKey, rawUids] of Object.entries(raw)) {
+    const key = String(rawKey || '').trim();
+    if (!key || !Array.isArray(rawUids)) continue;
+    const reaction = parseGoReactionKey(key);
+    if (!reaction) continue;
+    const trimmedUids = rawUids.map((u) => String(u || '').trim()).filter(Boolean);
+    if (trimmedUids.length === 0) continue;
+    const canonicalKey = reaction.type === 'custom'
+      ? `ce:${reaction.documentId}`
+      : `emoji:${reaction.emoticon}`;
+    let entry = grouped.get(canonicalKey);
+    if (!entry) {
+      entry = { reaction, uids: new Set<string>() };
+      grouped.set(canonicalKey, entry);
+    }
+    for (const uid of trimmedUids) {
+      entry.uids.add(uid);
+    }
+  }
+
+  const results: ApiReactionCount[] = [];
+  const recentReactions: ApiPeerReaction[] = [];
+  let chosenIdx = 0;
+
+  for (const { reaction, uids: uidSet } of grouped.values()) {
+    const uids = Array.from(uidSet);
+    if (uids.length === 0) continue;
+    const isChosen = Boolean(currentUid && uidSet.has(currentUid));
+    results.push({
+      reaction,
+      count: uids.length,
+      ...(isChosen ? { chosenOrder: chosenIdx++ } : {}),
+    });
+    for (const uid of uids.slice(0, 3)) {
+      if (recentReactions.length >= 10) break;
+      recentReactions.push({
+        peerId: goUserIdToTgId(uid),
+        reaction,
+        addedDate,
+        ...(uid === currentUid ? { isOwn: true } : {}),
+      });
+    }
+  }
+
+  if (results.length === 0) return undefined;
+  return {
+    canSeeList: true,
+    results,
+    ...(recentReactions.length > 0 ? { recentReactions } : {}),
+  };
+}
+
+function inferAudioMimeType(fileNameOrPath: string, rawMime: string): string {
+  const lowerMime = String(rawMime || '').toLowerCase();
+  if (lowerMime.startsWith('audio/')) return rawMime;
+  const lower = String(fileNameOrPath || '').split('?')[0].toLowerCase();
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.m4a') || lower.endsWith('.mp4')) return 'audio/mp4';
+  if (lower.endsWith('.flac')) return 'audio/flac';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.aac')) return 'audio/aac';
+  if (lower.endsWith('.opus')) return 'audio/opus';
+  if (lower.endsWith('.ogg')) return 'audio/ogg';
+  return 'audio/mpeg';
+}
+
+function normalizePhoneCallDiscardReason(raw: unknown): ApiPhoneCallDiscardReason | undefined {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return undefined;
+  if (s === 'missed' || s === 'timeout' || s === 'no_answer') return 'missed';
+  if (s === 'busy' || s === 'declined' || s === 'rejected' || s === 'canceled' || s === 'cancelled') return 'busy';
+  if (s === 'disconnect' || s === 'disconnected' || s === 'failed' || s === 'error') return 'disconnect';
+  if (s === 'hangup' || s === 'ended' || s === 'completed' || s === 'normal') return 'hangup';
+  return undefined;
+}
+
+function parseLocationPayload(payload: Record<string, any>, msgType: number): ApiLocation | undefined {
+  const rawLoc = (payload.location && typeof payload.location === 'object' ? payload.location : undefined)
+    || (payload.geo && typeof payload.geo === 'object' ? payload.geo : undefined);
+  const kindLower = String(payload.kind || payload.media_type || '').toLowerCase();
+  const hasTopCoords = typeof payload.lat === 'number' && typeof (payload.long ?? payload.lng ?? payload.longitude) === 'number';
+  const hasTopLatLong = typeof payload.latitude === 'number' && typeof (payload.longitude ?? payload.lng ?? payload.long) === 'number';
+  if (!rawLoc && !hasTopCoords && !hasTopLatLong && kindLower !== 'location' && msgType !== 14) {
+    return undefined;
+  }
+  const src = rawLoc || payload;
+  const lat = Number(src.lat ?? src.latitude);
+  const long = Number(src.long ?? src.lng ?? src.longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(long)) return undefined;
+  const accuracyRaw = Number(src.accuracy_radius ?? src.accuracyRadius);
+  const geo = {
+    lat,
+    long,
+    accessHash: String(src.access_hash ?? src.accessHash ?? '0'),
+    ...(Number.isFinite(accuracyRaw) && accuracyRaw > 0 ? { accuracyRadius: Math.round(accuracyRaw) } : {}),
+  };
+  const periodRaw = Number(src.period ?? src.live_period ?? payload.period ?? 0);
+  if (Number.isFinite(periodRaw) && periodRaw > 0) {
+    const headingRaw = Number(src.heading ?? payload.heading);
+    return {
+      mediaType: 'geoLive',
+      geo,
+      period: Math.round(periodRaw),
+      ...(Number.isFinite(headingRaw) && headingRaw >= 0 ? { heading: Math.round(headingRaw) } : {}),
+    };
+  }
+  const title = String(src.title ?? payload.venue_title ?? '').trim();
+  const address = String(src.address ?? payload.venue_address ?? '').trim();
+  if (title || address) {
+    return {
+      mediaType: 'venue',
+      geo,
+      title: title || address,
+      address: address || title,
+      provider: String(src.provider ?? ''),
+      venueId: String(src.venue_id ?? src.venueId ?? ''),
+      venueType: String(src.venue_type ?? src.venueType ?? ''),
+    };
+  }
+  return {
+    mediaType: 'geo',
+    geo,
+  };
+}
+
+function parseContactPayload(payload: Record<string, any>, msgType: number): ApiContact | undefined {
+  const rawContact = payload.contact && typeof payload.contact === 'object' ? payload.contact : undefined;
+  const kindLower = String(payload.kind || payload.media_type || '').toLowerCase();
+  if (!rawContact && kindLower !== 'contact' && msgType !== 15) {
+    return undefined;
+  }
+  const src = rawContact || payload;
+  const firstName = String(src.first_name ?? src.firstName ?? src.name ?? '').trim();
+  const lastName = String(src.last_name ?? src.lastName ?? '').trim();
+  const phoneNumber = String(src.phone_number ?? src.phoneNumber ?? src.phone ?? '').trim();
+  if (!firstName && !lastName && !phoneNumber) return undefined;
+  const rawUid = String(src.user_uid ?? src.uid ?? '').trim();
+  const rawUserId = String(src.user_id ?? src.userId ?? '').trim();
+  let userId = '0';
+  if (rawUid) {
+    userId = goUserIdToTgId(rawUid);
+  } else if (rawUserId && rawUserId !== '0') {
+    userId = /^-?\d+$/.test(rawUserId) ? rawUserId : goUserIdToTgId(rawUserId);
+  }
+  return {
+    mediaType: 'contact',
+    firstName: firstName || phoneNumber || '联系人',
+    lastName,
+    phoneNumber,
+    userId,
+  };
+}
+
 export function mapGoAuditMessageToApiMessage(
   msg: GoAuditMessage,
   tgChatId: string,
   currentUid?: string,
   groupId?: string,
+  hasLinkedDiscussion?: boolean,
 ): ApiMessage {
   let payload: Record<string, any> = {};
   try {
@@ -1442,8 +1635,8 @@ export function mapGoAuditMessageToApiMessage(
   const fileSize = Number(payload.size_bytes || payload.file_size || payload.size || 0);
   const mimeType = payload.mime_type || 'application/octet-stream';
   // Globally unique immutable media key per message (prevents cross-chat cache collisions when tgMsgId repeats!)
-  const safeGoMsgId = String(msg.message_id || '').replace(/[^a-zA-Z0-9_-]/g, '');
-  const uniqueMediaKey = safeGoMsgId || `${tgChatId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${tgMsgId}`;
+  const safeMediaKeyBase = String(payload.media_cache_key || msg.message_id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const uniqueMediaKey = safeMediaKeyBase || `${tgChatId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${tgMsgId}`;
 
   const lowerMime = String(mimeType || '').toLowerCase();
   const lowerFileName = String(fileName || '').toLowerCase();
@@ -1560,6 +1753,30 @@ export function mapGoAuditMessageToApiMessage(
         type: 'chatDeletePhoto',
       };
     }
+  } else if (msgType === 10 || payload.call_event === true) {
+    // Native clickable phone/video call history bubble (MessagePhoneCall)
+    const rawDuration = Number(payload.call_duration ?? payload.duration ?? 0);
+    const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration) : undefined;
+    const reason = normalizePhoneCallDiscardReason(payload.reason ?? payload.discard_reason ?? payload.call_status);
+    content.action = {
+      mediaType: 'action',
+      type: 'phoneCall',
+      callId: String(payload.call_id || msg.message_id || tgMsgId),
+      ...(payload.is_video ? { isVideo: true as const } : {}),
+      ...(reason ? { reason } : {}),
+      ...(duration !== undefined ? { duration } : {}),
+    };
+  } else if (msgType === 12 || (payload.dice_emoticon && payload.dice_value !== undefined)) {
+    // Native 3D animated Dice / Dart / Basketball / Football / Bowling / Slot Machine
+    const emoticon = String(payload.dice_emoticon || payload.emoticon || payload.emoji || '🎲').trim() || '🎲';
+    const rawDiceVal = Math.trunc(Number(payload.dice_value ?? payload.value ?? 1));
+    const maxDiceVal = emoticon === '🎰' ? 64 : (emoticon === '🏀' || emoticon === '⚽' ? 5 : 6);
+    const value = Number.isFinite(rawDiceVal) && rawDiceVal >= 1 ? Math.min(maxDiceVal, rawDiceVal) : 1;
+    content.dice = {
+      mediaType: 'dice',
+      emoticon,
+      value,
+    };
   } else if (msgType === 11 && payload.todo) {
     // Collaborative TodoList (Checklist)
     content.todo = mapGoTodoToApiMediaTodo(payload.todo);
@@ -1647,19 +1864,62 @@ export function mapGoAuditMessageToApiMessage(
     if (mediaTtlSeconds) content.ttlSeconds = mediaTtlSeconds;
     if (rawText) content.text = { text: rawText };
   } else if (msgType === 3 && (mediaUrl || mediaFileId)) {
-    // Uncompressed Original File / Document
-    const docId = `fdbd_${uniqueMediaKey}`;
-    registerMediaUrl(`document${docId}`, mediaUrl, mimeType, origFallbackUrl);
-    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType, origFallbackUrl);
-    registerDirectStreamUrl(`document${docId}`, mediaUrl);
-    content.document = {
-      mediaType: 'document',
-      id: docId,
-      fileName,
-      size: fileSize || 1024,
-      mimeType,
-      timestamp: date,
-    };
+    const audioExtRe = /\.(mp3|m4a|flac|wav|aac|opus|ogg)$/i;
+    const hasAudioNameExt = audioExtRe.test(lowerFileName);
+    const hasAudioPathExt = audioExtRe.test(lowerMediaPath);
+    const isAudioFile = lowerMime.startsWith('audio/')
+      || String(payload.kind || '').toLowerCase() === 'audio'
+      || hasAudioNameExt
+      || hasAudioPathExt;
+    if (isAudioFile) {
+      // Music / Audio file wired into global AudioPlayer
+      const audioId = `fdba_${uniqueMediaKey}`;
+      const resolvedAudioMime = inferAudioMimeType(hasAudioNameExt ? lowerFileName : lowerMediaPath, mimeType);
+      let resolvedAudioFileName = fileName;
+      if ((!resolvedAudioFileName || resolvedAudioFileName === 'file') && hasAudioPathExt) {
+        const rawBase = String(mediaUrl || '').split('?')[0].split('/').pop() || '';
+        if (rawBase) {
+          try {
+            resolvedAudioFileName = decodeURIComponent(rawBase);
+          } catch {
+            resolvedAudioFileName = rawBase;
+          }
+        }
+      }
+      registerMediaUrl(`document${audioId}`, mediaUrl, resolvedAudioMime, origFallbackUrl);
+      registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, resolvedAudioMime, origFallbackUrl);
+      registerDirectStreamUrl(`document${audioId}`, mediaUrl);
+      const rawDurMs = Number(payload.duration_ms || 0);
+      const rawDurSec = Number(payload.duration || 0);
+      const duration = rawDurMs > 0
+        ? Math.max(1, Math.round(rawDurMs / 1000))
+        : (rawDurSec > 0 ? Math.max(1, Math.round(rawDurSec)) : 0);
+      const audio: ApiAudio = {
+        mediaType: 'audio',
+        id: audioId,
+        size: fileSize || 1024,
+        mimeType: resolvedAudioMime,
+        fileName: resolvedAudioFileName,
+        duration,
+        ...(payload.title ? { title: String(payload.title) } : {}),
+        ...(payload.performer ? { performer: String(payload.performer) } : {}),
+      };
+      content.audio = audio;
+    } else {
+      // Uncompressed Original File / Document
+      const docId = `fdbd_${uniqueMediaKey}`;
+      registerMediaUrl(`document${docId}`, mediaUrl, mimeType, origFallbackUrl);
+      registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType, origFallbackUrl);
+      registerDirectStreamUrl(`document${docId}`, mediaUrl);
+      content.document = {
+        mediaType: 'document',
+        id: docId,
+        fileName,
+        size: fileSize || 1024,
+        mimeType,
+        timestamp: date,
+      };
+    }
     if (rawText) content.text = { text: rawText };
   } else if (msgType === 4 && (mediaUrl || mediaFileId)) {
     // Voice message (direct Range streaming + 1x / 1.5x / 2x speed playback!)
@@ -1678,9 +1938,8 @@ export function mapGoAuditMessageToApiMessage(
       id: voiceId,
       duration: Math.max(1, Math.round(Number(payload.duration_ms || 3000) / 1000)),
       size: fileSize || 4096,
-      waveform: decodedWaveformBytes && decodedWaveformBytes.length > 0
-        ? decodedWaveformBytes
-        : [4, 12, 22, 16, 28, 19, 10, 24, 30, 18, 14, 22, 26, 15, 9, 18, 25, 19, 12, 8],
+      // Omit fake waveform placeholder when server did not supply one so TrackRow decodes real waveform
+      ...(decodedWaveformBytes && decodedWaveformBytes.length > 0 ? { waveform: decodedWaveformBytes } : {}),
     };
     if (rawText) content.text = { text: rawText };
   } else if (msgType === 7) {
@@ -1728,6 +1987,16 @@ export function mapGoAuditMessageToApiMessage(
       };
       content.sticker = sticker;
     }
+  } else {
+    const parsedLocation = parseLocationPayload(payload, msgType);
+    if (parsedLocation) {
+      content.location = parsedLocation;
+    } else {
+      const parsedContact = parseContactPayload(payload, msgType);
+      if (parsedContact) {
+        content.contact = parsedContact;
+      }
+    }
   }
   const parsedEntities = serverEntitiesToApiEntities(payload.entities);
 
@@ -1758,16 +2027,20 @@ export function mapGoAuditMessageToApiMessage(
     content.action
     || content.photo
     || content.document
+    || content.audio
     || content.voice
     || content.sticker
     || content.video
+    || content.dice
+    || content.location
+    || content.contact
     || content.pollId
     || content.todo
     || content.webPage,
   );
   if (content.text && parsedEntities && !msg.is_recalled) {
     content.text = { text: content.text.text, entities: parsedEntities };
-  } else if (!hasRichMedia || (msgType === 1 && rawText)) {
+  } else if (!hasRichMedia || (msgType === 1 && rawText && !content.location && !content.contact && !content.action && !content.dice)) {
     const diceEmoticon = typeof payload.emoticon === 'string' && payload.emoticon.trim()
       ? payload.emoticon.trim()
       : (typeof payload.emoji === 'string' && payload.emoji.trim() ? payload.emoji.trim() : '');
@@ -1846,6 +2119,41 @@ export function mapGoAuditMessageToApiMessage(
     };
   }
 
+  // Map Forward Header from both MTProto (fwd_from_*) and REST (forwarded_from) payloads
+  let forwardInfo: ApiMessageForwardInfo | undefined;
+  const fwdFromName = String(payload.fwd_from_name || payload.forwarded_from || '').trim();
+  const fwdFromUid = String(payload.fwd_from_uid || '').trim();
+  const fwdFromChannelId = String(payload.fwd_from_channel_id || '').trim();
+  const rawFwdDate = Number(payload.fwd_date || 0);
+  const fwdDate = Number.isFinite(rawFwdDate) && rawFwdDate > 0 ? Math.floor(rawFwdDate) : date;
+  if (fwdFromName || fwdFromUid || fwdFromChannelId) {
+    const fromChatId = fwdFromChannelId ? goGroupIdToTgId(fwdFromChannelId) : undefined;
+    const fromId = fwdFromChannelId
+      ? fromChatId
+      : (fwdFromUid ? goUserIdToTgId(fwdFromUid) : undefined);
+    const channelPostId = Number(payload.fwd_from_post_id || 0) || undefined;
+    forwardInfo = {
+      date: fwdDate,
+      isChannelPost: Boolean(fwdFromChannelId),
+      ...(channelPostId ? { channelPostId } : {}),
+      ...(fromChatId ? { fromChatId } : {}),
+      ...(fromId ? { fromId } : {}),
+      ...(fwdFromName ? { hiddenUserName: fwdFromName } : {}),
+      ...(fwdFromChannelId && fwdFromName ? { postAuthorTitle: fwdFromName } : {}),
+    };
+  }
+
+  // Backfill persisted message reactions (standard emoji + "ce:<docId>" custom emoji)
+  const rawReactions = (msg.reactions && typeof msg.reactions === 'object' && Object.keys(msg.reactions).length > 0)
+    ? msg.reactions
+    : (payload.reactions && typeof payload.reactions === 'object' && !Array.isArray(payload.reactions)
+      ? (payload.reactions as Record<string, string[]>)
+      : undefined);
+  const reactions = mapGoReactionsToApiReactions(rawReactions, currentUid, date);
+
+  const allowChannelComments = fdbFeatureFlags.isAllowed('allow_channel_comments');
+  const hasComments = allowChannelComments && (Number(msg.comment_count || 0) > 0 || Boolean(hasLinkedDiscussion));
+
   const isMsgProtected = Boolean(payload.noforwards || (msg as any).noforwards);
   const rawEffectId = payload.effect_id ?? payload.effectId;
   const effectId = rawEffectId !== undefined && rawEffectId !== null && String(rawEffectId).trim()
@@ -1868,6 +2176,9 @@ export function mapGoAuditMessageToApiMessage(
     effectId,
     viewsCount: msg.views_count || undefined,
     replyInfo,
+    ...(forwardInfo ? { forwardInfo } : {}),
+    ...(reactions ? { reactions } : {}),
+    ...(hasComments ? { hasComments: true } : {}),
     groupedId: payload.grouped_id ? String(payload.grouped_id) : undefined,
     isInAlbum: Boolean(payload.grouped_id) || undefined,
     areReactionsPossible: true,

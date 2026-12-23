@@ -106,7 +106,7 @@ const Document = ({
     canAutoLoad && (!autoLoadFileMaxSizeMb || size <= autoLoadFileMaxSizeMb * BYTES_PER_MB),
   );
 
-  const shouldDownload = Boolean(isDownloading || (isLoadAllowed && wasIntersected));
+  const shouldDownload = !noDownload && Boolean(isDownloading || (isLoadAllowed && wasIntersected));
 
   const documentHash = getDocumentMediaHash(document, 'download');
   const { loadProgress: downloadProgress, mediaData } = useMediaWithLoadProgress(

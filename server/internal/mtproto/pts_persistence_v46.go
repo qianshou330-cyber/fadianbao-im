@@ -712,6 +712,7 @@ func (g *Gateway) isAuditHiddenForViewer(
 
 func (g *Gateway) loadChannelDialogSummary(ctx context.Context, me *models.User, gid string) models.DialogSummary {
 	var summary models.DialogSummary
+	allowDrafts := g.isFeatureAllowed(ctx, me, "allow_cloud_drafts")
 	found := false
 	for _, archived := range []bool{false, true} {
 		if list, _, err := g.store.ListDialogs(ctx, me.UID, archived, "", 500); err == nil {
@@ -735,12 +736,14 @@ func (g *Gateway) loadChannelDialogSummary(ctx context.Context, me *models.User,
 		summary.IsArchived = pref.IsArchived
 		summary.IsMuted = pref.IsMuted
 		summary.MarkedUnread = pref.MarkedUnread
-		if drafts, err := g.store.ListDrafts(ctx, me.UID); err == nil {
-			for _, dr := range drafts {
-				if dr.ChannelType == models.ChannelTypeGroup && dr.ChannelID == gid {
-					summary.DraftText = dr.Text
-					summary.DraftReplyTo = dr.ReplyToMsgID
-					break
+		if allowDrafts {
+			if drafts, err := g.store.ListDrafts(ctx, me.UID); err == nil {
+				for _, dr := range drafts {
+					if dr.ChannelType == models.ChannelTypeGroup && dr.ChannelID == gid {
+						summary.DraftText = dr.Text
+						summary.DraftReplyTo = dr.ReplyToMsgID
+						break
+					}
 				}
 			}
 		}
@@ -768,6 +771,10 @@ func (g *Gateway) loadChannelDialogSummary(ctx context.Context, me *models.User,
 			readInID = g.idMap.LookupMsgID(summary.LastReadInboxMsgID)
 		}
 		summary.UnreadCount = g.computeStillUnreadCount(ctx, me.UID, gid, models.ChannelTypeGroup, readInID)
+	}
+	if !allowDrafts {
+		summary.DraftText = ""
+		summary.DraftReplyTo = ""
 	}
 	return summary
 }

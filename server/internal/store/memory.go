@@ -132,6 +132,11 @@ type MemoryStore struct {
 
 	// v4.6.8 (Round 17): Unified per-user story preferences (close friends, blocklist, hidden owners)
 	storyPrefs map[string]models.UserStoryPreferences
+
+	// v4.6.18 (Round 27): Mini App CloudStorage, Saved Dialog pins, burned view-once ttl_read media
+	miniAppCloudStorage map[string]map[string]string    // "userUID:appID" -> key -> value
+	savedDialogPins     map[string]map[string]time.Time // userUID -> peerKey -> pinnedAt
+	burnedTTLMedia      map[string]string               // fileID -> messageID
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -226,6 +231,9 @@ func NewMemoryStore() *MemoryStore {
 		userHiddenMessages:         make(map[string]map[string]time.Time),
 		userChannelClearWatermarks: make(map[string]time.Time),
 		storyPrefs:                 make(map[string]models.UserStoryPreferences),
+		miniAppCloudStorage:        make(map[string]map[string]string),
+		savedDialogPins:            make(map[string]map[string]time.Time),
+		burnedTTLMedia:             make(map[string]string),
 	}
 	return m
 }

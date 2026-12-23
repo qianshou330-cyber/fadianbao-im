@@ -11,9 +11,11 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -109,6 +111,8 @@ type Server struct {
 	translateRateMap              map[string][]time.Time
 	transcribeRateMu              sync.Mutex
 	transcribeRateMap             map[string][]time.Time
+	linkPreviewRateMu             sync.Mutex
+	linkPreviewRateMap            map[string][]time.Time
 	viewsRateMu                   sync.Mutex
 	viewsRateMap                  map[string][]time.Time
 	viewsDedupMu                  sync.Mutex
@@ -173,6 +177,7 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		mediaOSS:               NewMediaObjectStoreFromEnvFile(cfg.OSSSyncEnvFile),
 		translateRateMap:       make(map[string][]time.Time),
 		transcribeRateMap:      make(map[string][]time.Time),
+		linkPreviewRateMap:     make(map[string][]time.Time),
 		viewsRateMap:           make(map[string][]time.Time),
 		viewsDedupMap:          make(map[string]time.Time),
 		directUploads:          make(map[string]*directUploadSession),
@@ -542,6 +547,10 @@ func (s *Server) routes() chi.Router {
 
 		// Media upload
 		pr.Post("/api/v1/media/upload", s.handleMediaUpload)
+
+		// Round 27 (P0-SRV-8 / P0-WEB-6): Mini App CloudStorage & WebView Data
+		pr.Post("/api/v1/mini-apps/{id}/custom-method", s.handleMiniAppCustomMethod)
+		pr.Post("/api/v1/mini-apps/{id}/web-view-data", s.handleMiniAppWebViewData)
 
 		// v2.0.0 & v2.2.0 feature routes
 		s.mountV2Routes(pr)
@@ -1791,6 +1800,7 @@ func sanitizeClientMessagePayload(payload map[string]any, realNickname string) {
 	delete(payload, "service_notif")
 	delete(payload, "service_action")
 	delete(payload, "show_banner")
+	delete(payload, "edited_msg_type")
 	payload["from_name"] = realNickname
 }
 
@@ -1956,6 +1966,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "channel_id and payload required")
 		return
 	}
+	isStructuredMedia, hasLinkPreview, linkPreviewJSON, okStruct := s.validateAndNormalizeStructuredPayload(w, r, claims, req.Payload)
+	if !okStruct {
+		return
+	}
 	isRound, isSilent, mediaTTL, effectID, schedWhenOnline := normalizeParityMessagePayload(
 		req.Payload,
 		req.IsRound,
@@ -1965,6 +1979,12 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		parseEffectIDRaw(req.EffectID),
 		req.ScheduleWhenOnline,
 	)
+	if mediaTTL <= 0 {
+		if mt := intFromAny(req.Payload["media_ttl"]); mt > 0 {
+			mediaTTL = mt
+			req.Payload["ttl_seconds"] = mt
+		}
+	}
 	schedDate := req.ScheduleDate
 	if schedDate <= 0 {
 		schedDate = int64(intFromAny(req.Payload["schedule_date"]))
@@ -2129,6 +2149,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if req.ChannelType == models.ChannelTypeGroup {
 		if g, err := s.store.GetGroup(r.Context(), req.ChannelID); err == nil {
+			if code, errMsg := s.checkGroupStructuredMediaAndLinksAllowed(r.Context(), claims, g, isStructuredMedia, hasLinkPreview); code != 0 {
+				writeErr(w, code, errMsg)
+				return
+			}
 			if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, g, msgType, isGIFPayload, true); code != 0 {
 				writeErr(w, code, errMsg)
 				return
@@ -2165,6 +2189,9 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		if err := s.store.CreateScheduledMessage(r.Context(), sm); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		if mediaTTL > 0 {
+			s.markTTLMediaPayloadFilesForScheduled(r.Context(), sm.ID, claims.UID, req.Payload)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"scheduled":            sm,
@@ -2248,14 +2275,15 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	payloadBytes, _ := json.Marshal(req.Payload)
 
 	audit := &models.AuditMessage{
-		MessageID:   req.MessageID,
-		ChannelID:   expectedAuditKey,
-		ChannelType: req.ChannelType,
-		TopicID:     req.TopicID,
-		FromUID:     claims.UID,
-		MsgType:     msgType,
-		PayloadJSON: string(payloadBytes),
-		ExpiresAt:   expiresAt,
+		MessageID:       req.MessageID,
+		ChannelID:       expectedAuditKey,
+		ChannelType:     req.ChannelType,
+		TopicID:         req.TopicID,
+		FromUID:         claims.UID,
+		MsgType:         msgType,
+		PayloadJSON:     string(payloadBytes),
+		LinkPreviewJSON: linkPreviewJSON,
+		ExpiresAt:       expiresAt,
 	}
 	if err := s.store.SaveAuditMessage(r.Context(), audit); err != nil {
 		if errors.Is(err, store.ErrConflict) {
@@ -2264,6 +2292,9 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if mediaTTL > 0 {
+		s.markTTLMediaPayloadFiles(r.Context(), claims.UID, req.Payload)
 	}
 	if audit.TGMsgID > 0 {
 		req.Payload["tg_msg_id"] = audit.TGMsgID
@@ -2454,6 +2485,733 @@ func (s *Server) clearUserDraftOnSend(ctx context.Context, uid, channelID string
 	}
 }
 
+func parseFiniteFloatFromAny(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, false
+		}
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	default:
+		return 0, false
+	}
+}
+
+func firstStringField(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+// validateAndNormalizeStructuredPayload enforces allow_location_share, allow_contact_share, and
+// allow_link_preview on REST send/scheduled payloads, validates coordinates, normalizes dual schemas
+// for seamless Web A <-> MTProto interoperability, and strips unsafe third-party link_preview images.
+func (s *Server) validateAndNormalizeStructuredPayload(w http.ResponseWriter, r *http.Request, claims *Claims, payload map[string]any) (bool, bool, string, bool) {
+	if payload == nil {
+		return false, false, "", true
+	}
+	kindLower := strings.ToLower(strings.TrimSpace(firstStringField(payload, "kind", "media_type")))
+	mediaKindLower := strings.ToLower(strings.TrimSpace(firstStringField(payload, "media_kind")))
+
+	// 1. Location / Geo / GeoLive / Venue detection & normalization
+	rawLocMap, hasLocMap := payload["location"].(map[string]any)
+	rawGeoMap, hasGeoMap := payload["geo"].(map[string]any)
+	_, hasTopLat := parseFiniteFloatFromAny(payload["lat"])
+	if !hasTopLat {
+		_, hasTopLat = parseFiniteFloatFromAny(payload["latitude"])
+	}
+	_, hasTopLng := parseFiniteFloatFromAny(payload["long"])
+	if !hasTopLng {
+		_, hasTopLng = parseFiniteFloatFromAny(payload["lng"])
+	}
+	if !hasTopLng {
+		_, hasTopLng = parseFiniteFloatFromAny(payload["longitude"])
+	}
+	isLocation := hasLocMap || hasGeoMap ||
+		kindLower == "location" || kindLower == "geo" || kindLower == "geo_live" || kindLower == "venue" ||
+		mediaKindLower == "geo" || mediaKindLower == "geo_live" || mediaKindLower == "venue" ||
+		(hasTopLat && hasTopLng)
+	if isLocation {
+		if !s.requireFeature(w, r, "allow_location_share") {
+			return false, false, "", false
+		}
+		src := rawGeoMap
+		if src == nil {
+			src = rawLocMap
+		}
+		if src == nil {
+			src = payload
+		}
+		lat, okLat := parseFiniteFloatFromAny(src["lat"])
+		if !okLat {
+			lat, okLat = parseFiniteFloatFromAny(src["latitude"])
+		}
+		lng, okLng := parseFiniteFloatFromAny(src["long"])
+		if !okLng {
+			lng, okLng = parseFiniteFloatFromAny(src["lng"])
+		}
+		if !okLng {
+			lng, okLng = parseFiniteFloatFromAny(src["longitude"])
+		}
+		if !okLat || !okLng || lat < -90 || lat > 90 || lng < -180 || lng > 180 {
+			writeErr(w, http.StatusBadRequest, "无效的位置坐标")
+			return false, false, "", false
+		}
+		geoNorm := map[string]any{
+			"lat":  lat,
+			"long": lng,
+		}
+		locNorm := map[string]any{
+			"lat":  lat,
+			"long": lng,
+		}
+		for _, k := range []string{"accuracy_radius", "period", "heading", "proximity_notification_radius"} {
+			if v, ok := src[k]; ok && v != nil {
+				geoNorm[k] = v
+				locNorm[k] = v
+			} else if rawLocMap != nil {
+				if v2, ok2 := rawLocMap[k]; ok2 && v2 != nil {
+					geoNorm[k] = v2
+					locNorm[k] = v2
+				}
+			}
+		}
+		rawVenueMap, _ := payload["venue"].(map[string]any)
+		venueTitle := firstStringField(src, "title")
+		venueAddr := firstStringField(src, "address")
+		if rawVenueMap != nil {
+			if t := firstStringField(rawVenueMap, "title"); t != "" {
+				venueTitle = t
+			}
+			if a := firstStringField(rawVenueMap, "address"); a != "" {
+				venueAddr = a
+			}
+		}
+		periodVal := intFromAny(geoNorm["period"])
+		normMediaKind := "geo"
+		if rawVenueMap != nil || venueTitle != "" || venueAddr != "" || mediaKindLower == "venue" || kindLower == "venue" {
+			normMediaKind = "venue"
+			venueNorm := map[string]any{
+				"title":      venueTitle,
+				"address":    venueAddr,
+				"provider":   firstStringField(src, "provider"),
+				"venue_id":   firstStringField(src, "venue_id", "venueId"),
+				"venue_type": firstStringField(src, "venue_type", "venueType"),
+			}
+			if rawVenueMap != nil {
+				for _, k := range []string{"provider", "venue_id", "venue_type"} {
+					if v := firstStringField(rawVenueMap, k); v != "" {
+						venueNorm[k] = v
+					}
+				}
+			}
+			payload["venue"] = venueNorm
+			locNorm["title"] = venueTitle
+			locNorm["address"] = venueAddr
+		} else if periodVal > 0 || mediaKindLower == "geo_live" || kindLower == "geo_live" {
+			normMediaKind = "geo_live"
+		}
+		payload["kind"] = "location"
+		payload["media_kind"] = normMediaKind
+		payload["geo"] = geoNorm
+		payload["location"] = locNorm
+		delete(payload, "link_preview")
+		return true, false, "", true
+	}
+
+	// 2. Contact card detection & normalization
+	rawContactMap, hasContactMap := payload["contact"].(map[string]any)
+	isContact := hasContactMap || kindLower == "contact" || mediaKindLower == "contact"
+	if isContact {
+		if !s.requireFeature(w, r, "allow_contact_share") {
+			return false, false, "", false
+		}
+		src := rawContactMap
+		if src == nil {
+			src = payload
+		}
+		fn := firstStringField(src, "first_name", "firstName", "name")
+		ln := firstStringField(src, "last_name", "lastName")
+		phone := firstStringField(src, "phone_number", "phoneNumber", "phone")
+		vcard := firstStringField(src, "vcard")
+		if fn == "" && ln == "" && phone == "" {
+			writeErr(w, http.StatusBadRequest, "联系人信息无效")
+			return false, false, "", false
+		}
+		contactNorm := map[string]any{
+			"first_name":   fn,
+			"last_name":    ln,
+			"phone_number": phone,
+		}
+		if vcard != "" {
+			contactNorm["vcard"] = vcard
+		}
+		if uidVal, ok := src["user_id"]; ok && uidVal != nil {
+			contactNorm["user_id"] = uidVal
+		} else if uidVal2, ok2 := src["userId"]; ok2 && uidVal2 != nil {
+			contactNorm["user_id"] = uidVal2
+		}
+		if uUID := firstStringField(src, "user_uid", "uid"); uUID != "" {
+			contactNorm["user_uid"] = uUID
+		}
+		payload["kind"] = "contact"
+		payload["media_kind"] = "contact"
+		payload["contact"] = contactNorm
+		delete(payload, "link_preview")
+		return true, false, "", true
+	}
+
+	// 3. Link Preview feature gate & image URL sanitization (only verified server-cached wpt_* webpage_thumb permitted)
+	linkPreviewJSON := ""
+	hasLinkPreview := false
+	if rawLP, exists := payload["link_preview"]; exists && rawLP != nil {
+		if !s.checkFeature(r.Context(), claims, "allow_link_preview") {
+			delete(payload, "link_preview")
+		} else if lpMap, okMap := rawLP.(map[string]any); okMap && len(lpMap) > 0 {
+			rawImg := ""
+			if imgURL, okStr := lpMap["image_url"].(string); okStr {
+				rawImg = strings.TrimSpace(imgURL)
+			} else if _, imgExists := lpMap["image_url"]; imgExists {
+				delete(lpMap, "image_url")
+			}
+			rawFID := ""
+			if fidStr, okStr := lpMap["image_file_id"].(string); okStr {
+				rawFID = strings.TrimSpace(fidStr)
+			} else if _, fidExists := lpMap["image_file_id"]; fidExists {
+				delete(lpMap, "image_file_id")
+			}
+			urlFID, isLocalOrOwn := s.extractLocalLinkPreviewMediaFileID(rawImg)
+			if !isLocalOrOwn && rawImg != "" {
+				delete(lpMap, "image_url")
+			}
+			if isLocalOrOwn || rawFID != "" {
+				if urlFID != "" && rawFID != "" && urlFID != rawFID {
+					writeErr(w, http.StatusForbidden, "无权引用该链接预览缩略图")
+					return false, false, "", false
+				}
+				candFID := urlFID
+				if candFID == "" {
+					candFID = rawFID
+				}
+				if !strings.HasPrefix(candFID, "wpt_") || s.store == nil {
+					writeErr(w, http.StatusForbidden, "无权引用该链接预览缩略图")
+					return false, false, "", false
+				}
+				mf, mErr := s.store.GetMediaFile(r.Context(), candFID)
+				if mErr != nil || mf == nil || !strings.EqualFold(mf.Kind, "webpage_thumb") || !strings.HasPrefix(mf.FileID, "wpt_") {
+					writeErr(w, http.StatusForbidden, "无权引用该链接预览缩略图")
+					return false, false, "", false
+				}
+				lpMap["image_url"] = "/api/v1/media/" + mf.FileID
+				lpMap["image_file_id"] = mf.FileID
+				lpMap["image_width"] = mf.Width
+				lpMap["image_height"] = mf.Height
+				lpMap["image_size"] = int(mf.SizeBytes)
+			}
+			if lpBytes, err := json.Marshal(lpMap); err == nil {
+				linkPreviewJSON = string(lpBytes)
+				hasLinkPreview = true
+			}
+		} else {
+			delete(payload, "link_preview")
+		}
+	}
+	return false, hasLinkPreview, linkPreviewJSON, true
+}
+
+func (s *Server) extractLocalLinkPreviewMediaFileID(rawURL string) (string, bool) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "/api/v1/media/") {
+		fid, _ := extractSignedPathMediaFileID(trimmed)
+		return fid, true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Host == "" {
+		return "", false
+	}
+	if !strings.HasPrefix(u.Path, "/api/v1/media/") {
+		return "", false
+	}
+	ownBases := []string{s.mediaBaseURL(), s.cfg.PublicAPIURL, s.cfg.MediaCDNBaseURL}
+	for _, base := range ownBases {
+		base = strings.TrimSpace(base)
+		if base == "" {
+			continue
+		}
+		bu, bErr := url.Parse(base)
+		if bErr == nil && bu != nil && bu.Host != "" && strings.EqualFold(u.Host, bu.Host) {
+			fid, _ := extractSignedPathMediaFileID(trimmed)
+			return fid, true
+		}
+	}
+	return "", false
+}
+
+// isActiveTTLMediaFile checks whether fileID is actively bound to an unburned view-once message.
+// Fails closed on unexpected store errors so active view-once media can never be cloned or reused.
+func (s *Server) isActiveTTLMediaFile(ctx context.Context, fileID string) bool {
+	fid := strings.TrimSpace(fileID)
+	if fid == "" || s == nil || s.store == nil {
+		return false
+	}
+	val, err := s.store.GetSystemKV(ctx, "ttl_media_file:"+fid)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false
+		}
+		return true
+	}
+	return strings.TrimSpace(val) != ""
+}
+
+// markTTLMediaPayloadFiles records ttl_media_file:<fileID> = <ownerUID> for live REST view-once media
+// so active unburned view-once files cannot be forwarded, cloned, or deduped across REST or MTProto.
+func (s *Server) markTTLMediaPayloadFiles(ctx context.Context, ownerUID string, payload map[string]any) {
+	s.markTTLMediaPayloadFilesWithValue(ctx, ownerUID, payload)
+}
+
+// markTTLMediaPayloadFilesForScheduled binds ttl_media_file:<fileID> = "sched:<smID>:<ownerUID>"
+// for pending scheduled view-once messages so the file is locked while pending yet uniquely authorized for its own dispatch.
+func (s *Server) markTTLMediaPayloadFilesForScheduled(ctx context.Context, smID, ownerUID string, payload map[string]any) {
+	smID = strings.TrimSpace(smID)
+	ownerUID = strings.TrimSpace(ownerUID)
+	if smID == "" || ownerUID == "" {
+		return
+	}
+	s.markTTLMediaPayloadFilesWithValue(ctx, "sched:"+smID+":"+ownerUID, payload)
+}
+
+func (s *Server) markTTLMediaPayloadFilesWithValue(ctx context.Context, kvVal string, payload map[string]any) {
+	kvVal = strings.TrimSpace(kvVal)
+	if s == nil || s.store == nil || payload == nil || kvVal == "" {
+		return
+	}
+	if intFromAny(payload["ttl_seconds"]) <= 0 && intFromAny(payload["media_ttl"]) <= 0 {
+		return
+	}
+	mark := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			_ = s.store.SetSystemKV(ctx, "ttl_media_file:"+id, kvVal)
+		}
+	}
+	markMap := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		for _, k := range []string{"file_id", "media_file_id", "thumb_file_id", "video_file_id"} {
+			if id, _ := m[k].(string); strings.TrimSpace(id) != "" {
+				mark(id)
+			}
+		}
+		for _, k := range []string{"url", "media_url", "thumb_url", "preview_url", "display_url", "poster_url"} {
+			if u, _ := m[k].(string); strings.TrimSpace(u) != "" {
+				uTrim := strings.TrimSpace(u)
+				if id, _ := extractSignedPathMediaFileID(uTrim); id != "" {
+					mark(id)
+				} else if mf := s.resolveStoryMediaFile(ctx, "", uTrim); mf != nil {
+					mark(mf.FileID)
+				} else if !strings.Contains(uTrim, "/") && !strings.ContainsAny(uTrim, " \t\r\n") {
+					if mf, err := s.store.GetMediaFile(ctx, uTrim); err == nil && mf != nil {
+						mark(mf.FileID)
+					}
+				}
+			}
+		}
+	}
+	markMap(payload)
+	for _, arrKey := range []string{"items", "media", "attachments"} {
+		switch typed := payload[arrKey].(type) {
+		case []any:
+			for _, elem := range typed {
+				if em, ok := elem.(map[string]any); ok {
+					markMap(em)
+				}
+			}
+		case map[string]any:
+			markMap(typed)
+		}
+	}
+}
+
+type restEditMediaPatch struct {
+	FileID       string
+	URL          string
+	MimeType     string
+	FileName     string
+	SizeBytes    int64
+	Width        int
+	Height       int
+	MsgType      int
+	Kind         string
+	IsGIF        bool
+	IsAnimated   bool
+	NoSound      bool
+	ThumbURL     string
+	PreviewURL   string
+	DisplayURL   string
+	PosterURL    string
+	ThumbDataURI string
+	HasSpoiler   *bool
+	Spoiler      *bool
+}
+
+func isAllowedEditReplacementMsgType(t int) bool {
+	switch t {
+	case models.MsgTypeImage, models.MsgTypeFile, models.MsgTypeVoice, models.MsgTypeVideoNote, models.MsgTypeSticker:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) validateAndApplyReplacementMedia(
+	w http.ResponseWriter,
+	r *http.Request,
+	claims *Claims,
+	payload map[string]any,
+	patch restEditMediaPatch,
+) (newMsgType int, isGIF bool, ok bool) {
+	if strings.TrimSpace(patch.FileID) == "" && strings.TrimSpace(patch.URL) == "" {
+		return 0, false, true
+	}
+	mimeLower := strings.ToLower(strings.TrimSpace(patch.MimeType))
+	kindLower := strings.ToLower(strings.TrimSpace(patch.Kind))
+	isGIF = patch.IsGIF || patch.IsAnimated || kindLower == "gif" || mimeLower == "image/gif"
+
+	newMsgType = patch.MsgType
+	if newMsgType == 0 {
+		switch {
+		case isGIF:
+			newMsgType = models.MsgTypeVideoNote
+		case kindLower == "sticker":
+			newMsgType = models.MsgTypeSticker
+		case kindLower == "voice":
+			newMsgType = models.MsgTypeVoice
+		case kindLower == "image" || kindLower == "photo" || strings.HasPrefix(mimeLower, "image/"):
+			newMsgType = models.MsgTypeImage
+		case kindLower == "video" || kindLower == "video_note" || strings.HasPrefix(mimeLower, "video/"):
+			newMsgType = models.MsgTypeVideoNote
+		default:
+			newMsgType = models.MsgTypeFile
+		}
+	}
+	if !isAllowedEditReplacementMsgType(newMsgType) {
+		writeErr(w, http.StatusBadRequest, "不支持的替换媒体类型")
+		return 0, false, false
+	}
+
+	mediaPatch := map[string]any{
+		"type": newMsgType,
+	}
+	if fid := strings.TrimSpace(patch.FileID); fid != "" {
+		mediaPatch["file_id"] = fid
+	}
+	if u := strings.TrimSpace(patch.URL); u != "" {
+		mediaPatch["url"] = u
+	}
+	if patch.ThumbURL != "" {
+		mediaPatch["thumb_url"] = patch.ThumbURL
+	}
+	if patch.PreviewURL != "" {
+		mediaPatch["preview_url"] = patch.PreviewURL
+	}
+	if patch.DisplayURL != "" {
+		mediaPatch["display_url"] = patch.DisplayURL
+	}
+	if patch.PosterURL != "" {
+		mediaPatch["poster_url"] = patch.PosterURL
+	}
+	if patch.MimeType != "" {
+		mediaPatch["mime_type"] = patch.MimeType
+	}
+	if patch.FileName != "" {
+		mediaPatch["file_name"] = patch.FileName
+	}
+	if patch.Kind != "" {
+		mediaPatch["kind"] = patch.Kind
+	}
+
+	if code, errMsg := s.authorizePayloadMediaRefs(r.Context(), claims, mediaPatch); code != 0 {
+		writeErr(w, code, errMsg)
+		return 0, false, false
+	}
+
+	targetFileID := strings.TrimSpace(patch.FileID)
+	if targetFileID == "" && strings.TrimSpace(patch.URL) != "" {
+		targetFileID = extractMediaFileIDFromURLAPI(strings.TrimSpace(patch.URL))
+	}
+	var attachedMF *models.MediaFile
+	if targetFileID != "" {
+		if burned, bErr := s.store.IsTTLMediaBurned(r.Context(), targetFileID); bErr != nil || burned {
+			if bErr != nil {
+				writeErr(w, http.StatusInternalServerError, "媒体状态校验失败")
+				return 0, false, false
+			}
+			writeErr(w, http.StatusGone, "该阅后即焚媒体已销毁，无法使用")
+			return 0, false, false
+		}
+		if s.isActiveTTLMediaFile(r.Context(), targetFileID) {
+			writeErr(w, http.StatusForbidden, "阅后即焚媒体禁止转发或重复引用")
+			return 0, false, false
+		}
+		if mf, mErr := s.store.GetMediaFile(r.Context(), targetFileID); mErr == nil && mf != nil {
+			attachedMF = mf
+			if strings.EqualFold(mf.Kind, "gif") {
+				isGIF = true
+			}
+		}
+	}
+	if code, errMsg := s.validatePayloadMediaKindCompatibility(r.Context(), newMsgType, isGIF, mediaPatch, attachedMF); code != 0 {
+		writeErr(w, code, errMsg)
+		return 0, false, false
+	}
+
+	// Enforce per-type feature flags
+	if isGIF {
+		if !s.requireFeature(w, r, "allow_stickers_and_gif") {
+			return 0, false, false
+		}
+	} else {
+		switch newMsgType {
+		case models.MsgTypeImage:
+			if !s.requireFeature(w, r, "allow_send_image") {
+				return 0, false, false
+			}
+		case models.MsgTypeVideoNote:
+			if !s.requireFeature(w, r, "allow_send_video") {
+				return 0, false, false
+			}
+			if kindLower == "video_note" || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note")) {
+				if !s.requireFeature(w, r, "allow_video_notes") {
+					return 0, false, false
+				}
+			}
+		case models.MsgTypeVoice:
+			if !s.requireFeature(w, r, "allow_send_voice") {
+				return 0, false, false
+			}
+		case models.MsgTypeSticker:
+			if !s.requireFeature(w, r, "allow_stickers_and_gif") {
+				return 0, false, false
+			}
+		case models.MsgTypeFile:
+			if !s.requireFeature(w, r, "allow_send_file") {
+				return 0, false, false
+			}
+		}
+	}
+
+	// Clear stale media derivative and structured keys before writing authoritative replacement metadata
+	for _, staleKey := range []string{
+		"thumb_url", "thumb_path", "preview_url", "display_url", "poster_url", "thumb_data_uri",
+		"media_url", "media_file_id", "thumb_file_id", "video_file_id",
+		"width", "height", "duration_ms", "waveform", "is_round", "round_message", "transcription", "items",
+		"link_preview", "media_kind", "geo", "location", "venue", "contact",
+		"builtin_gif_id", "gif_id", "sticker_id", "db_sticker_doc_id", "is_tgs", "pack_id", "emoji",
+		"ttl_seconds", "media_ttl", "is_gif", "is_animated", "no_sound",
+		"has_spoiler", "spoiler",
+	} {
+		delete(payload, staleKey)
+	}
+	payload["no_webpage"] = true
+
+	// Apply replacement media fields while preserving immutable message metadata
+	payload["type"] = newMsgType
+	if targetFileID != "" {
+		payload["file_id"] = targetFileID
+	} else {
+		delete(payload, "file_id")
+	}
+	if attachedMF != nil {
+		s.populateMediaURLs(attachedMF)
+		if strings.TrimSpace(patch.URL) != "" {
+			payload["url"] = strings.TrimSpace(patch.URL)
+		} else if attachedMF.URL != "" {
+			payload["url"] = attachedMF.URL
+		}
+		if patch.MimeType != "" {
+			payload["mime_type"] = patch.MimeType
+		} else if attachedMF.MimeType != "" {
+			payload["mime_type"] = attachedMF.MimeType
+		}
+		if patch.FileName != "" {
+			payload["file_name"] = patch.FileName
+		} else if attachedMF.FileName != "" {
+			payload["file_name"] = attachedMF.FileName
+		}
+		if patch.SizeBytes > 0 {
+			payload["size_bytes"] = patch.SizeBytes
+		} else if attachedMF.SizeBytes > 0 {
+			payload["size_bytes"] = attachedMF.SizeBytes
+		}
+		if patch.Width > 0 {
+			payload["width"] = patch.Width
+		} else if attachedMF.Width > 0 {
+			payload["width"] = attachedMF.Width
+		}
+		if patch.Height > 0 {
+			payload["height"] = patch.Height
+		} else if attachedMF.Height > 0 {
+			payload["height"] = attachedMF.Height
+		}
+		if patch.ThumbURL != "" {
+			payload["thumb_url"] = patch.ThumbURL
+		} else if attachedMF.PreviewURL != "" {
+			payload["thumb_url"] = attachedMF.PreviewURL
+		}
+		if patch.PreviewURL != "" {
+			payload["preview_url"] = patch.PreviewURL
+		} else if attachedMF.PreviewURL != "" {
+			payload["preview_url"] = attachedMF.PreviewURL
+		}
+		if patch.DisplayURL != "" {
+			payload["display_url"] = patch.DisplayURL
+		} else if attachedMF.DisplayURL != "" {
+			payload["display_url"] = attachedMF.DisplayURL
+		}
+		if patch.PosterURL != "" {
+			payload["poster_url"] = patch.PosterURL
+		} else if attachedMF.PosterURL != "" {
+			payload["poster_url"] = attachedMF.PosterURL
+		}
+		if patch.ThumbDataURI != "" {
+			payload["thumb_data_uri"] = patch.ThumbDataURI
+		} else if attachedMF.ThumbDataURI != "" {
+			payload["thumb_data_uri"] = attachedMF.ThumbDataURI
+		}
+	} else {
+		if strings.TrimSpace(patch.URL) != "" {
+			payload["url"] = strings.TrimSpace(patch.URL)
+		}
+		if patch.MimeType != "" {
+			payload["mime_type"] = patch.MimeType
+		}
+		if patch.FileName != "" {
+			payload["file_name"] = patch.FileName
+		}
+		if patch.SizeBytes > 0 {
+			payload["size_bytes"] = patch.SizeBytes
+		}
+		if patch.Width > 0 {
+			payload["width"] = patch.Width
+		}
+		if patch.Height > 0 {
+			payload["height"] = patch.Height
+		}
+		if patch.ThumbURL != "" {
+			payload["thumb_url"] = patch.ThumbURL
+		}
+		if patch.PreviewURL != "" {
+			payload["preview_url"] = patch.PreviewURL
+		}
+		if patch.DisplayURL != "" {
+			payload["display_url"] = patch.DisplayURL
+		}
+		if patch.PosterURL != "" {
+			payload["poster_url"] = patch.PosterURL
+		}
+		if patch.ThumbDataURI != "" {
+			payload["thumb_data_uri"] = patch.ThumbDataURI
+		}
+	}
+	if isGIF {
+		payload["kind"] = "gif"
+		payload["is_gif"] = true
+		payload["is_animated"] = true
+		payload["no_sound"] = true
+	} else {
+		if patch.Kind != "" {
+			payload["kind"] = patch.Kind
+		} else {
+			delete(payload, "kind")
+		}
+		delete(payload, "is_gif")
+		delete(payload, "is_animated")
+		if patch.NoSound {
+			payload["no_sound"] = true
+		} else {
+			delete(payload, "no_sound")
+		}
+	}
+	if patch.HasSpoiler != nil {
+		payload["has_spoiler"] = *patch.HasSpoiler
+		payload["spoiler"] = *patch.HasSpoiler
+	} else if patch.Spoiler != nil {
+		payload["has_spoiler"] = *patch.Spoiler
+		payload["spoiler"] = *patch.Spoiler
+	}
+	return newMsgType, isGIF, true
+}
+
+func (s *Server) lookupScheduledForEdit(ctx context.Context, scheduledID, messageID string) (*models.ScheduledMessage, error) {
+	cands := make([]string, 0, 12)
+	addCand := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		for _, c := range cands {
+			if c == id {
+				return
+			}
+		}
+		cands = append(cands, id)
+	}
+	addVariants := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return
+		}
+		addCand(v)
+		if strings.HasPrefix(v, "sched_") {
+			addCand(strings.TrimPrefix(v, "sched_"))
+		}
+		if strings.HasPrefix(v, "sch_") {
+			addCand(strings.TrimPrefix(v, "sch_"))
+		}
+		bare := v
+		for {
+			if strings.HasPrefix(bare, "sched_") {
+				bare = strings.TrimPrefix(bare, "sched_")
+			} else if strings.HasPrefix(bare, "sch_") {
+				bare = strings.TrimPrefix(bare, "sch_")
+			} else {
+				break
+			}
+		}
+		if bare != "" {
+			addCand("sch_" + bare)
+			addCand("sched_" + bare)
+			addCand(bare)
+		}
+	}
+	addVariants(scheduledID)
+	addVariants(messageID)
+	for _, cid := range cands {
+		if sm, err := s.store.GetScheduledMessage(ctx, cid); err == nil && sm != nil {
+			return sm, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
 func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_message_edit") {
 		return
@@ -2463,16 +3221,150 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	var req struct {
-		MessageID   string `json:"message_id"`
-		ChannelID   string `json:"channel_id"`
-		ChannelType uint8  `json:"channel_type"`
-		NewText     string `json:"new_text"`
-		Entities    []any  `json:"entities"`
+		MessageID    string `json:"message_id"`
+		ScheduledID  string `json:"scheduled_id"`
+		ChannelID    string `json:"channel_id"`
+		ChannelType  uint8  `json:"channel_type"`
+		NewText      string `json:"new_text"`
+		Entities     []any  `json:"entities"`
+		SendAt       string `json:"send_at"`
+		FileID       string `json:"file_id"`
+		URL          string `json:"url"`
+		MimeType     string `json:"mime_type"`
+		FileName     string `json:"file_name"`
+		SizeBytes    int64  `json:"size_bytes"`
+		Width        int    `json:"width"`
+		Height       int    `json:"height"`
+		MsgType      int    `json:"msg_type"`
+		Kind         string `json:"kind"`
+		IsGIF        bool   `json:"is_gif"`
+		IsAnimated   bool   `json:"is_animated"`
+		NoSound      bool   `json:"no_sound"`
+		ThumbURL     string `json:"thumb_url"`
+		PreviewURL   string `json:"preview_url"`
+		DisplayURL   string `json:"display_url"`
+		PosterURL    string `json:"poster_url"`
+		ThumbDataURI string `json:"thumb_data_uri"`
+		HasSpoiler   *bool  `json:"has_spoiler"`
+		Spoiler      *bool  `json:"spoiler"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	mediaPatch := restEditMediaPatch{
+		FileID:       req.FileID,
+		URL:          req.URL,
+		MimeType:     req.MimeType,
+		FileName:     req.FileName,
+		SizeBytes:    req.SizeBytes,
+		Width:        req.Width,
+		Height:       req.Height,
+		MsgType:      req.MsgType,
+		Kind:         req.Kind,
+		IsGIF:        req.IsGIF,
+		IsAnimated:   req.IsAnimated,
+		NoSound:      req.NoSound,
+		ThumbURL:     req.ThumbURL,
+		PreviewURL:   req.PreviewURL,
+		DisplayURL:   req.DisplayURL,
+		PosterURL:    req.PosterURL,
+		ThumbDataURI: req.ThumbDataURI,
+		HasSpoiler:   req.HasSpoiler,
+		Spoiler:      req.Spoiler,
+	}
+	hasReplacementMedia := strings.TrimSpace(req.FileID) != "" || strings.TrimSpace(req.URL) != ""
+
+	// Branch A (P0-WEB-5): Pending Scheduled Message Edit
+	if strings.TrimSpace(req.ScheduledID) != "" ||
+		strings.HasPrefix(strings.TrimSpace(req.MessageID), "sched_") ||
+		strings.HasPrefix(strings.TrimSpace(req.MessageID), "sch_") {
+		if !s.requireFeature(w, r, "allow_scheduled_messages") {
+			return
+		}
+		sm, err := s.lookupScheduledForEdit(r.Context(), req.ScheduledID, req.MessageID)
+		if err != nil || sm == nil {
+			writeErr(w, http.StatusNotFound, "定时消息不存在")
+			return
+		}
+		if sm.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+			writeErr(w, http.StatusForbidden, "仅可编辑自己的定时消息")
+			return
+		}
+		if sm.Status != "pending" {
+			writeErr(w, http.StatusBadRequest, "该定时消息已发送或已取消，无法编辑")
+			return
+		}
+		var newSendAt *time.Time
+		if strings.TrimSpace(req.SendAt) != "" {
+			ts, pErr := time.Parse(time.RFC3339, strings.TrimSpace(req.SendAt))
+			if pErr != nil {
+				writeErr(w, http.StatusBadRequest, "invalid send_at RFC3339 timestamp")
+				return
+			}
+			newSendAt = &ts
+		}
+		var payload map[string]any
+		_ = json.Unmarshal([]byte(sm.PayloadJSON), &payload)
+		if payload == nil {
+			payload = map[string]any{"type": models.MsgTypeText}
+		}
+		effMsgType := intFromAny(payload["type"])
+		if effMsgType == 0 {
+			effMsgType = models.MsgTypeText
+		}
+		isGIF := false
+		if hasReplacementMedia {
+			var ok bool
+			effMsgType, isGIF, ok = s.validateAndApplyReplacementMedia(w, r, claims, payload, mediaPatch)
+			if !ok {
+				return
+			}
+		} else if code, errMsg := s.authorizePayloadMediaRefsForScheduled(r.Context(), claims, payload, sm.ID); code != 0 {
+			writeErr(w, code, errMsg)
+			return
+		}
+		hasMedia := hasReplacementMedia || (effMsgType != 0 && effMsgType != models.MsgTypeText)
+		if code, detail := ValidateMessageLength(req.NewText, hasMedia); code != "" {
+			writeValidationErr(w, code, detail)
+			return
+		}
+		if len(req.Entities) > 0 {
+			if code, detail := ValidateEntityList(req.Entities, req.NewText); code != "" {
+				writeValidationErr(w, code, detail)
+				return
+			}
+		}
+		if sm.ChannelType == models.ChannelTypeGroup {
+			if g, gErr := s.store.GetGroup(r.Context(), sm.ChannelID); gErr == nil && g != nil {
+				if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, g, effMsgType, isGIF, false); code != 0 {
+					writeErr(w, code, errMsg)
+					return
+				}
+			}
+		}
+		payload["text"] = req.NewText
+		if len(req.Entities) > 0 {
+			payload["entities"] = req.Entities
+		} else {
+			delete(payload, "entities")
+		}
+		newPayloadBytes, _ := json.Marshal(payload)
+		updated, uErr := s.store.UpdateScheduledMessage(r.Context(), sm.ID, sm.OwnerUID, string(newPayloadBytes), newSendAt)
+		if uErr != nil {
+			writeErr(w, http.StatusInternalServerError, uErr.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":       "edited",
+			"scheduled":    updated,
+			"scheduled_id": updated.ID,
+			"message_id":   req.MessageID,
+		})
+		return
+	}
+
+	// Branch B: Regular Sent Message Edit (text/entities + optional replacement media)
 	orig, err := s.store.GetAuditMessage(r.Context(), req.MessageID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "message not found")
@@ -2490,7 +3382,33 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "仅可编辑自己的消息")
 		return
 	}
-	hasMedia := orig.MsgType != 0 && orig.MsgType != models.MsgTypeText
+	var payload map[string]any
+	_ = json.Unmarshal([]byte(orig.PayloadJSON), &payload)
+	if payload == nil {
+		payload = map[string]any{"type": models.MsgTypeText}
+	}
+
+	effMsgType := orig.MsgType
+	if emt := intFromAny(payload["edited_msg_type"]); emt > 0 {
+		effMsgType = emt
+	}
+	isGIF := false
+	if hasReplacementMedia {
+		var ok bool
+		effMsgType, isGIF, ok = s.validateAndApplyReplacementMedia(w, r, claims, payload, mediaPatch)
+		if !ok {
+			return
+		}
+		delete(payload, "link_preview")
+		payload["no_webpage"] = true
+		if effMsgType != orig.MsgType {
+			payload["edited_msg_type"] = effMsgType
+		} else {
+			delete(payload, "edited_msg_type")
+		}
+	}
+
+	hasMedia := hasReplacementMedia || (effMsgType != 0 && effMsgType != models.MsgTypeText)
 	if code, detail := ValidateMessageLength(req.NewText, hasMedia); code != "" {
 		writeValidationErr(w, code, detail)
 		return
@@ -2503,28 +3421,25 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	if orig.ChannelType == models.ChannelTypeGroup {
 		if g, gErr := s.store.GetGroup(r.Context(), orig.ChannelID); gErr == nil && g != nil {
-			if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, g, orig.MsgType, false, false); code != 0 {
+			if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, g, effMsgType, isGIF, false); code != 0 {
 				writeErr(w, code, errMsg)
 				return
 			}
 		}
 	}
-	var payload map[string]any
-	_ = json.Unmarshal([]byte(orig.PayloadJSON), &payload)
-	if payload == nil {
-		payload = map[string]any{"type": models.MsgTypeText}
-	}
+
+	nowISO := time.Now().UTC().Format(time.RFC3339)
 	var hist []map[string]any
 	_ = json.Unmarshal([]byte(orig.EditHistoryJSON), &hist)
 	hist = append(hist, map[string]any{
 		"old_text":  payload["text"],
-		"edited_at": time.Now().UTC().Format(time.RFC3339),
+		"edited_at": nowISO,
 	})
 	if len(hist) > MaxEditHistoryEntries {
 		hist = hist[len(hist)-MaxEditHistoryEntries:]
 	}
 	payload["text"] = req.NewText
-	payload["edited_at"] = time.Now().UTC().Format(time.RFC3339)
+	payload["edited_at"] = nowISO
 	if len(req.Entities) > 0 {
 		payload["entities"] = req.Entities
 	} else {
@@ -2537,20 +3452,32 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	editedAtStr := time.Now().UTC().Format(time.RFC3339)
 	cmdMap := map[string]any{
 		"type":              models.MsgTypeEdit,
 		"target_msg_id":     req.MessageID,
 		"target_message_id": req.MessageID,
 		"tg_msg_id":         orig.TGMsgID,
 		"new_text":          req.NewText,
-		"edited_at":         editedAtStr,
+		"edited_at":         nowISO,
 		"operator_uid":      claims.UID,
 	}
 	if len(req.Entities) > 0 {
 		cmdMap["entities"] = req.Entities
 	} else {
 		cmdMap["entities"] = []any{}
+	}
+	if hasReplacementMedia {
+		cmdMap["media_replaced"] = true
+		cmdMap["edited_msg_type"] = effMsgType
+		for _, k := range []string{
+			"file_id", "url", "mime_type", "file_name", "size_bytes", "width", "height",
+			"thumb_url", "preview_url", "display_url", "poster_url", "thumb_data_uri",
+			"kind", "is_gif", "is_animated", "no_sound", "has_spoiler", "spoiler",
+		} {
+			if v, ok := payload[k]; ok {
+				cmdMap[k] = v
+			}
+		}
 	}
 	cmdPayload, _ := json.Marshal(cmdMap)
 	if s.messenger != nil {
@@ -3878,7 +4805,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	kind := formVal("kind")
-	if kind == "" {
+	if kind == "" || strings.EqualFold(strings.TrimSpace(kind), "webpage_thumb") {
 		kind = "file"
 	}
 	kindLower := strings.ToLower(strings.TrimSpace(kind))
@@ -3933,18 +4860,20 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	if !strings.EqualFold(kind, "voice") && !(isVideoAvatarUpload && hasCustomAvatarCrop) && len(clientPosterBytes) == 0 {
 		if existing, err := s.store.GetMediaFileBySHA256(r.Context(), shaHex); err == nil && existing != nil &&
 			existing.UploaderUID == claims.UID && strings.EqualFold(existing.Kind, kind) {
-			existingPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(existing.StorageKey))
-			_, statErr := os.Stat(existingPath)
-			if statErr == nil || existing.OSSSynced {
-				cleanupTmp()
-				if !existing.OSSSynced && statErr == nil {
-					s.SyncMediaFileToOSS(r.Context(), existing)
+			if burned, bErr := s.store.IsTTLMediaBurned(r.Context(), existing.FileID); bErr == nil && !burned && !s.isActiveTTLMediaFile(r.Context(), existing.FileID) {
+				existingPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(existing.StorageKey))
+				_, statErr := os.Stat(existingPath)
+				if statErr == nil || existing.OSSSynced {
+					cleanupTmp()
+					if !existing.OSSSynced && statErr == nil {
+						s.SyncMediaFileToOSS(r.Context(), existing)
+					}
+					// Returning existing preserves existing.LocalEvicted and ownership metadata intact.
+					s.populateMediaURLs(existing)
+					s.mediaCache.Put(existing)
+					writeJSON(w, http.StatusCreated, map[string]any{"file": existing, "deduplicated": true})
+					return
 				}
-				// Returning existing preserves existing.LocalEvicted and ownership metadata intact.
-				s.populateMediaURLs(existing)
-				s.mediaCache.Put(existing)
-				writeJSON(w, http.StatusCreated, map[string]any{"file": existing, "deduplicated": true})
-				return
 			}
 		}
 	}
@@ -4271,6 +5200,12 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	claims, hasValidJWT := s.parseOptionalMediaClaims(r)
 	if !hasValidSig && !hasValidJWT {
 		writeErr(w, http.StatusUnauthorized, "media authentication required")
+		return
+	}
+
+	if burned, bErr := s.store.IsTTLMediaBurned(r.Context(), fileID); bErr == nil && burned {
+		w.Header().Set("Cache-Control", "no-store")
+		writeErr(w, http.StatusGone, "view-once media has expired")
 		return
 	}
 

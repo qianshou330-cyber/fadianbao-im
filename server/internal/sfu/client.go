@@ -153,6 +153,16 @@ func (c *Client) SetPeerMute(ctx context.Context, roomID string, req SetPeerMute
 	return &out, nil
 }
 
+// UpdatePeerMedia calls POST /internal/rooms/{roomId}/media.
+func (c *Client) UpdatePeerMedia(ctx context.Context, roomID string, req UpdatePeerMediaRequest) (*UpdatePeerMediaResponse, error) {
+	var out UpdatePeerMediaResponse
+	path := "/internal/rooms/" + url.PathEscape(roomID) + "/media"
+	if err := c.doJSON(ctx, c.controlHTTP, http.MethodPost, path, req, &out, true); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // JoinPresentation calls POST /internal/rooms/{roomId}/presentation.
 func (c *Client) JoinPresentation(ctx context.Context, roomID string, req JoinPresentationRequest) (*JoinPresentationResponse, error) {
 	var out JoinPresentationResponse

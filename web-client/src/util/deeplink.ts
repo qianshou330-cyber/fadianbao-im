@@ -7,6 +7,10 @@ import type { DeepLinkMethod } from './deepLinkParser';
 import { LeftColumnContent } from '../types';
 
 import {
+  goGroupIdToTgId,
+  goUserIdToTgId,
+} from '../api/fadianbao/idMap';
+import {
   API_CHAT_TYPES, RE_FDB_LINK, RE_TG_LINK, TON_CURRENCY_CODE, WALLET_BOT_USERNAME,
 } from '../config';
 import { selectTabState } from '../global/selectors/tabs';
@@ -25,39 +29,92 @@ function openTonConnectLink(url: string) {
   });
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return '';
+  }
+}
+
+export function resolveDeeplinkPeerToChatId(rawPeer: string): string {
+  const trimmed = String(rawPeer || '').trim();
+  if (!trimmed) return '';
+  if (/^-?\d+$/.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('g_')) return goGroupIdToTgId(trimmed);
+  return goUserIdToTgId(trimmed);
+}
+
+function dispatchMessageDeeplink(rawPeer: string, rawMsgId: string): boolean {
+  const actions = getActions();
+  const trimmedMsgId = String(rawMsgId || '').trim();
+  if (!/^\d+$/.test(trimmedMsgId)) {
+    return false;
+  }
+  const chatId = resolveDeeplinkPeerToChatId(rawPeer);
+  const messageId = Number(trimmedMsgId);
+  if (!chatId || !Number.isSafeInteger(messageId) || messageId <= 0) {
+    return false;
+  }
+  actions.focusMessage({ chatId, messageId });
+  return true;
+}
+
 export const processDeepLink = (url: string, linkContext?: LinkContext): boolean => {
   const actions = getActions();
 
-  // Branded FaDianBao invite, contact & hash links:
-  // fdb://join/<slug>, fdb://+<slug>, fdb://contact/<token>, https://aiwl2027.com/join/<slug>, https://aiwl2027.com/+<slug>
+  // Branded FaDianBao invite, contact, message, chatlist, call & hash links:
+  // fdb://join/<slug>, fdb://msg/<peer>/<msgId>, fdb://addlist/<slug>, fdb://call/<callId>,
+  // https://.../#msg/<peer>/<msgId>, https://.../#addlist/<slug>, https://.../#call/<callId>,
+  // https://<any-origin>/join/<slug>, /joinchat/<slug>, /msg/<peer>/<msgId>, /addlist/<slug>, /call/<callId>
   if (RE_FDB_LINK.test(url)) {
+    if (/%(?![0-9a-fA-F]{2})/.test(url)) {
+      return false;
+    }
     try {
       const parsed = new URL(url.replace(RE_FDB_LINK, 'https://fdb.local/'));
-      const segments = parsed.pathname.split('/').filter(Boolean).map((part) => {
-        try {
-          return decodeURIComponent(part);
-        } catch {
-          return part;
-        }
-      });
+      const rawSegments = parsed.pathname.split('/').filter(Boolean);
+      const segments = rawSegments.map((part) => safeDecodeURIComponent(part));
       const first = segments[0] || '';
       const lowerFirst = first.toLowerCase();
-      if (lowerFirst === 'join') {
+      if (lowerFirst === 'join' || lowerFirst === 'joinchat') {
         const hash = segments[1] || parsed.searchParams.get('invite') || '';
         if (hash) {
           actions.checkChatInvite({ hash });
           return true;
         }
+        return false;
+      } else if (lowerFirst === 'msg') {
+        if (rawSegments.length === 3 && segments[1] && segments[2] && dispatchMessageDeeplink(segments[1], segments[2])) {
+          return true;
+        }
+        return false;
+      } else if (lowerFirst === 'addlist') {
+        const slug = segments[1] || parsed.searchParams.get('slug') || '';
+        if (slug) {
+          actions.checkChatlistInvite({ slug });
+          return true;
+        }
+        return false;
+      } else if (lowerFirst === 'call') {
+        const callId = segments[1] || parsed.searchParams.get('id') || '';
+        if (callId) {
+          actions.requestMasterAndJoinGroupCall({ id: callId, accessHash: '0' });
+          return true;
+        }
+        return false;
       } else if (lowerFirst === 'contact') {
         const token = segments[1] || parsed.searchParams.get('token') || '';
         if (token) {
           actions.openChatByContactToken({ token });
           return true;
         }
-      } else if (lowerFirst === 'u' && segments[1]) {
+        return false;
+      } else if (lowerFirst === 'u') {
+        if (!segments[1]) return false;
         if (segments[2]?.toLowerCase() === 's' && segments[3]) {
           const numStoryId = Number(segments[3]);
-          if (Number.isSafeInteger(numStoryId) && numStoryId > 0) {
+          if (/^\d+$/.test(segments[3]) && Number.isSafeInteger(numStoryId) && numStoryId > 0) {
             actions.openStoryViewerByUsername({
               username: segments[1].replace(/^@+/, ''),
               storyId: numStoryId,
@@ -78,6 +135,7 @@ export const processDeepLink = (url: string, linkContext?: LinkContext): boolean
           actions.openChatByPhoneNumber({ phoneNumber: phone.replace(/[^\d]/g, '') });
           return true;
         }
+        return false;
       } else if (first.startsWith('+') && first.length > 1) {
         const rawRest = first.slice(1);
         if (/^[0-9]{6,16}$/.test(rawRest)) {
@@ -92,14 +150,67 @@ export const processDeepLink = (url: string, linkContext?: LinkContext): boolean
     }
   }
 
+  // Check origin hash links FIRST (before branded root username match so https://aiwl2027.com/#msg/... works!)
+  const originMsgHashMatch = url.match(/^https?:\/\/[^#]+#\/?msg\/([^/\s?#]+)\/([1-9]\d*)\/?(?:[?#].*)?$/i);
+  if (originMsgHashMatch?.[1] && originMsgHashMatch?.[2]) {
+    const peer = safeDecodeURIComponent(originMsgHashMatch[1]);
+    return Boolean(peer && dispatchMessageDeeplink(peer, originMsgHashMatch[2]));
+  }
+
+  const originHashMatch = url.match(/^https?:\/\/[^#]+#\/?(join|joinchat|contact|u|addlist|call)\/([^/\s?#]+)\/?(?:[?#].*)?$/i);
+  if (originHashMatch?.[1] && originHashMatch?.[2]) {
+    const kind = originHashMatch[1].toLowerCase();
+    const val = safeDecodeURIComponent(originHashMatch[2]);
+    if (!val) return false;
+    if (kind === 'join' || kind === 'joinchat') {
+      actions.checkChatInvite({ hash: val });
+    } else if (kind === 'addlist') {
+      actions.checkChatlistInvite({ slug: val });
+    } else if (kind === 'call') {
+      actions.requestMasterAndJoinGroupCall({ id: val, accessHash: '0' });
+    } else if (kind === 'contact') {
+      actions.openChatByContactToken({ token: val });
+    } else {
+      actions.openChatByUsername({ username: val.replace(/^@+/, '') });
+    }
+    return true;
+  }
+
+  // Reject malformed #msg/ or /msg/ links cleanly instead of falling through
+  if (/^https?:\/\/(?:[^#]+#\/?msg\/|[^/\s?#]+\/msg\/)/i.test(url)) {
+    const httpMsgMatch = url.match(/^https?:\/\/[^/\s?#]+\/msg\/([^/\s?#]+)\/([1-9]\d*)\/?(?:[?#].*)?$/i);
+    if (httpMsgMatch?.[1] && httpMsgMatch?.[2]) {
+      const peer = safeDecodeURIComponent(httpMsgMatch[1]);
+      return Boolean(peer && dispatchMessageDeeplink(peer, httpMsgMatch[2]));
+    }
+    return false;
+  }
+
+  // Custom-origin & branded /join/, /joinchat/, /addlist/, /call/ path links (e.g. https://im.example.com/join/inv123)
+  const customOriginPathMatch = url.match(/^https?:\/\/[^/\s?#]+\/(join|joinchat|addlist|call)\/([^/\s?#]+)\/?(?:[?#].*)?$/i);
+  if (customOriginPathMatch?.[1] && customOriginPathMatch?.[2]) {
+    const kind = customOriginPathMatch[1].toLowerCase();
+    const val = safeDecodeURIComponent(customOriginPathMatch[2]);
+    if (!val) return false;
+    if (kind === 'join' || kind === 'joinchat') {
+      actions.checkChatInvite({ hash: val });
+    } else if (kind === 'addlist') {
+      actions.checkChatlistInvite({ slug: val });
+    } else {
+      actions.requestMasterAndJoinGroupCall({ id: val, accessHash: '0' });
+    }
+    return true;
+  }
+
   const brandedStoryMatch = url.match(
-    /^https?:\/\/(?:www\.)?(?:aiwl2027\.com|fdb\.im|fadianbao\.im)\/u\/([^/\s?#]+)\/s\/(\d+)/i,
+    /^https?:\/\/(?:www\.)?(?:aiwl2027\.com|fdb\.im|fadianbao\.im)\/u\/([^/\s?#]+)\/s\/(\d+)(?:[/?#]|$)/i,
   );
   if (brandedStoryMatch?.[1] && brandedStoryMatch?.[2]) {
+    const username = safeDecodeURIComponent(brandedStoryMatch[1]).replace(/^@+/, '');
     const storyId = Number(brandedStoryMatch[2]);
-    if (Number.isSafeInteger(storyId) && storyId > 0) {
+    if (username && Number.isSafeInteger(storyId) && storyId > 0) {
       actions.openStoryViewerByUsername({
-        username: decodeURIComponent(brandedStoryMatch[1]).replace(/^@+/, ''),
+        username,
         storyId,
       });
       return true;
@@ -108,30 +219,49 @@ export const processDeepLink = (url: string, linkContext?: LinkContext): boolean
 
   const brandedHttpMatch = url.match(new RegExp(
     '^https?:\\/\\/(?:www\\.)?(?:aiwl2027\\.com|fdb\\.im|fadianbao\\.im)\\/'
-    + '(?:join\\/([^/\\s?#]+)|contact\\/([^/\\s?#]+)|u\\/([^/\\s?#]+)|\\+([^/\\s?#]+))',
+    + '(?:contact\\/([^/\\s?#]+)|u\\/([^/\\s?#]+)|\\+([^/\\s?#]+))(?:[/?#]|$)',
     'i',
   ));
   if (brandedHttpMatch) {
     if (brandedHttpMatch[1]) {
-      actions.checkChatInvite({ hash: decodeURIComponent(brandedHttpMatch[1]) });
+      const token = safeDecodeURIComponent(brandedHttpMatch[1]);
+      if (!token) return false;
+      actions.openChatByContactToken({ token });
       return true;
     }
     if (brandedHttpMatch[2]) {
-      actions.openChatByContactToken({ token: decodeURIComponent(brandedHttpMatch[2]) });
+      const username = safeDecodeURIComponent(brandedHttpMatch[2]).replace(/^@+/, '');
+      if (!username) return false;
+      actions.openChatByUsername({ username });
       return true;
     }
     if (brandedHttpMatch[3]) {
-      actions.openChatByUsername({ username: decodeURIComponent(brandedHttpMatch[3]).replace(/^@+/, '') });
-      return true;
-    }
-    if (brandedHttpMatch[4]) {
-      const slugOrPhone = decodeURIComponent(brandedHttpMatch[4]);
+      const slugOrPhone = safeDecodeURIComponent(brandedHttpMatch[3]);
+      if (!slugOrPhone) return false;
       if (/^[0-9]{6,16}$/.test(slugOrPhone)) {
         actions.openChatByPhoneNumber({ phoneNumber: slugOrPhone });
       } else {
         actions.checkChatInvite({ hash: slugOrPhone });
       }
       return true;
+    }
+  }
+
+  // Same-origin /u/<username> and /contact/<token> links on custom deployments
+  if (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location?.origin || '')) {
+    const originPrefix = `${window.location.origin.replace(/\/+$/, '')}/`;
+    if (url.startsWith(originPrefix)) {
+      const relMatch = url.slice(originPrefix.length).match(/^(u|contact)\/([^/\s?#]+)\/?(?:[?#].*)?$/i);
+      if (relMatch?.[1] && relMatch?.[2]) {
+        const val = safeDecodeURIComponent(relMatch[2]);
+        if (!val) return false;
+        if (relMatch[1].toLowerCase() === 'contact') {
+          actions.openChatByContactToken({ token: val });
+        } else {
+          actions.openChatByUsername({ username: val.replace(/^@+/, '') });
+        }
+        return true;
+      }
     }
   }
 
@@ -144,25 +274,12 @@ export const processDeepLink = (url: string, linkContext?: LinkContext): boolean
     const reserved = new Set([
       'api', 'assets', 'dl', 'downloads', 'get', 'admin', 'privacy', 'terms',
       'join', 'joinchat', 'contact', 'addlist', 'addstickers', 'addemoji', 'addtheme', 'login', 'auth', 'media',
+      'msg', 'call',
     ]);
     if (!reserved.has(lower)) {
       actions.openChatByUsername({ username: candidate });
       return true;
     }
-  }
-
-  const originHashMatch = url.match(/^https?:\/\/[^#]+#\/?(join|contact|u)\/([^/\s?#]+)/i);
-  if (originHashMatch?.[1] && originHashMatch?.[2]) {
-    const kind = originHashMatch[1].toLowerCase();
-    const val = decodeURIComponent(originHashMatch[2]);
-    if (kind === 'join') {
-      actions.checkChatInvite({ hash: val });
-    } else if (kind === 'contact') {
-      actions.openChatByContactToken({ token: val });
-    } else {
-      actions.openChatByUsername({ username: val.replace(/^@+/, '') });
-    }
-    return true;
   }
 
   // Claimed even without the wallet, or `ton://…` would go through the `https` parsing

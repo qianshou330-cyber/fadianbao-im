@@ -3,9 +3,12 @@ package mtproto
 import (
 	_ "embed"
 	"encoding/json"
+	"os"
 	"sort"
 	"strings"
 	"sync"
+
+	"fadianbao/server/internal/config"
 
 	"github.com/gotd/td/tg"
 )
@@ -13,7 +16,7 @@ import (
 //go:embed langpack_zh_hans.json
 var embeddedZhHansLangJSON []byte
 
-const fdbLangPackVersion = 9
+const fdbLangPackVersion = 10
 
 type langEntryJSON struct {
 	ZH     string `json:"zh"`
@@ -137,7 +140,21 @@ func isZhHansCode(code string) bool {
 	return c == "" || c == "zh" || c == "zh-hans" || c == "zh-cn" || strings.HasPrefix(c, "zh-hans")
 }
 
-func fdbZhHansLang() tg.LangPackLanguage {
+func fdbLangLinkDomain(override string) string {
+	if strings.TrimSpace(override) != "" {
+		return (config.Config{PublicLinkDomain: override}).LinkDomain()
+	}
+	pubAPI := strings.TrimSpace(os.Getenv("PUBLIC_API_URL"))
+	if pubAPI == "" {
+		pubAPI = strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL"))
+	}
+	return (config.Config{
+		PublicLinkDomain: strings.TrimSpace(os.Getenv("PUBLIC_LINK_DOMAIN")),
+		PublicAPIURL:     pubAPI,
+	}).LinkDomain()
+}
+
+func fdbZhHansLangForDomain(linkDomain string) tg.LangPackLanguage {
 	initLangPack()
 	cnt := langPackZhCount
 	if cnt < 100 {
@@ -151,11 +168,15 @@ func fdbZhHansLang() tg.LangPackLanguage {
 		PluralCode:      "zh",
 		StringsCount:    cnt,
 		TranslatedCount: cnt,
-		TranslationsURL: "https://aiwl2027.com/lang/zh-hans",
+		TranslationsURL: "https://" + fdbLangLinkDomain(linkDomain) + "/lang/zh-hans",
 	}
 }
 
-func fdbEnLang() tg.LangPackLanguage {
+func fdbZhHansLang() tg.LangPackLanguage {
+	return fdbZhHansLangForDomain("")
+}
+
+func fdbEnLangForDomain(linkDomain string) tg.LangPackLanguage {
 	initLangPack()
 	cnt := langPackZhCount
 	if cnt < 100 {
@@ -169,17 +190,101 @@ func fdbEnLang() tg.LangPackLanguage {
 		PluralCode:      "en",
 		StringsCount:    cnt,
 		TranslatedCount: cnt,
-		TranslationsURL: "https://aiwl2027.com/lang/en",
+		TranslationsURL: "https://" + fdbLangLinkDomain(linkDomain) + "/lang/en",
 	}
 }
 
-func fdbLangByCode(code string) *tg.LangPackLanguage {
+func fdbEnLang() tg.LangPackLanguage {
+	return fdbEnLangForDomain("")
+}
+
+func fdbLangByCodeForDomain(code, linkDomain string) *tg.LangPackLanguage {
 	if strings.EqualFold(strings.TrimSpace(code), "en") {
-		l := fdbEnLang()
+		l := fdbEnLangForDomain(linkDomain)
 		return &l
 	}
-	l := fdbZhHansLang()
+	l := fdbZhHansLangForDomain(linkDomain)
 	return &l
+}
+
+func fdbLangByCode(code string) *tg.LangPackLanguage {
+	return fdbLangByCodeForDomain(code, "")
+}
+
+func rewriteLangStringsForDomain(items []tg.LangPackStringClass, linkDomain string) []tg.LangPackStringClass {
+	if len(items) == 0 {
+		return items
+	}
+	domain := fdbLangLinkDomain(linkDomain)
+	isDefault := domain == config.DefaultPublicLinkDomain
+
+	pluralCount := 0
+	for _, item := range items {
+		if p, ok := item.(*tg.LangPackStringPluralized); ok && p != nil {
+			pluralCount++
+		}
+	}
+	if isDefault && pluralCount == 0 {
+		return items
+	}
+
+	out := make([]tg.LangPackStringClass, len(items))
+	var plurals []tg.LangPackStringPluralized
+	if pluralCount > 0 {
+		plurals = make([]tg.LangPackStringPluralized, pluralCount)
+	}
+	pIdx := 0
+
+	for i, item := range items {
+		switch s := item.(type) {
+		case *tg.LangPackString:
+			if s != nil && !isDefault && strings.Contains(s.Value, config.DefaultPublicLinkDomain) {
+				cp := *s
+				cp.Value = strings.ReplaceAll(cp.Value, config.DefaultPublicLinkDomain, domain)
+				out[i] = &cp
+			} else {
+				out[i] = item
+			}
+		case *tg.LangPackStringPluralized:
+			if s == nil {
+				out[i] = item
+				continue
+			}
+			// Always copy into a per-response contiguous slab: gotd/td's
+			// (*tg.LangPackStringPluralized).EncodeBare calls SetFlags(), which
+			// mutates l.Flags in place during concurrent wire encoding.
+			plurals[pIdx] = *s
+			cp := &plurals[pIdx]
+			pIdx++
+			if !isDefault && (strings.Contains(cp.OtherValue, config.DefaultPublicLinkDomain) ||
+				strings.Contains(cp.OneValue, config.DefaultPublicLinkDomain) ||
+				strings.Contains(cp.ZeroValue, config.DefaultPublicLinkDomain) ||
+				strings.Contains(cp.TwoValue, config.DefaultPublicLinkDomain) ||
+				strings.Contains(cp.FewValue, config.DefaultPublicLinkDomain) ||
+				strings.Contains(cp.ManyValue, config.DefaultPublicLinkDomain)) {
+				cp.OtherValue = strings.ReplaceAll(cp.OtherValue, config.DefaultPublicLinkDomain, domain)
+				if cp.OneValue != "" {
+					cp.OneValue = strings.ReplaceAll(cp.OneValue, config.DefaultPublicLinkDomain, domain)
+				}
+				if cp.ZeroValue != "" {
+					cp.ZeroValue = strings.ReplaceAll(cp.ZeroValue, config.DefaultPublicLinkDomain, domain)
+				}
+				if cp.TwoValue != "" {
+					cp.TwoValue = strings.ReplaceAll(cp.TwoValue, config.DefaultPublicLinkDomain, domain)
+				}
+				if cp.FewValue != "" {
+					cp.FewValue = strings.ReplaceAll(cp.FewValue, config.DefaultPublicLinkDomain, domain)
+				}
+				if cp.ManyValue != "" {
+					cp.ManyValue = strings.ReplaceAll(cp.ManyValue, config.DefaultPublicLinkDomain, domain)
+				}
+			}
+			out[i] = cp
+		default:
+			out[i] = item
+		}
+	}
+	return out
 }
 
 func isDesktopLangPack(langPack string) bool {
@@ -187,13 +292,13 @@ func isDesktopLangPack(langPack string) bool {
 	return lp == "" || lp == "tdesktop"
 }
 
-func fdbLangStrings(langCode string, filter []string) []tg.LangPackStringClass {
+func fdbLangStringsForDomain(langCode string, filter []string, linkDomain string) []tg.LangPackStringClass {
 	initLangPack()
 	if !isZhHansCode(langCode) {
 		return nil
 	}
 	if len(filter) == 0 {
-		return langPackZhAll
+		return rewriteLangStringsForDomain(langPackZhAll, linkDomain)
 	}
 	out := make([]tg.LangPackStringClass, 0, len(filter))
 	for _, k := range filter {
@@ -201,17 +306,25 @@ func fdbLangStrings(langCode string, filter []string) []tg.LangPackStringClass {
 			out = append(out, buildTGLangString(k, entry))
 		}
 	}
-	return out
+	return rewriteLangStringsForDomain(out, linkDomain)
 }
 
-func fdbLangStringsForPack(langPack, langCode string, filter []string) []tg.LangPackStringClass {
+func fdbLangStrings(langCode string, filter []string) []tg.LangPackStringClass {
+	return fdbLangStringsForDomain(langCode, filter, "")
+}
+
+func fdbLangStringsForPackForDomain(langPack, langCode string, filter []string, linkDomain string) []tg.LangPackStringClass {
 	if !isDesktopLangPack(langPack) {
 		return nil
 	}
-	return fdbLangStrings(langCode, filter)
+	return fdbLangStringsForDomain(langCode, filter, linkDomain)
 }
 
-func buildLangPackResponse(langPack, langCode string) *tg.LangPackDifference {
+func fdbLangStringsForPack(langPack, langCode string, filter []string) []tg.LangPackStringClass {
+	return fdbLangStringsForPackForDomain(langPack, langCode, filter, "")
+}
+
+func buildLangPackResponseForDomain(langPack, langCode, linkDomain string) *tg.LangPackDifference {
 	code := strings.TrimSpace(langCode)
 	if code == "" {
 		code = "zh-hans"
@@ -228,11 +341,15 @@ func buildLangPackResponse(langPack, langCode string) *tg.LangPackDifference {
 		LangCode:    code,
 		FromVersion: 0,
 		Version:     fdbLangPackVersion,
-		Strings:     fdbLangStrings(code, nil),
+		Strings:     fdbLangStringsForDomain(code, nil, linkDomain),
 	}
 }
 
-func buildLangPackDifferenceResponse(langPack, langCode string, fromVersion int) *tg.LangPackDifference {
+func buildLangPackResponse(langPack, langCode string) *tg.LangPackDifference {
+	return buildLangPackResponseForDomain(langPack, langCode, "")
+}
+
+func buildLangPackDifferenceResponseForDomain(langPack, langCode string, fromVersion int, linkDomain string) *tg.LangPackDifference {
 	code := strings.TrimSpace(langCode)
 	if code == "" {
 		code = "zh-hans"
@@ -247,7 +364,7 @@ func buildLangPackDifferenceResponse(langPack, langCode string, fromVersion int)
 	}
 	var strs []tg.LangPackStringClass
 	if fromVersion < fdbLangPackVersion {
-		strs = fdbLangStrings(code, nil)
+		strs = fdbLangStringsForDomain(code, nil, linkDomain)
 	}
 	return &tg.LangPackDifference{
 		LangCode:    code,
@@ -255,4 +372,8 @@ func buildLangPackDifferenceResponse(langPack, langCode string, fromVersion int)
 		Version:     fdbLangPackVersion,
 		Strings:     strs,
 	}
+}
+
+func buildLangPackDifferenceResponse(langPack, langCode string, fromVersion int) *tg.LangPackDifference {
+	return buildLangPackDifferenceResponseForDomain(langPack, langCode, fromVersion, "")
 }

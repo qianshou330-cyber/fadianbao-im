@@ -23,48 +23,143 @@ func defaultNotificationSettings() models.NotificationSettings {
 	}
 }
 
+func extractPayloadMap(payloadJSON string) (map[string]any, bool) {
+	trimmed := strings.TrimSpace(payloadJSON)
+	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+		return nil, false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+		return nil, false
+	}
+	return m, true
+}
+
+func payloadStringField(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func payloadBoolField(m map[string]any, key string) bool {
+	if m == nil {
+		return false
+	}
+	switch v := m[key].(type) {
+	case bool:
+		return v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "true")
+	}
+	return false
+}
+
+func payloadHasExplicitLinkPreview(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	lp, ok := m["link_preview"]
+	if !ok || lp == nil {
+		return false
+	}
+	switch v := lp.(type) {
+	case string:
+		t := strings.TrimSpace(v)
+		return t != "" && t != "{}" && !strings.EqualFold(t, "null")
+	case map[string]any:
+		return len(v) > 0
+	default:
+		return true
+	}
+}
+
+func containsHTTPURL(s string) bool {
+	low := strings.ToLower(s)
+	return strings.Contains(low, "http://") || strings.Contains(low, "https://")
+}
+
 func matchesMediaFilter(m *models.AuditMessage, filter string) bool {
 	if filter == "" {
 		return true
 	}
+	p, isJSON := extractPayloadMap(m.PayloadJSON)
 	low := strings.ToLower(m.PayloadJSON)
-	switch strings.ToLower(filter) {
-	case "photo":
+	mimeLower := strings.ToLower(strings.TrimSpace(payloadStringField(p, "mime_type")))
+	fileNameLower := strings.ToLower(strings.TrimSpace(payloadStringField(p, "file_name")))
+	typeLower := strings.ToLower(strings.TrimSpace(payloadStringField(p, "type")))
+	kindLower := strings.ToLower(strings.TrimSpace(payloadStringField(p, "kind")))
+	isGIF := m.MsgType != models.MsgTypeSticker && (mimeLower == "image/gif" ||
+		payloadBoolField(p, "is_gif") ||
+		payloadBoolField(p, "is_animated") ||
+		typeLower == "gif" || typeLower == "animation" ||
+		kindLower == "gif" || kindLower == "animation" ||
+		strings.HasSuffix(fileNameLower, ".gif"))
+	isRound := payloadBoolField(p, "round_message") || payloadBoolField(p, "is_round")
+
+	switch strings.ToLower(strings.TrimSpace(filter)) {
+	case "photo", "photos":
 		return m.MsgType == models.MsgTypeImage || (m.MsgType == models.MsgTypeAlbum && !strings.Contains(low, `"video/"`))
-	case "video":
-		return m.MsgType == models.MsgTypeVideoNote || (m.MsgType == models.MsgTypeFile && strings.Contains(low, `"video/`)) || strings.Contains(low, `"mime_type":"video/`)
-	case "media":
-		return m.MsgType == models.MsgTypeImage || m.MsgType == models.MsgTypeAlbum || m.MsgType == models.MsgTypeVideoNote || strings.Contains(low, `"mime_type":"video/`)
+	case "video", "videos":
+		return m.MsgType == models.MsgTypeVideoNote || (m.MsgType == models.MsgTypeFile && strings.HasPrefix(mimeLower, "video/")) || strings.HasPrefix(mimeLower, "video/") || strings.Contains(low, `"mime_type":"video/`)
+	case "media", "photo_video":
+		return m.MsgType == models.MsgTypeImage || m.MsgType == models.MsgTypeAlbum || m.MsgType == models.MsgTypeVideoNote || strings.HasPrefix(mimeLower, "video/") || strings.Contains(low, `"mime_type":"video/`)
 	case "document", "file", "documents":
-		return m.MsgType == models.MsgTypeFile && !strings.Contains(low, `"mime_type":"video/`) && !strings.Contains(low, `"mime_type":"audio/`)
+		return m.MsgType == models.MsgTypeFile && !strings.HasPrefix(mimeLower, "video/") && !strings.HasPrefix(mimeLower, "audio/") && !strings.Contains(low, `"mime_type":"video/`) && !strings.Contains(low, `"mime_type":"audio/`)
 	case "audio", "music":
-		return m.MsgType == models.MsgTypeFile && strings.Contains(low, `"mime_type":"audio/`)
+		return m.MsgType == models.MsgTypeFile && (strings.HasPrefix(mimeLower, "audio/") || strings.Contains(low, `"mime_type":"audio/`))
 	case "voice":
 		return m.MsgType == models.MsgTypeVoice
-	case "round":
-		return m.MsgType == models.MsgTypeVideoNote
-	case "link", "links":
-		return strings.Contains(low, "http://") || strings.Contains(low, "https://") || m.LinkPreviewJSON != ""
+	case "round", "round_video":
+		return isRound
+	case "round_voice":
+		return m.MsgType == models.MsgTypeVoice || isRound
+	case "gif", "gifs", "animation":
+		return isGIF
+	case "poll", "polls":
+		return m.MsgType == models.MsgTypePoll
+	case "link", "links", "url":
+		lp := strings.TrimSpace(m.LinkPreviewJSON)
+		if lp != "" && lp != "{}" && !strings.EqualFold(lp, "null") {
+			return true
+		}
+		if isJSON {
+			if payloadHasExplicitLinkPreview(p) {
+				return true
+			}
+			return containsHTTPURL(payloadStringField(p, "text")) || containsHTTPURL(payloadStringField(p, "caption"))
+		}
+		return containsHTTPURL(m.PayloadJSON)
 	case "chat_photos":
-		return m.MsgType == models.MsgTypeService && strings.Contains(low, `"service_action":"chat_edit_photo"`)
+		return m.MsgType == models.MsgTypeService && (strings.EqualFold(strings.TrimSpace(payloadStringField(p, "service_action")), "chat_edit_photo") || strings.Contains(low, `"service_action":"chat_edit_photo"`))
 	default:
 		return true
 	}
 }
 
 func extractSearchablePayloadText(payloadJSON string) string {
+	trimmed := strings.TrimSpace(payloadJSON)
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return trimmed
+	}
+	if !strings.HasSuffix(trimmed, "}") {
+		return ""
+	}
 	var m map[string]any
-	if err := json.Unmarshal([]byte(payloadJSON), &m); err != nil {
-		return payloadJSON
+	if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+		return ""
 	}
 	var parts []string
-	for _, k := range []string{"text", "caption", "file_name", "title", "question", "url"} {
-		if v, ok := m[k].(string); ok && v != "" {
+	for _, k := range []string{"text", "caption", "file_name", "title", "question"} {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
 			parts = append(parts, v)
 		}
-	}
-	if len(parts) == 0 {
-		return payloadJSON
 	}
 	return strings.Join(parts, " ")
 }
@@ -565,21 +660,102 @@ func (s *MemoryStore) RemoveUserMessageReaction(_ context.Context, messageID, ta
 func (s *MemoryStore) ListSavedReactionTags(_ context.Context, userUID string) ([]models.SavedReactionTag, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]models.SavedReactionTag, 0)
-	for emoji, title := range s.savedReactionTags[userUID] {
-		out = append(out, models.SavedReactionTag{Emoji: emoji, Title: title, Count: 1})
+
+	tagMap := make(map[string]*models.SavedReactionTag)
+	for rawEmoji, title := range s.savedReactionTags[userUID] {
+		key := normalizeSavedReactionKey(rawEmoji)
+		if key == "" {
+			continue
+		}
+		if cur, exists := tagMap[key]; exists {
+			if cur.Title == "" && title != "" {
+				cur.Title = title
+			}
+		} else {
+			tagMap[key] = &models.SavedReactionTag{Emoji: key, Title: title, Count: 0}
+		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Emoji < out[j].Emoji })
+
+	now := time.Now().UTC()
+	savedChanKey := canonicalPersonAuditKey(userUID, userUID)
+	bucket := s.msgsByChannel[memChannelKey(savedChanKey, models.ChannelTypePerson)]
+	if len(bucket) == 0 {
+		for _, id := range s.messageOrder {
+			if m := s.messages[id]; m != nil && m.ChannelID == savedChanKey && m.ChannelType == models.ChannelTypePerson {
+				bucket = append(bucket, m)
+			}
+		}
+	}
+	for _, msg := range bucket {
+		if msg == nil || msg.IsRecalled {
+			continue
+		}
+		if msg.ExpiresAt != nil && !msg.ExpiresAt.After(now) {
+			continue
+		}
+		if s.isHiddenForViewerLocked(userUID, msg.ChannelID, msg) {
+			continue
+		}
+		byEmoji := s.reactions[msg.MessageID]
+		if len(byEmoji) == 0 {
+			continue
+		}
+		seenOnMsg := make(map[string]struct{}, len(byEmoji))
+		for rawEmoji, uids := range byEmoji {
+			reactedByUser := false
+			for _, u := range uids {
+				if u == userUID {
+					reactedByUser = true
+					break
+				}
+			}
+			if !reactedByUser {
+				continue
+			}
+			key := normalizeSavedReactionKey(rawEmoji)
+			if key == "" {
+				continue
+			}
+			if _, dup := seenOnMsg[key]; dup {
+				continue
+			}
+			seenOnMsg[key] = struct{}{}
+			cur, exists := tagMap[key]
+			if !exists {
+				cur = &models.SavedReactionTag{Emoji: key, Count: 0}
+				tagMap[key] = cur
+			}
+			cur.Count++
+		}
+	}
+
+	out := make([]models.SavedReactionTag, 0, len(tagMap))
+	for _, t := range tagMap {
+		out = append(out, *t)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Emoji < out[j].Emoji
+	})
 	return out, nil
 }
 
 func (s *MemoryStore) UpsertSavedReactionTag(_ context.Context, userUID, emoji, title string) error {
+	key := normalizeSavedReactionKey(emoji)
+	if key == "" {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.savedReactionTags[userUID] == nil {
 		s.savedReactionTags[userUID] = make(map[string]string)
 	}
-	s.savedReactionTags[userUID][emoji] = title
+	if strings.HasPrefix(key, "ce:") {
+		delete(s.savedReactionTags[userUID], "custom:"+strings.TrimPrefix(key, "ce:"))
+	}
+	s.savedReactionTags[userUID][key] = title
 	return nil
 }
 
@@ -908,6 +1084,10 @@ func (s *MemoryStore) ListStoryViewers(_ context.Context, storyID string, limit 
 
 func (s *MemoryStore) hydrateGroupCallLocked(gc *models.GroupCall) *models.GroupCall {
 	cp := *gc
+	if gc.EndedAt != nil {
+		t := *gc.EndedAt
+		cp.EndedAt = &t
+	}
 	parts := make([]models.GroupCallParticipant, 0)
 	for _, p := range s.groupCallMembers[gc.CallID] {
 		if u := s.users[p.UID]; u != nil {
@@ -939,15 +1119,18 @@ func (s *MemoryStore) CreateOrGetGroupCall(_ context.Context, groupID, creatorUI
 		Title:      title,
 		IsActive:   true,
 		IsVideo:    isVideo,
+		Version:    1,
 		CreatedAt:  now,
 	}
 	s.groupCalls[gc.CallID] = gc
 	s.groupCallMembers[gc.CallID] = map[string]models.GroupCallParticipant{
 		creatorUID: {
-			CallID:    gc.CallID,
-			UID:       creatorUID,
-			IsVideoOn: isVideo,
-			JoinedAt:  now,
+			CallID:        gc.CallID,
+			UID:           creatorUID,
+			IsVideoOn:     isVideo,
+			CanSelfUnmute: true,
+			Volume:        10000,
+			JoinedAt:      now,
 		},
 	}
 	return s.hydrateGroupCallLocked(gc), nil
@@ -984,12 +1167,20 @@ func (s *MemoryStore) JoinGroupCall(_ context.Context, callID, uid string, isMut
 	if s.groupCallMembers[callID] == nil {
 		s.groupCallMembers[callID] = make(map[string]models.GroupCallParticipant)
 	}
-	s.groupCallMembers[callID][uid] = models.GroupCallParticipant{
-		CallID:    callID,
-		UID:       uid,
-		IsMuted:   isMuted,
-		IsVideoOn: isVideoOn,
-		JoinedAt:  time.Now().UTC(),
+	if existing, exists := s.groupCallMembers[callID][uid]; exists {
+		existing.IsMuted = isMuted
+		existing.IsVideoOn = isVideoOn
+		s.groupCallMembers[callID][uid] = existing
+	} else {
+		s.groupCallMembers[callID][uid] = models.GroupCallParticipant{
+			CallID:        callID,
+			UID:           uid,
+			IsMuted:       isMuted,
+			IsVideoOn:     isVideoOn,
+			CanSelfUnmute: true,
+			Volume:        10000,
+			JoinedAt:      time.Now().UTC(),
+		}
 	}
 	return s.hydrateGroupCallLocked(gc), nil
 }
@@ -1244,14 +1435,21 @@ func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageS
 		conds = append(conds, fmt.Sprintf("m.created_at <= %s", addArg(*f.MaxDate)))
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
-		conds = append(conds, fmt.Sprintf("m.payload_json ILIKE %s", addArg("%"+q+"%")))
+		likePattern := "%" + models.EscapeLikePattern(q) + "%"
+		conds = append(conds, fmt.Sprintf(`(CASE WHEN pg_input_is_valid(m.payload_json, 'jsonb') AND left(btrim(m.payload_json), 1) = '{' AND right(btrim(m.payload_json), 1) = '}' THEN
+			COALESCE(m.payload_json::jsonb->>'text', '') || ' ' ||
+			COALESCE(m.payload_json::jsonb->>'caption', '') || ' ' ||
+			COALESCE(m.payload_json::jsonb->>'file_name', '') || ' ' ||
+			COALESCE(m.payload_json::jsonb->>'title', '') || ' ' ||
+			COALESCE(m.payload_json::jsonb->>'question', '')
+		ELSE CASE WHEN left(btrim(m.payload_json), 1) = '{' THEN '' ELSE m.payload_json END END) ILIKE %s ESCAPE '\'`, addArg(likePattern)))
 	}
-	switch strings.ToLower(f.MediaFilter) {
-	case "photo":
+	switch strings.ToLower(strings.TrimSpace(f.MediaFilter)) {
+	case "photo", "photos":
 		conds = append(conds, fmt.Sprintf("(m.msg_type = %d OR (m.msg_type = %d AND m.payload_json NOT ILIKE '%%\"video/%%'))", models.MsgTypeImage, models.MsgTypeAlbum))
-	case "video":
+	case "video", "videos":
 		conds = append(conds, fmt.Sprintf("(m.msg_type = %d OR m.payload_json ILIKE '%%\"mime_type\":\"video/%%' OR m.payload_json ILIKE '%%\"video/%%')", models.MsgTypeVideoNote))
-	case "media":
+	case "media", "photo_video":
 		conds = append(conds, fmt.Sprintf("(m.msg_type IN (%d, %d, %d) OR m.payload_json ILIKE '%%\"mime_type\":\"video/%%')", models.MsgTypeImage, models.MsgTypeAlbum, models.MsgTypeVideoNote))
 	case "document", "file", "documents":
 		conds = append(conds, fmt.Sprintf("(m.msg_type = %d AND m.payload_json NOT ILIKE '%%\"mime_type\":\"video/%%' AND m.payload_json NOT ILIKE '%%\"mime_type\":\"audio/%%')", models.MsgTypeFile))
@@ -1259,10 +1457,36 @@ func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageS
 		conds = append(conds, fmt.Sprintf("(m.msg_type = %d AND m.payload_json ILIKE '%%\"mime_type\":\"audio/%%')", models.MsgTypeFile))
 	case "voice":
 		conds = append(conds, fmt.Sprintf("m.msg_type = %d", models.MsgTypeVoice))
-	case "round":
-		conds = append(conds, fmt.Sprintf("m.msg_type = %d", models.MsgTypeVideoNote))
-	case "link", "links":
-		conds = append(conds, "(m.payload_json ILIKE '%http://%' OR m.payload_json ILIKE '%https://%' OR m.link_preview_json <> '')")
+	case "round", "round_video":
+		conds = append(conds, `(CASE WHEN pg_input_is_valid(m.payload_json, 'jsonb') AND left(btrim(m.payload_json), 1) = '{' AND right(btrim(m.payload_json), 1) = '}' THEN
+			LOWER(COALESCE(m.payload_json::jsonb->>'round_message', '')) = 'true'
+			OR LOWER(COALESCE(m.payload_json::jsonb->>'is_round', '')) = 'true'
+		ELSE FALSE END)`)
+	case "round_voice":
+		conds = append(conds, fmt.Sprintf(`(m.msg_type = %d OR (CASE WHEN pg_input_is_valid(m.payload_json, 'jsonb') AND left(btrim(m.payload_json), 1) = '{' AND right(btrim(m.payload_json), 1) = '}' THEN
+			LOWER(COALESCE(m.payload_json::jsonb->>'round_message', '')) = 'true'
+			OR LOWER(COALESCE(m.payload_json::jsonb->>'is_round', '')) = 'true'
+		ELSE FALSE END))`, models.MsgTypeVoice))
+	case "gif", "gifs", "animation":
+		conds = append(conds, fmt.Sprintf(`(m.msg_type <> %d AND (CASE WHEN pg_input_is_valid(m.payload_json, 'jsonb') AND left(btrim(m.payload_json), 1) = '{' AND right(btrim(m.payload_json), 1) = '}' THEN
+			LOWER(COALESCE(m.payload_json::jsonb->>'mime_type', '')) = 'image/gif'
+			OR LOWER(COALESCE(m.payload_json::jsonb->>'is_gif', '')) = 'true'
+			OR LOWER(COALESCE(m.payload_json::jsonb->>'is_animated', '')) = 'true'
+			OR LOWER(COALESCE(m.payload_json::jsonb->>'type', '')) IN ('gif', 'animation')
+			OR LOWER(COALESCE(m.payload_json::jsonb->>'kind', '')) IN ('gif', 'animation')
+			OR LOWER(COALESCE(m.payload_json::jsonb->>'file_name', '')) LIKE '%%.gif'
+		ELSE FALSE END))`, models.MsgTypeSticker))
+	case "poll", "polls":
+		conds = append(conds, fmt.Sprintf("m.msg_type = %d", models.MsgTypePoll))
+	case "link", "links", "url":
+		conds = append(conds, `(
+			(btrim(m.link_preview_json) <> '' AND btrim(m.link_preview_json) <> '{}' AND LOWER(btrim(m.link_preview_json)) <> 'null')
+			OR (CASE WHEN pg_input_is_valid(m.payload_json, 'jsonb') AND left(btrim(m.payload_json), 1) = '{' AND right(btrim(m.payload_json), 1) = '}' THEN
+				COALESCE(m.payload_json::jsonb->>'text', '') ~* 'https?://'
+				OR COALESCE(m.payload_json::jsonb->>'caption', '') ~* 'https?://'
+				OR LOWER(btrim(COALESCE(m.payload_json::jsonb->>'link_preview', ''))) NOT IN ('', '{}', 'null')
+			ELSE m.payload_json ~* 'https?://' END)
+		)`)
 	case "chat_photos":
 		conds = append(conds, fmt.Sprintf(`(m.msg_type = %d AND LOWER(m.payload_json) LIKE '%%"service_action":"chat_edit_photo"%%')`, models.MsgTypeService))
 	}
@@ -1721,29 +1945,114 @@ func (s *PostgresStore) RemoveUserMessageReaction(ctx context.Context, messageID
 }
 
 func (s *PostgresStore) ListSavedReactionTags(ctx context.Context, userUID string) ([]models.SavedReactionTag, error) {
+	tagMap := make(map[string]*models.SavedReactionTag)
+
 	rows, err := s.pool.Query(ctx, `SELECT emoji, title FROM saved_reaction_tags WHERE user_uid = $1 ORDER BY updated_at DESC`, userUID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := make([]models.SavedReactionTag, 0)
 	for rows.Next() {
-		var t models.SavedReactionTag
-		t.Count = 1
-		if err := rows.Scan(&t.Emoji, &t.Title); err != nil {
+		var rawEmoji, title string
+		if err := rows.Scan(&rawEmoji, &title); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		out = append(out, t)
+		key := normalizeSavedReactionKey(rawEmoji)
+		if key == "" {
+			continue
+		}
+		if cur, exists := tagMap[key]; exists {
+			if cur.Title == "" && title != "" {
+				cur.Title = title
+			}
+		} else {
+			tagMap[key] = &models.SavedReactionTag{Emoji: key, Title: title, Count: 0}
+		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	savedChanKey := canonicalPersonAuditKey(userUID, userUID)
+	countRows, err := s.pool.Query(ctx, `
+		SELECT
+			CASE
+				WHEN btrim(mr.emoji) LIKE 'custom:%' AND btrim(SUBSTRING(btrim(mr.emoji) FROM 8)) <> ''
+					THEN 'ce:' || btrim(SUBSTRING(btrim(mr.emoji) FROM 8))
+				ELSE btrim(mr.emoji)
+			END AS norm_emoji,
+			COUNT(DISTINCT mr.message_id)::int AS cnt
+		FROM message_reactions mr
+		JOIN message_audit_logs m ON m.message_id = mr.message_id
+		WHERE mr.user_uid = $1
+		  AND m.channel_id = $2
+		  AND m.channel_type = $3
+		  AND m.is_recalled = FALSE
+		  AND (m.expires_at IS NULL OR m.expires_at > NOW())
+		  AND NOT EXISTS (
+			SELECT 1 FROM user_hidden_messages uh
+			WHERE uh.user_uid = $1 AND uh.channel_id = m.channel_id AND uh.message_id = m.message_id
+		  )
+		  AND m.created_at > COALESCE((
+			SELECT cw.cleared_before FROM user_channel_clear_watermarks cw
+			WHERE cw.user_uid = $1 AND cw.channel_id = m.channel_id
+		  ), to_timestamp(0))
+		GROUP BY norm_emoji
+	`, userUID, savedChanKey, models.ChannelTypePerson)
+	if err != nil {
+		return nil, err
+	}
+	defer countRows.Close()
+	for countRows.Next() {
+		var rawEmoji string
+		var cnt int
+		if err := countRows.Scan(&rawEmoji, &cnt); err != nil {
+			return nil, err
+		}
+		key := normalizeSavedReactionKey(rawEmoji)
+		if key == "" {
+			continue
+		}
+		cur, exists := tagMap[key]
+		if !exists {
+			cur = &models.SavedReactionTag{Emoji: key}
+			tagMap[key] = cur
+		}
+		cur.Count += cnt
+	}
+	if err := countRows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]models.SavedReactionTag, 0, len(tagMap))
+	for _, t := range tagMap {
+		out = append(out, *t)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Emoji < out[j].Emoji
+	})
+	return out, nil
 }
 
 func (s *PostgresStore) UpsertSavedReactionTag(ctx context.Context, userUID, emoji, title string) error {
+	key := normalizeSavedReactionKey(emoji)
+	if key == "" {
+		return nil
+	}
+	if strings.HasPrefix(key, "ce:") {
+		_, _ = s.pool.Exec(ctx, `DELETE FROM saved_reaction_tags WHERE user_uid = $1 AND emoji = $2`,
+			userUID, "custom:"+strings.TrimPrefix(key, "ce:"))
+	}
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO saved_reaction_tags (user_uid, emoji, title, updated_at)
 		VALUES ($1, $2, $3, NOW())
 		ON CONFLICT (user_uid, emoji) DO UPDATE SET title = EXCLUDED.title, updated_at = NOW()
-	`, userUID, emoji, title)
+	`, userUID, key, title)
 	return err
 }
 
@@ -1934,13 +2243,13 @@ func (s *PostgresStore) CreateStory(ctx context.Context, st *models.UserStory) e
 		INSERT INTO user_stories (
 			story_id, user_uid, media_url, media_file_id, media_type, thumb_url, thumb_file_id,
 			duration_ms, width, height, noforwards, caption, entities_json,
-			privacy, allow_user_ids_json, block_user_ids_json, is_pinned, expires_at
+			privacy, allow_user_ids_json, block_user_ids_json, is_pinned, is_pinned_to_top, expires_at
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
 		RETURNING created_at
 	`, st.StoryID, st.UserUID, st.MediaURL, st.MediaFileID, st.MediaType, st.ThumbURL, st.ThumbFileID,
 		st.DurationMS, st.Width, st.Height, st.NoForwards, st.Caption, st.EntitiesJSON,
-		st.Privacy, allowJSON, blockJSON, st.IsPinned, st.ExpiresAt).Scan(&st.CreatedAt)
+		st.Privacy, allowJSON, blockJSON, st.IsPinned, st.IsPinnedToTop, st.ExpiresAt).Scan(&st.CreatedAt)
 	if err == nil {
 		_, _ = s.pool.Exec(ctx, `INSERT INTO mtproto_msg_ids (message_id) VALUES ($1) ON CONFLICT (message_id) DO NOTHING`, st.StoryID)
 		s.invalidateActiveStoryOwnersCache()
@@ -1956,7 +2265,7 @@ func (s *PostgresStore) ListActiveStories(ctx context.Context, viewerUID string)
 		       s.media_url, COALESCE(s.media_file_id,''), s.media_type, s.thumb_url, COALESCE(s.thumb_file_id,''),
 		       COALESCE(s.duration_ms,0), COALESCE(s.width,0), COALESCE(s.height,0), COALESCE(s.noforwards,TRUE),
 		       s.caption, COALESCE(s.entities_json,''), s.privacy, COALESCE(s.allow_user_ids_json,'[]'), COALESCE(s.block_user_ids_json,'[]'),
-		       s.is_pinned, COALESCE(s.is_edited,FALSE), s.edited_at,
+		       s.is_pinned, COALESCE(s.is_pinned_to_top,FALSE), COALESCE(s.is_edited,FALSE), s.edited_at,
 		       s.views_count,
 		       (SELECT COUNT(*) FROM story_views sv2 WHERE sv2.story_id = s.story_id AND sv2.reaction <> '') AS reactions_count,
 		       (sv.viewer_uid IS NOT NULL) AS viewed_by_me, COALESCE(sv.reaction, ''),
@@ -2009,7 +2318,7 @@ func (s *PostgresStore) ListUserStories(ctx context.Context, targetUID, viewerUI
 		       s.media_url, COALESCE(s.media_file_id,''), s.media_type, s.thumb_url, COALESCE(s.thumb_file_id,''),
 		       COALESCE(s.duration_ms,0), COALESCE(s.width,0), COALESCE(s.height,0), COALESCE(s.noforwards,TRUE),
 		       s.caption, COALESCE(s.entities_json,''), s.privacy, COALESCE(s.allow_user_ids_json,'[]'), COALESCE(s.block_user_ids_json,'[]'),
-		       s.is_pinned, COALESCE(s.is_edited,FALSE), s.edited_at,
+		       s.is_pinned, COALESCE(s.is_pinned_to_top,FALSE), COALESCE(s.is_edited,FALSE), s.edited_at,
 		       s.views_count,
 		       (SELECT COUNT(*) FROM story_views sv2 WHERE sv2.story_id = s.story_id AND sv2.reaction <> '') AS reactions_count,
 		       (sv.viewer_uid IS NOT NULL) AS viewed_by_me, COALESCE(sv.reaction, ''),
@@ -2057,7 +2366,7 @@ func (s *PostgresStore) GetStory(ctx context.Context, storyID string) (*models.U
 		       s.media_url, COALESCE(s.media_file_id,''), s.media_type, s.thumb_url, COALESCE(s.thumb_file_id,''),
 		       COALESCE(s.duration_ms,0), COALESCE(s.width,0), COALESCE(s.height,0), COALESCE(s.noforwards,TRUE),
 		       s.caption, COALESCE(s.entities_json,''), s.privacy, COALESCE(s.allow_user_ids_json,'[]'), COALESCE(s.block_user_ids_json,'[]'),
-		       s.is_pinned, COALESCE(s.is_edited,FALSE), s.edited_at,
+		       s.is_pinned, COALESCE(s.is_pinned_to_top,FALSE), COALESCE(s.is_edited,FALSE), s.edited_at,
 		       s.views_count,
 		       (SELECT COUNT(*) FROM story_views sv2 WHERE sv2.story_id = s.story_id AND sv2.reaction <> '') AS reactions_count,
 		       s.created_at, s.expires_at
@@ -2069,7 +2378,7 @@ func (s *PostgresStore) GetStory(ctx context.Context, storyID string) (*models.U
 		&st.MediaURL, &st.MediaFileID, &st.MediaType, &st.ThumbURL, &st.ThumbFileID,
 		&st.DurationMS, &st.Width, &st.Height, &st.NoForwards,
 		&st.Caption, &st.EntitiesJSON, &st.Privacy, &allowJSON, &blockJSON,
-		&st.IsPinned, &st.IsEdited, &st.EditedAt,
+		&st.IsPinned, &st.IsPinnedToTop, &st.IsEdited, &st.EditedAt,
 		&st.ViewsCount, &st.ReactionsCount,
 		&st.CreatedAt, &st.ExpiresAt,
 	)
@@ -2158,7 +2467,11 @@ func (s *PostgresStore) ListStoryViewers(ctx context.Context, storyID string, li
 func (s *PostgresStore) hydrateGroupCallPG(ctx context.Context, gc *models.GroupCall) (*models.GroupCall, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT p.call_id, p.user_uid, COALESCE(u.username,''), COALESCE(u.nickname,''), COALESCE(u.avatar_url,''),
-		       p.is_muted, p.is_hand_raised, p.is_presenting, p.is_video_on, p.joined_at
+		       p.is_muted, p.is_hand_raised, p.is_presenting, p.is_video_on,
+		       COALESCE(p.source,0), COALESCE(p.video_ssrcs_json,''), COALESCE(p.presentation_source,0),
+		       COALESCE(p.video_paused,FALSE), COALESCE(p.presentation_paused,FALSE),
+		       COALESCE(p.can_self_unmute,TRUE), COALESCE(p.raise_hand_rating,0), COALESCE(p.volume,10000),
+		       p.joined_at
 		FROM group_call_participants p
 		LEFT JOIN users u ON u.uid = p.user_uid
 		WHERE p.call_id = $1
@@ -2172,7 +2485,11 @@ func (s *PostgresStore) hydrateGroupCallPG(ctx context.Context, gc *models.Group
 	for rows.Next() {
 		var p models.GroupCallParticipant
 		if err := rows.Scan(&p.CallID, &p.UID, &p.Username, &p.Nickname, &p.AvatarURL,
-			&p.IsMuted, &p.IsHandRaised, &p.IsPresenting, &p.IsVideoOn, &p.JoinedAt); err != nil {
+			&p.IsMuted, &p.IsHandRaised, &p.IsPresenting, &p.IsVideoOn,
+			&p.Source, &p.VideoSSRCsJSON, &p.PresentationSource,
+			&p.VideoPaused, &p.PresentationPaused,
+			&p.CanSelfUnmute, &p.RaiseHandRating, &p.Volume,
+			&p.JoinedAt); err != nil {
 			return nil, err
 		}
 		parts = append(parts, p)
@@ -2193,10 +2510,11 @@ func (s *PostgresStore) CreateOrGetGroupCall(ctx context.Context, groupID, creat
 		Title:      title,
 		IsActive:   true,
 		IsVideo:    isVideo,
+		Version:    1,
 	}
 	if err := s.pool.QueryRow(ctx, `
-		INSERT INTO group_calls (call_id, group_id, creator_uid, title, is_active, is_video)
-		VALUES ($1, $2, $3, $4, TRUE, $5)
+		INSERT INTO group_calls (call_id, group_id, creator_uid, title, is_active, is_video, version)
+		VALUES ($1, $2, $3, $4, TRUE, $5, 1)
 		RETURNING created_at
 	`, gc.CallID, gc.GroupID, gc.CreatorUID, gc.Title, gc.IsVideo).Scan(&gc.CreatedAt); err != nil {
 		return nil, err
@@ -2212,10 +2530,12 @@ func (s *PostgresStore) CreateOrGetGroupCall(ctx context.Context, groupID, creat
 func (s *PostgresStore) GetActiveGroupCallByGroup(ctx context.Context, groupID string) (*models.GroupCall, error) {
 	var gc models.GroupCall
 	err := s.pool.QueryRow(ctx, `
-		SELECT call_id, group_id, creator_uid, title, is_active, is_video, created_at, ended_at
+		SELECT call_id, COALESCE(int_id,0), group_id, creator_uid, title, is_active, is_video,
+		       COALESCE(join_muted,FALSE), COALESCE(version,1), created_at, ended_at
 		FROM group_calls WHERE group_id = $1 AND is_active = TRUE
 		ORDER BY created_at DESC LIMIT 1
-	`, groupID).Scan(&gc.CallID, &gc.GroupID, &gc.CreatorUID, &gc.Title, &gc.IsActive, &gc.IsVideo, &gc.CreatedAt, &gc.EndedAt)
+	`, groupID).Scan(&gc.CallID, &gc.IntID, &gc.GroupID, &gc.CreatorUID, &gc.Title, &gc.IsActive, &gc.IsVideo,
+		&gc.JoinMuted, &gc.Version, &gc.CreatedAt, &gc.EndedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -2228,9 +2548,11 @@ func (s *PostgresStore) GetActiveGroupCallByGroup(ctx context.Context, groupID s
 func (s *PostgresStore) GetGroupCall(ctx context.Context, callID string) (*models.GroupCall, error) {
 	var gc models.GroupCall
 	err := s.pool.QueryRow(ctx, `
-		SELECT call_id, group_id, creator_uid, title, is_active, is_video, created_at, ended_at
+		SELECT call_id, COALESCE(int_id,0), group_id, creator_uid, title, is_active, is_video,
+		       COALESCE(join_muted,FALSE), COALESCE(version,1), created_at, ended_at
 		FROM group_calls WHERE call_id = $1
-	`, callID).Scan(&gc.CallID, &gc.GroupID, &gc.CreatorUID, &gc.Title, &gc.IsActive, &gc.IsVideo, &gc.CreatedAt, &gc.EndedAt)
+	`, callID).Scan(&gc.CallID, &gc.IntID, &gc.GroupID, &gc.CreatorUID, &gc.Title, &gc.IsActive, &gc.IsVideo,
+		&gc.JoinMuted, &gc.Version, &gc.CreatedAt, &gc.EndedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

@@ -10,13 +10,19 @@ import (
 
 const (
 	// Version identifies the fadianbao-sfu sidecar protocol and build version.
-	Version = "4.6.17"
+	Version = "4.6.18"
 
 	// DefaultMaxVoicePerRoom is the locked default voice/total participant cap per room.
 	DefaultMaxVoicePerRoom = 30
 
 	// DefaultMaxVideoPerRoom is the locked default concurrent video + presentation publisher cap per room.
 	DefaultMaxVideoPerRoom = 9
+
+	// DefaultTelegramAudioRecvSlots is the number of pre-allocated independent outbound audio slots per Telegram peer.
+	DefaultTelegramAudioRecvSlots = 8
+
+	// DefaultTelegramVideoRecvSlots is the number of pre-allocated independent outbound video/presentation slots per Telegram peer.
+	DefaultTelegramVideoRecvSlots = 9
 
 	// DefaultMediaPort is the single-port UDP/TCP ICE-Lite media mux port.
 	DefaultMediaPort = 18810
@@ -322,6 +328,7 @@ type TGRTPHeaderExtension struct {
 
 // TGMediaDescription describes negotiated audio or video codecs and header extensions for tgcalls.
 type TGMediaDescription struct {
+	Endpoint     string                 `json:"endpoint,omitempty"`
 	PayloadTypes []TGPayloadType        `json:"payload-types"`
 	RTPHdrExts   []TGRTPHeaderExtension `json:"rtp-hdrexts,omitempty"`
 }
@@ -337,23 +344,26 @@ type GroupJoinResponsePayload struct {
 
 // ParticipantState describes the live SFU state of a single participant in a room.
 type ParticipantState struct {
-	PeerID             string   `json:"peer_id"`
-	UserID             string   `json:"user_id,omitempty"`
-	Mode               PeerMode `json:"mode"`
-	Muted              bool     `json:"muted"`
-	HasVideo           bool     `json:"has_video"`
-	HasPresentation    bool     `json:"has_presentation"`
-	Speaking           bool     `json:"speaking"`
-	AudioLevel         uint8    `json:"audio_level,omitempty"`
-	AudioSSRC          uint32   `json:"audio_ssrc,omitempty"`
-	VideoSSRCs         []uint32 `json:"video_ssrcs,omitempty"`
-	PresentationSSRCs  []uint32 `json:"presentation_ssrcs,omitempty"`
-	AudioPackets       uint64   `json:"audio_packets"`
-	VideoPackets       uint64   `json:"video_packets"`
-	NeedsRenegotiation bool     `json:"needs_renegotiation,omitempty"`
-	ConnectionState    string   `json:"connection_state"`
-	JoinedAtUnix       int64    `json:"joined_at_unix"`
-	LastActiveUnix     int64    `json:"last_active_unix"`
+	PeerID                 string        `json:"peer_id"`
+	UserID                 string        `json:"user_id,omitempty"`
+	Mode                   PeerMode      `json:"mode"`
+	Muted                  bool          `json:"muted"`
+	HasVideo               bool          `json:"has_video"`
+	HasPresentation        bool          `json:"has_presentation"`
+	Speaking               bool          `json:"speaking"`
+	AudioLevel             uint8         `json:"audio_level,omitempty"`
+	AudioSSRC              uint32        `json:"audio_ssrc,omitempty"`
+	OutboundAudioSSRC      uint32        `json:"outbound_audio_ssrc,omitempty"`
+	VideoSSRCs             []uint32      `json:"video_ssrcs,omitempty"`
+	VideoSSRCGroups        []TGSSRCGroup `json:"video_ssrc_groups,omitempty"`
+	PresentationSSRCs      []uint32      `json:"presentation_ssrcs,omitempty"`
+	PresentationSSRCGroups []TGSSRCGroup `json:"presentation_ssrc_groups,omitempty"`
+	AudioPackets           uint64        `json:"audio_packets"`
+	VideoPackets           uint64        `json:"video_packets"`
+	NeedsRenegotiation     bool          `json:"needs_renegotiation,omitempty"`
+	ConnectionState        string        `json:"connection_state"`
+	JoinedAtUnix           int64         `json:"joined_at_unix"`
+	LastActiveUnix         int64         `json:"last_active_unix"`
 }
 
 // RoomState describes a live SFU room and its active participants.
@@ -395,12 +405,15 @@ type DeleteRoomResponse struct {
 // JoinTelegramPeerRequest joins a native Telegram (tgcalls / TelegramVoip / tg_owt) peer into a room.
 // Callers may supply either the parsed Payload struct or the raw ParamsJSON string from MTProto DataJSON.
 type JoinTelegramPeerRequest struct {
-	PeerID     string           `json:"peer_id"`
-	UserID     string           `json:"user_id,omitempty"`
-	Muted      bool             `json:"muted,omitempty"`
-	HasVideo   bool             `json:"has_video,omitempty"`
-	Payload    GroupJoinPayload `json:"payload,omitempty"`
-	ParamsJSON string           `json:"params_json,omitempty"`
+	PeerID               string           `json:"peer_id"`
+	UserID               string           `json:"user_id,omitempty"`
+	Muted                bool             `json:"muted,omitempty"`
+	HasVideo             bool             `json:"has_video,omitempty"`
+	OfferIncludeVideo    bool             `json:"offer_include_video,omitempty"`
+	DisallowVideo        bool             `json:"disallow_video,omitempty"`
+	DisallowPresentation bool             `json:"disallow_presentation,omitempty"`
+	Payload              GroupJoinPayload `json:"payload,omitempty"`
+	ParamsJSON           string           `json:"params_json,omitempty"`
 }
 
 // JoinTelegramPeerResponse returns the tgcalls GroupJoinResponsePayload (both structured and marshaled JSON).
@@ -415,13 +428,15 @@ type JoinTelegramPeerResponse struct {
 
 // JoinSDPPeerRequest joins a browser/WebRTC peer using standard SDP offer/answer signaling.
 type JoinSDPPeerRequest struct {
-	PeerID          string `json:"peer_id"`
-	UserID          string `json:"user_id,omitempty"`
-	Muted           bool   `json:"muted,omitempty"`
-	HasVideo        bool   `json:"has_video,omitempty"`
-	HasPresentation bool   `json:"has_presentation,omitempty"`
-	SDP             string `json:"sdp"`
-	Type            string `json:"type,omitempty"` // defaults to "offer"
+	PeerID               string `json:"peer_id"`
+	UserID               string `json:"user_id,omitempty"`
+	Muted                bool   `json:"muted,omitempty"`
+	HasVideo             bool   `json:"has_video,omitempty"`
+	HasPresentation      bool   `json:"has_presentation,omitempty"`
+	DisallowVideo        bool   `json:"disallow_video,omitempty"`
+	DisallowPresentation bool   `json:"disallow_presentation,omitempty"`
+	SDP                  string `json:"sdp"`
+	Type                 string `json:"type,omitempty"` // defaults to "offer"
 }
 
 // JoinSDPPeerResponse returns the SFU's SDP Answer and room participant state.
@@ -441,11 +456,13 @@ type JoinSDPPeerResponse struct {
 //   - Type == "request_offer" (or SDP == ""): server-initiated offer -> returns offer for client to answer.
 //   - Type == "answer": client answer to a prior server-initiated offer.
 type RenegotiateSDPPeerRequest struct {
-	PeerID          string `json:"peer_id"`
-	SDP             string `json:"sdp,omitempty"`
-	Type            string `json:"type,omitempty"`
-	HasVideo        *bool  `json:"has_video,omitempty"`
-	HasPresentation *bool  `json:"has_presentation,omitempty"`
+	PeerID               string `json:"peer_id"`
+	SDP                  string `json:"sdp,omitempty"`
+	Type                 string `json:"type,omitempty"`
+	HasVideo             *bool  `json:"has_video,omitempty"`
+	HasPresentation      *bool  `json:"has_presentation,omitempty"`
+	DisallowVideo        *bool  `json:"disallow_video,omitempty"`
+	DisallowPresentation *bool  `json:"disallow_presentation,omitempty"`
 }
 
 // RenegotiateSDPPeerResponse returns the resulting SDP (answer or offer) and updated state.
@@ -485,14 +502,31 @@ type SetPeerMuteResponse struct {
 	Participant ParticipantState `json:"participant"`
 }
 
+// UpdatePeerMediaRequest updates active video publishing state for an existing peer (enforcing maxVideo quota).
+type UpdatePeerMediaRequest struct {
+	PeerID               string `json:"peer_id"`
+	HasVideo             *bool  `json:"has_video,omitempty"`
+	DisallowVideo        *bool  `json:"disallow_video,omitempty"`
+	DisallowPresentation *bool  `json:"disallow_presentation,omitempty"`
+}
+
+// UpdatePeerMediaResponse returns the updated participant state after media toggle.
+type UpdatePeerMediaResponse struct {
+	RoomID      string           `json:"room_id"`
+	PeerID      string           `json:"peer_id"`
+	HasVideo    bool             `json:"has_video"`
+	Participant ParticipantState `json:"participant"`
+}
+
 // JoinPresentationRequest starts (action="join", default) or stops (action="leave") screen-share presentation.
 type JoinPresentationRequest struct {
-	PeerID     string            `json:"peer_id"`
-	Action     string            `json:"action,omitempty"` // "join" (default) or "leave"
-	Mode       PeerMode          `json:"mode,omitempty"`   // "telegram" or "sdp"; defaults to peer's mode
-	Payload    *GroupJoinPayload `json:"payload,omitempty"`
-	ParamsJSON string            `json:"params_json,omitempty"`
-	SDP        string            `json:"sdp,omitempty"`
+	PeerID               string            `json:"peer_id"`
+	Action               string            `json:"action,omitempty"` // "join" (default) or "leave"
+	Mode                 PeerMode          `json:"mode,omitempty"`   // "telegram" or "sdp"; defaults to peer's mode
+	DisallowPresentation *bool             `json:"disallow_presentation,omitempty"`
+	Payload              *GroupJoinPayload `json:"payload,omitempty"`
+	ParamsJSON           string            `json:"params_json,omitempty"`
+	SDP                  string            `json:"sdp,omitempty"`
 }
 
 // JoinPresentationResponse returns presentation transport signaling data and participant state.

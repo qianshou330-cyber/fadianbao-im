@@ -160,8 +160,8 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.HelpGetConfigRequest
 		_ = req.Decode(r.buf)
 		now := int(time.Now().Unix())
-		const defaultAutoupdateURLPrefix = "https://cdn.aiwl2027.com/downloads/tdesktop"
-		updPrefix := defaultAutoupdateURLPrefix
+		linkDomain := g.cfg.LinkDomain()
+		updPrefix := "https://cdn." + linkDomain + "/downloads/tdesktop"
 		if dlBase := strings.TrimRight(strings.TrimSpace(g.cfg.DownloadsCDNBaseURL), "/"); dlBase != "" && strings.HasPrefix(strings.ToLower(dlBase), "https://") {
 			if strings.HasSuffix(strings.ToLower(dlBase), "/downloads/tdesktop") {
 				updPrefix = dlBase
@@ -234,7 +234,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			TestMode:                false,
 			ThisDC:                  thisDC,
 			DCOptions:               dcOptions,
-			DCTxtDomainName:         "aiwl2027.com",
+			DCTxtDomainName:         linkDomain,
 			ChatSizeMax:             50000,
 			MegagroupSizeMax:        50000,
 			ForwardedCountMax:       100,
@@ -257,7 +257,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			CallRingTimeoutMs:       90000,
 			CallConnectTimeoutMs:    30000,
 			CallPacketTimeoutMs:     10000,
-			MeURLPrefix:             "https://aiwl2027.com/u/",
+			MeURLPrefix:             "https://" + linkDomain + "/u/",
 			AutoupdateURLPrefix:     updPrefix,
 			CaptionLengthMax:        api.MaxMediaCaptionRunes,
 			MessageLengthMax:        api.MaxMessageTextRunes,
@@ -353,11 +353,11 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.LangpackGetLanguagesRequestTypeID:
 		var req tg.LangpackGetLanguagesRequest
 		_ = req.Decode(r.buf)
-		return &tg.LangPackLanguageVector{Elems: []tg.LangPackLanguage{fdbZhHansLang(), fdbEnLang()}}, true, nil
+		return &tg.LangPackLanguageVector{Elems: []tg.LangPackLanguage{fdbZhHansLangForDomain(g.cfg.LinkDomain()), fdbEnLangForDomain(g.cfg.LinkDomain())}}, true, nil
 
 	case 0x800fd57d: // Legacy Android no-arg langpack.getLanguages
 		_, _ = r.buf.ID()
-		return &tg.LangPackLanguageVector{Elems: []tg.LangPackLanguage{fdbZhHansLang(), fdbEnLang()}}, true, nil
+		return &tg.LangPackLanguageVector{Elems: []tg.LangPackLanguage{fdbZhHansLangForDomain(g.cfg.LinkDomain()), fdbEnLangForDomain(g.cfg.LinkDomain())}}, true, nil
 
 	case tg.PremiumGetBoostsStatusRequestTypeID:
 		var req tg.PremiumGetBoostsStatusRequest
@@ -396,17 +396,21 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			ChannelType: models.ChannelTypePerson,
 			TGPeer:      &tg.PeerUser{UserID: meTGID},
 		}
-		var filterFwdUID string
+		var filterSavedPeerKey string
 		if req.Peer != nil {
 			switch req.Peer.(type) {
 			case *tg.InputPeerEmpty, *tg.InputPeerSelf:
 			default:
-				if peerRP, pErr := g.resolveInputPeer(r.ctx, me, req.Peer); pErr == nil && peerRP != nil && peerRP.ChannelType == models.ChannelTypePerson && peerRP.TargetID != me.UID {
-					filterFwdUID = peerRP.TargetID
+				if peerRP, pErr := g.resolveInputPeer(r.ctx, me, req.Peer); pErr == nil && peerRP != nil {
+					if peerRP.ChannelType == models.ChannelTypeGroup {
+						filterSavedPeerKey = "c:" + peerRP.TargetID
+					} else if peerRP.TargetID != "" && peerRP.TargetID != me.UID {
+						filterSavedPeerKey = "u:" + peerRP.TargetID
+					}
 				}
 			}
 		}
-		if filterFwdUID == "" {
+		if filterSavedPeerKey == "" {
 			histReq := &tg.MessagesGetHistoryRequest{
 				Peer:       &tg.InputPeerSelf{},
 				OffsetID:   req.OffsetID,
@@ -423,7 +427,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}
 			return res, true, nil
 		}
-		// Filter saved messages forwarded from a specific peer
+		// Filter saved messages forwarded from a specific user or channel/group peer
 		limit := req.Limit
 		if limit <= 0 || limit > 100 {
 			limit = 40
@@ -437,7 +441,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			OffsetDate:      req.OffsetDate,
 			MaxID:           req.MaxID,
 			MinID:           req.MinID,
-			Limit:           200,
+			Limit:           500,
 			ViewerUID:       me.UID,
 			ExcludeRecalled: excludeRecalled,
 		})
@@ -450,11 +454,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		bc := g.newAuditMessageBatchCtx(r.ctx, me.UID)
 		out := make([]tg.MessageClass, 0, limit)
 		for i := range rawMsgs {
-			var pm map[string]any
-			if json.Unmarshal([]byte(rawMsgs[i].PayloadJSON), &pm) != nil {
-				continue
-			}
-			if fwdUID, _ := pm["fwd_from_uid"].(string); fwdUID != filterFwdUID {
+			if savedMessagePeerKey(rawMsgs[i].PayloadJSON, me.UID) != filterSavedPeerKey {
 				continue
 			}
 			m, us, cs := g.mapAuditMessageClassWithBatch(r.ctx, &rawMsgs[i], me.UID, bc)
@@ -552,12 +552,12 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.LangpackGetLanguageRequestTypeID:
 		var req tg.LangpackGetLanguageRequest
 		_ = req.Decode(r.buf)
-		return fdbLangByCode(req.LangCode), true, nil
+		return fdbLangByCodeForDomain(req.LangCode, g.cfg.LinkDomain()), true, nil
 
 	case tg.LangpackGetLangPackRequestTypeID:
 		var req tg.LangpackGetLangPackRequest
 		_ = req.Decode(r.buf)
-		return buildLangPackResponse(req.LangPack, req.LangCode), true, nil
+		return buildLangPackResponseForDomain(req.LangPack, req.LangCode, g.cfg.LinkDomain()), true, nil
 
 	case 0x9ab5c58e: // Android legacy langpack.getLangPack#9ab5c58e lang_code:string
 		if err := r.buf.ConsumeID(0x9ab5c58e); err != nil {
@@ -575,12 +575,12 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}
 			r.session.mu.Unlock()
 		}
-		return buildLangPackResponse(lp, langCode), true, nil
+		return buildLangPackResponseForDomain(lp, langCode, g.cfg.LinkDomain()), true, nil
 
 	case tg.LangpackGetStringsRequestTypeID:
 		var req tg.LangpackGetStringsRequest
 		_ = req.Decode(r.buf)
-		return &tg.LangPackStringClassVector{Elems: fdbLangStringsForPack(req.LangPack, req.LangCode, req.Keys)}, true, nil
+		return &tg.LangPackStringClassVector{Elems: fdbLangStringsForPackForDomain(req.LangPack, req.LangCode, req.Keys, g.cfg.LinkDomain())}, true, nil
 
 	case 0x2e1ee318: // Android legacy langpack.getStrings#2e1ee318 lang_code:string keys:Vector<string>
 		if err := r.buf.ConsumeID(0x2e1ee318); err != nil {
@@ -613,12 +613,12 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}
 			r.session.mu.Unlock()
 		}
-		return &tg.LangPackStringClassVector{Elems: fdbLangStringsForPack(lp, langCode, keys)}, true, nil
+		return &tg.LangPackStringClassVector{Elems: fdbLangStringsForPackForDomain(lp, langCode, keys, g.cfg.LinkDomain())}, true, nil
 
 	case tg.LangpackGetDifferenceRequestTypeID:
 		var req tg.LangpackGetDifferenceRequest
 		_ = req.Decode(r.buf)
-		return buildLangPackDifferenceResponse(req.LangPack, req.LangCode, req.FromVersion), true, nil
+		return buildLangPackDifferenceResponseForDomain(req.LangPack, req.LangCode, req.FromVersion, g.cfg.LinkDomain()), true, nil
 
 	// Account / UI bootstrap RPCs invoked immediately by Telegram Desktop/Mobile after login
 	case tg.AccountGetNotifySettingsRequestTypeID:
@@ -857,6 +857,16 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = g.store.SetUserPrivacyRule(r.ctx, me.UID, privacyKeyName(req.Key), rule)
 		g.invalidateUserPrivacyCache(me.UID)
 		tgRules, users := g.tgPrivacyRulesFromModel(r.ctx, rule, me.UID)
+		if privKey := inputPrivacyKeyToTG(req.Key); privKey != nil {
+			nowSec := int(time.Now().Unix())
+			g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{&tg.UpdatePrivacy{Key: privKey, Rules: tgRules}},
+					Users:   users,
+					Date:    nowSec,
+				}
+			})
+		}
 		return &tg.AccountPrivacyRules{Rules: tgRules, Users: users}, true, nil
 
 	case tg.AccountGetGlobalPrivacySettingsRequestTypeID:
@@ -872,6 +882,11 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				res.ArchiveAndMuteNewNoncontactPeers = gp.ShouldArchiveAndMuteNewNonContact
 				res.HideReadMarks = gp.ShouldHideReadMarks
 			}
+			ext := g.loadGlobalPrivacyExt(r.ctx, me.UID)
+			res.KeepArchivedUnmuted = ext.KeepArchivedUnmuted
+			res.KeepArchivedFolders = ext.KeepArchivedFolders
+			res.NewNoncontactPeersRequirePremium = ext.NewNoncontactPeersRequirePremium
+			res.DisplayGiftsButton = ext.DisplayGiftsButton
 		}
 		return res, true, nil
 
@@ -887,6 +902,12 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = g.store.SetUserGlobalPrivacy(r.ctx, me.UID, models.GlobalPrivacySettings{
 			ShouldArchiveAndMuteNewNonContact: req.Settings.ArchiveAndMuteNewNoncontactPeers,
 			ShouldHideReadMarks:               req.Settings.HideReadMarks,
+		})
+		_ = g.saveGlobalPrivacyExt(r.ctx, me.UID, storedGlobalPrivacyExt{
+			KeepArchivedUnmuted:              req.Settings.KeepArchivedUnmuted,
+			KeepArchivedFolders:              req.Settings.KeepArchivedFolders,
+			NewNoncontactPeersRequirePremium: req.Settings.NewNoncontactPeersRequirePremium,
+			DisplayGiftsButton:               req.Settings.DisplayGiftsButton,
 		})
 		res := req.Settings
 		return &res, true, nil
@@ -1136,6 +1157,13 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !hasFilter || flt == nil {
 			_ = g.store.DeleteFolder(r.ctx, me.UID, folderID)
 			_ = g.store.DeleteFolder(r.ctx, me.UID, legacyFolderID)
+			nowSec := int(time.Now().Unix())
+			g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{&tg.UpdateDialogFilter{ID: req.ID}},
+					Date:    nowSec,
+				}
+			})
 			return &tg.BoolTrue{}, true, nil
 		}
 		var title, emoticon string
@@ -1229,6 +1257,24 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := g.store.SetFolderItems(r.ctx, me.UID, targetID, items); err != nil {
 			return nil, true, tgerr.New(500, "FILTER_ITEMS_SAVE_FAILED")
 		}
+		savedFolder := models.Folder{
+			ID:         targetID,
+			OwnerUID:   me.UID,
+			Name:       title,
+			IconName:   emoticon,
+			SortOrder:  sortOrder,
+			FilterJSON: filterJSON,
+			Items:      items,
+		}
+		updFilter := &tg.UpdateDialogFilter{ID: req.ID}
+		updFilter.SetFilter(g.buildDialogFilterClass(r.ctx, savedFolder, req.ID, meta.HasMyInvites))
+		nowSec := int(time.Now().Unix())
+		g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{updFilter},
+				Date:    nowSec,
+			}
+		})
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesUpdateDialogFiltersOrderRequestTypeID:
@@ -1255,6 +1301,13 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				_ = g.store.UpdateFolder(r.ctx, me.UID, f.ID, f.Name, f.ColorHex, f.IconName, idx+1)
 			}
 		}
+		nowSec := int(time.Now().Unix())
+		g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateDialogFilters{}},
+				Date:    nowSec,
+			}
+		})
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesGetSuggestedDialogFiltersRequestTypeID:
@@ -1296,12 +1349,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if g.store != nil {
 			if tags, err := g.store.ListSavedReactionTags(r.ctx, me.UID); err == nil {
 				for _, t := range tags {
-					var reaction tg.ReactionClass = &tg.ReactionEmoji{Emoticon: t.Emoji}
-					if strings.HasPrefix(t.Emoji, "custom:") {
-						if docID, err := strconv.ParseInt(strings.TrimPrefix(t.Emoji, "custom:"), 10, 64); err == nil && docID > 0 {
-							reaction = &tg.ReactionCustomEmoji{DocumentID: docID}
-						}
-					}
+					reaction := decodeReactionKeyR27(t.Emoji)
 					item := tg.SavedReactionTag{
 						Reaction: reaction,
 						Count:    t.Count,
@@ -1329,16 +1377,8 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		var emoji string
-		switch rx := req.Reaction.(type) {
-		case *tg.ReactionEmoji:
-			emoji = strings.TrimSpace(rx.Emoticon)
-		case *tg.ReactionCustomEmoji:
-			if rx.DocumentID > 0 {
-				emoji = "custom:" + strconv.FormatInt(rx.DocumentID, 10)
-			}
-		}
-		if emoji == "" {
+		emoji, ok := encodeReactionKey(req.Reaction)
+		if !ok || emoji == "" {
 			return nil, true, tgerr.New(400, "REACTION_INVALID")
 		}
 		if err := g.store.UpsertSavedReactionTag(r.ctx, me.UID, emoji, strings.TrimSpace(req.Title)); err != nil {
@@ -1463,7 +1503,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil {
 			return nil, true, err
 		}
-		if err := g.checkCanSend(r.ctx, me, rp); err != nil {
+		if err := g.checkCanSendBase(r.ctx, me, rp); err != nil {
 			return nil, true, err
 		}
 		list, _ := g.store.ListQuickReplies(r.ctx, me.UID)
@@ -1486,6 +1526,12 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		if matched == nil {
 			return nil, true, tgerr.New(400, "SHORTCUT_INVALID")
+		}
+		if err := g.checkGroupGranularMediaAllowed(r.ctx, me, rp, "text", messageHasLinkOrTextURL(matched.Content, nil)); err != nil {
+			return nil, true, err
+		}
+		if err := g.checkAndConsumeSlowMode(r.ctx, me, rp); err != nil {
+			return nil, true, err
 		}
 		var randID int64
 		if len(req.RandomID) > 0 {
@@ -1770,32 +1816,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.isFeatureAllowed(r.ctx, me, "allow_saved_messages") {
 			return &tg.MessagesSavedDialogs{}, true, nil
 		}
-		pref := g.loadChannelPref(r.ctx, me.UID, me.UID, models.ChannelTypePerson)
-		if !pref.IsPinned {
-			return &tg.MessagesSavedDialogs{}, true, nil
-		}
-		savedKey := auditChannelKey(me.UID, me.UID, models.ChannelTypePerson)
-		latest, err := g.store.GetChannelLatestMessage(r.ctx, savedKey, models.ChannelTypePerson)
-		if err != nil || latest == nil {
-			return &tg.MessagesSavedDialogs{}, true, nil
-		}
-		meTG := g.mapUser(r.ctx, me, me.UID, true)
-		topMsg, us, cs := g.mapAuditMessage(r.ctx, latest, me.UID)
-		userMap := map[int64]*tg.User{meTG.ID: meTG}
-		chatMap := map[int64]*tg.Channel{}
-		collectUsersAndChats(userMap, chatMap, us, cs)
-		return &tg.MessagesSavedDialogs{
-			Dialogs: []tg.SavedDialogClass{
-				&tg.SavedDialog{
-					Pinned:     true,
-					Peer:       &tg.PeerUser{UserID: meTG.ID},
-					TopMessage: topMsg.ID,
-				},
-			},
-			Messages: []tg.MessageClass{topMsg},
-			Chats:    mapValuesChats(chatMap),
-			Users:    mapValuesUsers(userMap),
-		}, true, nil
+		return g.buildSavedDialogsResponse(r.ctx, me, true, false, 0, 100), true, nil
 
 	case tg.MessagesToggleSavedDialogPinRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -1809,10 +1830,194 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.isFeatureAllowed(r.ctx, me, "allow_saved_messages") {
 			return nil, true, tgerr.New(403, "SAVED_MESSAGES_DISABLED_BY_ADMIN")
 		}
-		pref := g.loadChannelPref(r.ctx, me.UID, me.UID, models.ChannelTypePerson)
-		pref.IsPinned = req.Pinned
-		_ = g.store.UpsertChannelPref(r.ctx, pref)
+		peerKey, tgPeer, pErr := g.resolveSavedDialogPeerKey(r.ctx, me, req.Peer)
+		if pErr != nil || peerKey == "" {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		if err := g.store.SetSavedDialogPinned(r.ctx, me.UID, peerKey, req.Pinned); err != nil {
+			return nil, true, tgerr.New(500, "SAVED_PIN_FAILED")
+		}
+		// Maintain explicit pin order in SystemKV for deterministic ordering alongside saved_dialog_pins.
+		order := g.loadSavedPinOrder(r.ctx, me.UID)
+		nextOrder := make([]string, 0, len(order)+1)
+		if req.Pinned {
+			nextOrder = append(nextOrder, peerKey)
+		}
+		for _, k := range order {
+			if k != "" && k != peerKey {
+				nextOrder = append(nextOrder, k)
+			}
+		}
+		g.saveSavedPinOrder(r.ctx, me.UID, nextOrder)
+		if tgPeer != nil {
+			upd := &tg.UpdateSavedDialogPinned{
+				Pinned: req.Pinned,
+				Peer:   &tg.DialogPeer{Peer: tgPeer},
+			}
+			nowSec := int(time.Now().Unix())
+			g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{upd},
+					Date:    nowSec,
+				}
+			})
+		}
 		return &tg.BoolTrue{}, true, nil
+
+	case tg.MessagesReorderPinnedSavedDialogsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesReorderPinnedSavedDialogsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_saved_messages") {
+			return nil, true, tgerr.New(403, "SAVED_MESSAGES_DISABLED_BY_ADMIN")
+		}
+		orderedKeys := make([]string, 0, len(req.Order))
+		orderedSet := make(map[string]bool, len(req.Order))
+		dialogPeers := make([]tg.DialogPeerClass, 0, len(req.Order))
+		for _, inPeer := range req.Order {
+			pk, tgPeer, pErr := g.resolveSavedDialogPeerKey(r.ctx, me, inPeer)
+			if pErr != nil || pk == "" || orderedSet[pk] {
+				continue
+			}
+			orderedSet[pk] = true
+			orderedKeys = append(orderedKeys, pk)
+			_ = g.store.SetSavedDialogPinned(r.ctx, me.UID, pk, true)
+			if tgPeer != nil {
+				dialogPeers = append(dialogPeers, &tg.DialogPeer{Peer: tgPeer})
+			}
+		}
+		if req.Force {
+			existing, _ := g.store.ListPinnedSavedDialogs(r.ctx, me.UID)
+			for _, ex := range existing {
+				if !orderedSet[ex] {
+					_ = g.store.SetSavedDialogPinned(r.ctx, me.UID, ex, false)
+				}
+			}
+		}
+		g.saveSavedPinOrder(r.ctx, me.UID, orderedKeys)
+		upd := &tg.UpdatePinnedSavedDialogs{}
+		if len(dialogPeers) > 0 {
+			upd.SetOrder(dialogPeers)
+		}
+		nowSec := int(time.Now().Unix())
+		g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{upd},
+				Date:    nowSec,
+			}
+		})
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.MessagesDeleteSavedHistoryRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesDeleteSavedHistoryRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_saved_messages") {
+			return nil, true, tgerr.New(403, "SAVED_MESSAGES_DISABLED_BY_ADMIN")
+		}
+		targetKey := "u:" + me.UID
+		if req.Peer != nil {
+			switch req.Peer.(type) {
+			case *tg.InputPeerSelf, *tg.InputPeerEmpty:
+				targetKey = "u:" + me.UID
+			default:
+				if peerRP, pErr := g.resolveInputPeer(r.ctx, me, req.Peer); pErr == nil && peerRP != nil {
+					if peerRP.ChannelType == models.ChannelTypeGroup {
+						targetKey = "c:" + peerRP.TargetID
+					} else if peerRP.TargetID != "" {
+						targetKey = "u:" + peerRP.TargetID
+					}
+				} else {
+					return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+				}
+			}
+		}
+		minDate, hasMinDate := req.GetMinDate()
+		maxDate, hasMaxDate := req.GetMaxDate()
+		savedKey := auditChannelKey(me.UID, me.UID, models.ChannelTypePerson)
+		delTGIDs := make([]int, 0)
+		seenSavedIDs := make(map[string]struct{})
+		offsetID := 0
+		for pageIter := 0; pageIter < 50; pageIter++ {
+			rawMsgs, _, listErr := g.store.ListChannelMessagesByTGID(r.ctx, models.TGHistoryQuery{
+				ChannelID:       savedKey,
+				ChannelType:     models.ChannelTypePerson,
+				OffsetID:        offsetID,
+				Limit:           200,
+				ViewerUID:       me.UID,
+				ExcludeRecalled: true,
+			})
+			if listErr != nil || len(rawMsgs) == 0 {
+				break
+			}
+			minPageTGID := 0
+			for i := range rawMsgs {
+				m := &rawMsgs[i]
+				if _, dup := seenSavedIDs[m.MessageID]; dup {
+					continue
+				}
+				seenSavedIDs[m.MessageID] = struct{}{}
+				tgID := m.TGMsgID
+				if tgID <= 0 {
+					tgID = g.idMap.MsgID(m.MessageID)
+				}
+				if tgID > 0 && (minPageTGID == 0 || tgID < minPageTGID) {
+					minPageTGID = tgID
+				}
+				if savedMessagePeerKey(m.PayloadJSON, me.UID) != targetKey {
+					continue
+				}
+				if req.MaxID > 0 && tgID > req.MaxID {
+					continue
+				}
+				ts := int(m.CreatedAt.Unix())
+				if hasMinDate && minDate > 0 && ts < minDate {
+					continue
+				}
+				if hasMaxDate && maxDate > 0 && ts > maxDate {
+					continue
+				}
+				_ = g.store.HideMessageForUser(r.ctx, me.UID, savedKey, m.MessageID)
+				_ = g.store.MarkMessageRecalled(r.ctx, m.MessageID, me.UID)
+				if tgID > 0 {
+					delTGIDs = append(delTGIDs, tgID)
+				}
+			}
+			if len(rawMsgs) < 200 || minPageTGID <= 1 || (offsetID > 0 && minPageTGID >= offsetID) {
+				break
+			}
+			offsetID = minPageTGID
+		}
+		pts := g.currentUserPts(me.UID)
+		ptsCount := 0
+		if len(delTGIDs) > 0 {
+			ptsCount = 1
+			g.pushDMUpdatesSerialized(r.ctx, []string{me.UID}, r.session.key(), func(sessCtx context.Context, viewerUID string, hasLive bool) tg.UpdatesClass {
+				pts = g.logUserPtsDelete(sessCtx, viewerUID, delTGIDs, 1)
+				if !hasLive {
+					return nil
+				}
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: delTGIDs, Pts: pts, PtsCount: 1}},
+					Date:    int(time.Now().Unix()),
+				}
+			})
+		}
+		return &tg.MessagesAffectedHistory{
+			Pts:      pts,
+			PtsCount: ptsCount,
+			Offset:   0,
+		}, true, nil
 
 	case tg.MessagesGetEmojiGameInfoRequestTypeID:
 		var req tg.MessagesGetEmojiGameInfoRequest
@@ -2134,7 +2339,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		directUploadBaseURL = strings.TrimRight(strings.TrimSpace(g.cfg.PublicAPIURL), "/")
 	}
 	if directUploadBaseURL == "" {
-		directUploadBaseURL = "https://cdn.aiwl2027.com"
+		directUploadBaseURL = "https://cdn." + g.cfg.LinkDomain()
 	}
 	directUploadToken := ""
 	if r != nil && r.session != nil {
@@ -2161,6 +2366,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		}
 	}
 
+	eff := models.EffectiveFeatureFlagsForRole(settings, userRole)
 	items := []tg.JSONObjectValue{
 		{Key: "mtproto_engine_rust_disabled", Value: &tg.JSONBool{Value: true}},
 		{Key: "premium_purchase_blocked", Value: &tg.JSONBool{Value: true}},
@@ -2325,6 +2531,12 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_allow_chat_folders", Value: &tg.JSONBool{Value: flagBool(f.AllowChatFolders)}},
 		{Key: "fdb_allow_chat_themes", Value: &tg.JSONBool{Value: flagBool(f.AllowChatThemes)}},
 		{Key: "fdb_allow_qr_login", Value: &tg.JSONBool{Value: flagBool(f.AllowQRLogin)}},
+		// Round 27: 5 new flags (60..64; allow_custom_proxy is global non-bypass)
+		{Key: "fdb_allow_location_share", Value: &tg.JSONBool{Value: eff.AllowLocationShare}},
+		{Key: "fdb_allow_contact_share", Value: &tg.JSONBool{Value: eff.AllowContactShare}},
+		{Key: "fdb_allow_custom_proxy", Value: &tg.JSONBool{Value: eff.AllowCustomProxy}},
+		{Key: "fdb_allow_cloud_drafts", Value: &tg.JSONBool{Value: eff.AllowCloudDrafts}},
+		{Key: "fdb_allow_channel_comments", Value: &tg.JSONBool{Value: eff.AllowChannelComments}},
 	}
 	return &tg.HelpAppConfig{
 		Hash:   int(time.Now().Unix()),
@@ -2393,3 +2605,278 @@ func parseMTProtoFolderID(folderID, uid string) (int, bool) {
 	}
 	return 0, false
 }
+
+func inputPrivacyKeyToTG(k tg.InputPrivacyKeyClass) tg.PrivacyKeyClass {
+	switch k.(type) {
+	case *tg.InputPrivacyKeyStatusTimestamp:
+		return &tg.PrivacyKeyStatusTimestamp{}
+	case *tg.InputPrivacyKeyChatInvite:
+		return &tg.PrivacyKeyChatInvite{}
+	case *tg.InputPrivacyKeyPhoneCall:
+		return &tg.PrivacyKeyPhoneCall{}
+	case *tg.InputPrivacyKeyPhoneP2P:
+		return &tg.PrivacyKeyPhoneP2P{}
+	case *tg.InputPrivacyKeyForwards:
+		return &tg.PrivacyKeyForwards{}
+	case *tg.InputPrivacyKeyProfilePhoto:
+		return &tg.PrivacyKeyProfilePhoto{}
+	case *tg.InputPrivacyKeyPhoneNumber:
+		return &tg.PrivacyKeyPhoneNumber{}
+	case *tg.InputPrivacyKeyAddedByPhone:
+		return &tg.PrivacyKeyAddedByPhone{}
+	case *tg.InputPrivacyKeyVoiceMessages:
+		return &tg.PrivacyKeyVoiceMessages{}
+	case *tg.InputPrivacyKeyAbout:
+		return &tg.PrivacyKeyAbout{}
+	case *tg.InputPrivacyKeyBirthday:
+		return &tg.PrivacyKeyBirthday{}
+	case *tg.InputPrivacyKeyStarGiftsAutoSave:
+		return &tg.PrivacyKeyStarGiftsAutoSave{}
+	case *tg.InputPrivacyKeyNoPaidMessages:
+		return &tg.PrivacyKeyNoPaidMessages{}
+	case *tg.InputPrivacyKeySavedMusic:
+		return &tg.PrivacyKeySavedMusic{}
+	default:
+		return nil
+	}
+}
+
+type storedGlobalPrivacyExt struct {
+	KeepArchivedUnmuted              bool `json:"keep_archived_unmuted,omitempty"`
+	KeepArchivedFolders              bool `json:"keep_archived_folders,omitempty"`
+	NewNoncontactPeersRequirePremium bool `json:"new_noncontact_peers_require_premium,omitempty"`
+	DisplayGiftsButton               bool `json:"display_gifts_button,omitempty"`
+}
+
+func (g *Gateway) loadGlobalPrivacyExt(ctx context.Context, uid string) storedGlobalPrivacyExt {
+	var out storedGlobalPrivacyExt
+	if g.store == nil || uid == "" {
+		return out
+	}
+	if raw, err := g.store.GetSystemKV(ctx, "global_privacy_ext:"+uid); err == nil && strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	return out
+}
+
+func (g *Gateway) saveGlobalPrivacyExt(ctx context.Context, uid string, ext storedGlobalPrivacyExt) error {
+	if g.store == nil || uid == "" {
+		return nil
+	}
+	raw, _ := json.Marshal(ext)
+	return g.store.SetSystemKV(ctx, "global_privacy_ext:"+uid, string(raw))
+}
+
+func savedMessagePeerKey(payloadJSON, selfUID string) string {
+	var pm map[string]any
+	if json.Unmarshal([]byte(payloadJSON), &pm) == nil && pm != nil {
+		if chID, _ := pm["fwd_from_channel_id"].(string); strings.TrimSpace(chID) != "" {
+			return "c:" + strings.TrimSpace(chID)
+		}
+		if uid, _ := pm["fwd_from_uid"].(string); strings.TrimSpace(uid) != "" {
+			return "u:" + strings.TrimSpace(uid)
+		}
+	}
+	return "u:" + selfUID
+}
+
+func (g *Gateway) savedPeerClassFromKey(ctx context.Context, me *models.User, peerKey string, userMap map[int64]*tg.User, chatMap map[int64]*tg.Channel) tg.PeerClass {
+	if strings.HasPrefix(peerKey, "c:") {
+		gid := strings.TrimPrefix(peerKey, "c:")
+		if gid != "" {
+			chID := g.idMap.GroupID(ctx, g.store, gid)
+			if grp, err := g.store.GetGroup(ctx, gid); err == nil && grp != nil {
+				ch := g.mapChannel(ctx, grp, me.UID)
+				if chatMap != nil {
+					chatMap[ch.ID] = ch
+				}
+				chID = ch.ID
+			}
+			return &tg.PeerChannel{ChannelID: chID}
+		}
+	}
+	uid := strings.TrimPrefix(peerKey, "u:")
+	if uid == "" {
+		uid = me.UID
+	}
+	tgUID := g.idMap.UserID(ctx, g.store, uid)
+	if u, err := g.store.GetUserByUID(ctx, uid); err == nil && u != nil {
+		tu := g.mapUser(ctx, u, me.UID, u.UID == me.UID)
+		if userMap != nil {
+			userMap[tu.ID] = tu
+		}
+		tgUID = tu.ID
+	}
+	return &tg.PeerUser{UserID: tgUID}
+}
+
+func (g *Gateway) resolveSavedDialogPeerKey(ctx context.Context, me *models.User, inPeer tg.InputDialogPeerClass) (string, tg.PeerClass, error) {
+	idp, ok := inPeer.(*tg.InputDialogPeer)
+	if !ok || idp == nil || idp.Peer == nil {
+		return "", nil, tgerr.New(400, "PEER_ID_INVALID")
+	}
+	switch idp.Peer.(type) {
+	case *tg.InputPeerSelf, *tg.InputPeerEmpty:
+		meTGID := g.idMap.UserID(ctx, g.store, me.UID)
+		return "u:" + me.UID, &tg.PeerUser{UserID: meTGID}, nil
+	}
+	rp, err := g.resolveInputPeer(ctx, me, idp.Peer)
+	if err != nil || rp == nil {
+		return "", nil, tgerr.New(400, "PEER_ID_INVALID")
+	}
+	if rp.ChannelType == models.ChannelTypeGroup {
+		return "c:" + rp.TargetID, rp.TGPeer, nil
+	}
+	return "u:" + rp.TargetID, rp.TGPeer, nil
+}
+
+func (g *Gateway) loadSavedPinOrder(ctx context.Context, uid string) []string {
+	if g.store == nil || uid == "" {
+		return nil
+	}
+	raw, err := g.store.GetSystemKV(ctx, "saved_pin_order:"+uid)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out
+}
+
+func (g *Gateway) saveSavedPinOrder(ctx context.Context, uid string, order []string) {
+	if g.store == nil || uid == "" {
+		return
+	}
+	raw, _ := json.Marshal(order)
+	_ = g.store.SetSystemKV(ctx, "saved_pin_order:"+uid, string(raw))
+}
+
+func (g *Gateway) buildSavedDialogsResponse(ctx context.Context, me *models.User, pinnedOnly, excludePinned bool, offsetID, limit int) *tg.MessagesSavedDialogs {
+	if limit <= 0 || limit > 100 {
+		limit = 100
+	}
+	savedKey := auditChannelKey(me.UID, me.UID, models.ChannelTypePerson)
+	settings, _ := g.store.GetSettings(ctx)
+	retainRecalled := g.shouldRetainRecalledForViewer(ctx, settings, me.UID)
+	rawMsgs, _, err := g.store.ListChannelMessagesByTGID(ctx, models.TGHistoryQuery{
+		ChannelID:       savedKey,
+		ChannelType:     models.ChannelTypePerson,
+		Limit:           2000,
+		ViewerUID:       me.UID,
+		ExcludeRecalled: !retainRecalled,
+	})
+	if err != nil || len(rawMsgs) == 0 {
+		return &tg.MessagesSavedDialogs{}
+	}
+
+	type savedGroup struct {
+		peerKey string
+		topMsg  models.AuditMessage
+		topID   int
+	}
+	byPeer := make(map[string]*savedGroup)
+	for i := range rawMsgs {
+		m := rawMsgs[i]
+		if m.IsRecalled && !retainRecalled {
+			continue
+		}
+		pk := savedMessagePeerKey(m.PayloadJSON, me.UID)
+		tid := m.TGMsgID
+		if tid <= 0 {
+			tid = g.idMap.MsgID(m.MessageID)
+		}
+		if cur, ok := byPeer[pk]; !ok {
+			byPeer[pk] = &savedGroup{peerKey: pk, topMsg: m, topID: tid}
+		} else if m.CreatedAt.After(cur.topMsg.CreatedAt) || (m.CreatedAt.Equal(cur.topMsg.CreatedAt) && tid > cur.topID) {
+			cur.topMsg = m
+			cur.topID = tid
+		}
+	}
+	if len(byPeer) == 0 {
+		return &tg.MessagesSavedDialogs{}
+	}
+
+	pinnedList, _ := g.store.ListPinnedSavedDialogs(ctx, me.UID)
+	pinnedSet := make(map[string]bool, len(pinnedList))
+	for _, pk := range pinnedList {
+		if pk != "" {
+			pinnedSet[pk] = true
+		}
+	}
+	pinRank := make(map[string]int, len(pinnedList))
+	nextRank := 0
+	for _, pk := range g.loadSavedPinOrder(ctx, me.UID) {
+		if pinnedSet[pk] {
+			if _, exists := pinRank[pk]; !exists {
+				pinRank[pk] = nextRank
+				nextRank++
+			}
+		}
+	}
+	for _, pk := range pinnedList {
+		if _, exists := pinRank[pk]; !exists {
+			pinRank[pk] = nextRank
+			nextRank++
+		}
+	}
+
+	groups := make([]*savedGroup, 0, len(byPeer))
+	for _, grp := range byPeer {
+		isPinned := pinnedSet[grp.peerKey]
+		if pinnedOnly && !isPinned {
+			continue
+		}
+		if excludePinned && isPinned {
+			continue
+		}
+		if offsetID > 0 && grp.topID >= offsetID {
+			continue
+		}
+		groups = append(groups, grp)
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		pi := pinnedSet[groups[i].peerKey]
+		pj := pinnedSet[groups[j].peerKey]
+		if pi != pj {
+			return pi
+		}
+		if pi && pj {
+			ri, rj := pinRank[groups[i].peerKey], pinRank[groups[j].peerKey]
+			if ri != rj {
+				return ri < rj
+			}
+		}
+		if !groups[i].topMsg.CreatedAt.Equal(groups[j].topMsg.CreatedAt) {
+			return groups[i].topMsg.CreatedAt.After(groups[j].topMsg.CreatedAt)
+		}
+		return groups[i].topID > groups[j].topID
+	})
+	if len(groups) > limit {
+		groups = groups[:limit]
+	}
+
+	meTG := g.mapUser(ctx, me, me.UID, true)
+	userMap := map[int64]*tg.User{meTG.ID: meTG}
+	chatMap := map[int64]*tg.Channel{}
+	bc := g.newAuditMessageBatchCtx(ctx, me.UID)
+	dialogs := make([]tg.SavedDialogClass, 0, len(groups))
+	messages := make([]tg.MessageClass, 0, len(groups))
+	for _, sg := range groups {
+		topMsg, us, cs := g.mapAuditMessageWithBatch(ctx, &sg.topMsg, me.UID, bc)
+		collectUsersAndChats(userMap, chatMap, us, cs)
+		tgPeer := g.savedPeerClassFromKey(ctx, me, sg.peerKey, userMap, chatMap)
+		dialogs = append(dialogs, &tg.SavedDialog{
+			Pinned:     pinnedSet[sg.peerKey],
+			Peer:       tgPeer,
+			TopMessage: topMsg.ID,
+		})
+		messages = append(messages, topMsg)
+	}
+	return &tg.MessagesSavedDialogs{
+		Dialogs:  dialogs,
+		Messages: messages,
+		Chats:    mapValuesChats(chatMap),
+		Users:    mapValuesUsers(userMap),
+	}
+}
+

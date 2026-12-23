@@ -20,6 +20,7 @@ import type {
   ApiInputRichMessage,
   ApiInputSuggestedPostInfo,
   ApiLabeledPrice,
+  ApiLocation,
   ApiMediaArea,
   ApiMediaFormat,
   ApiMessage,
@@ -975,6 +976,7 @@ export type SendMessageParams = {
   todo?: ApiNewMediaTodo;
   dice?: string;
   contact?: ApiContact;
+  location?: ApiLocation;
   isSilent?: boolean;
   scheduledAt?: number;
   scheduleRepeatPeriod?: number;

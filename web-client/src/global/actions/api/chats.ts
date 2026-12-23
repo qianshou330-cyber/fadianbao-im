@@ -39,7 +39,7 @@ import {
 import { copyTextToClipboard } from '../../../util/clipboard';
 import { buildLinkDraft, formatShareText, processDeepLink } from '../../../util/deeplink';
 import { isDeepLink } from '../../../util/deepLinkParser';
-import { canInteractWithPeer } from '../../../api/fadianbao/featureFlags';
+import { canInteractWithPeer, fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { isUserId } from '../../../util/entities/ids';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
 import { getOrderedIds, getPinnedChatsCount } from '../../../util/folderManager';
@@ -378,6 +378,7 @@ addActionHandler('openThread', async (global, actions, payload): Promise<void> =
       return;
     }
   } else {
+    if (!fdbFeatureFlags.isAllowed('allow_channel_comments')) return;
     const { originChannelId, originMessageId } = payload;
 
     loadingChatId = originChannelId;

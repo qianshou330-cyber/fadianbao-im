@@ -148,7 +148,12 @@ const SettingsActiveSessions = ({
             subtitle={(
               <>
                 <span className={styles.sessionInfo}>{getSessionAppInfo(session)}</span>
-                <span className={styles.sessionPlace}>{`${session.ip} - ${getSessionLocation(session)}`}</span>
+                <span className={styles.sessionPlace}>
+                  {(() => {
+                    const loc = getSessionLocation(session);
+                    return [session.ip, loc && loc !== session.ip ? loc : ''].filter(Boolean).join(' - ');
+                  })()}
+                </span>
               </>
             )}
             subtitleDir="auto"
@@ -222,7 +227,12 @@ const SettingsActiveSessions = ({
         subtitle={(
           <>
             <span className={styles.sessionInfo}>{getSessionAppInfo(session)}</span>
-            <span className={styles.sessionPlace}>{`${session.ip} ${getSessionLocation(session)}`}</span>
+            <span className={styles.sessionPlace}>
+              {(() => {
+                const loc = getSessionLocation(session);
+                return [session.ip, loc && loc !== session.ip ? loc : ''].filter(Boolean).join(' - ');
+              })()}
+            </span>
           </>
         )}
         subtitleDir="auto"

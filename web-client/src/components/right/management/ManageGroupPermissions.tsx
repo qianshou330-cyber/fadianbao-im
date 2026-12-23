@@ -16,7 +16,7 @@ import {
   selectTabState,
 } from '../../../global/selectors';
 import buildClassName from '../../../util/buildClassName';
-import { dispatchFdbMethod } from '../../../api/fadianbao/methods';
+import { callApi } from '../../../api/gramjs';
 
 import useFlag from '../../../hooks/useFlag';
 import useHistoryBack from '../../../hooks/useHistoryBack';
@@ -204,7 +204,7 @@ const ManageGroupPermissions = ({
     if (isSlowModeChanged && chat) {
       setIsLoading(true);
       try {
-        await dispatchFdbMethod('toggleSlowMode', [{ chat, seconds: SLOW_MODE_STEPS[slowModeIndex] ?? 0 }]);
+        await callApi('toggleSlowMode', { chat, seconds: SLOW_MODE_STEPS[slowModeIndex] ?? 0 });
         unmarkSlowModeChanged();
       } finally {
         setIsLoading(false);

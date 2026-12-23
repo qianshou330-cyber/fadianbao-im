@@ -1,12 +1,22 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,6 +25,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"fadianbao/server/internal/models"
@@ -1515,33 +1527,387 @@ func (s *Server) emitSetChatTTLServiceMessage(ctx context.Context, claims *Claim
 // --- SSRF-Safe Link Rich Preview ---
 
 var (
-	rxTitle   = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	rxOgTitle = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']`)
-	rxOgDesc  = regexp.MustCompile(`(?is)<meta[^>]+(?:property=["']og:description["']|name=["']description["'])[^>]+content=["']([^"']+)["']`)
-	rxOgImage = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']`)
-	rxOgSite  = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:site_name["'][^>]+content=["']([^"']+)["']`)
+	rxTitle    = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	rxMetaTag  = regexp.MustCompile(`(?is)<meta\s+[^>]*>`)
+	rxMetaProp = regexp.MustCompile(`(?i)\b(?:property|name)\s*=\s*["']([^"']+)["']`)
+	rxMetaCont = regexp.MustCompile(`(?i)\bcontent\s*=\s*["']([^"']*)["']`)
+
+	linkPreviewTestClientMu     sync.RWMutex
+	linkPreviewTestClient       *http.Client
+	strictLinkPreviewClientOnce sync.Once
+	strictLinkPreviewHTTPClient *http.Client
 )
 
+const (
+	apiLinkPreviewMaxRedirects  = 3
+	apiLinkPreviewMaxHTMLBytes  = 512 << 10 // 512 KB
+	apiLinkPreviewMaxImageBytes = 2 << 20   // 2 MB
+	apiLinkPreviewMaxImageDim   = 8192
+)
+
+func setLinkPreviewTestClientForTest(c *http.Client) {
+	linkPreviewTestClientMu.Lock()
+	linkPreviewTestClient = c
+	linkPreviewTestClientMu.Unlock()
+}
+
+func isStrictBlockedLinkPreviewIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if isBlockedIP(ip) {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if (v4[0] == 192 && v4[1] == 0 && v4[2] == 2) ||
+			(v4[0] == 198 && v4[1] == 51 && v4[2] == 100) ||
+			(v4[0] == 203 && v4[1] == 0 && v4[2] == 113) {
+			return true
+		}
+		return false
+	}
+	ip16 := ip.To16()
+	if len(ip16) != 16 {
+		return true
+	}
+	// IPv6 NAT64 64:ff9b::/96 & 64:ff9b:1::/48
+	if ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b {
+		return true
+	}
+	// IPv6 discard 100::/64
+	if ip16[0] == 0x01 && ip16[1] == 0x00 &&
+		ip16[2] == 0 && ip16[3] == 0 && ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 {
+		return true
+	}
+	// IPv6 6to4 2002::/16 — inspect embedded IPv4
+	if ip16[0] == 0x20 && ip16[1] == 0x02 {
+		return isStrictBlockedLinkPreviewIP(net.IPv4(ip16[2], ip16[3], ip16[4], ip16[5]))
+	}
+	// IPv6 deprecated IPv4-compatible ::/96
+	if ip16[0] == 0 && ip16[1] == 0 && ip16[2] == 0 && ip16[3] == 0 &&
+		ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
+		ip16[8] == 0 && ip16[9] == 0 && ip16[10] == 0 && ip16[11] == 0 {
+		return true
+	}
+	// IPv6 IPv4-translated ::ffff:0:0/96
+	if ip16[0] == 0 && ip16[1] == 0 && ip16[2] == 0 && ip16[3] == 0 &&
+		ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
+		ip16[8] == 0xff && ip16[9] == 0xff && ip16[10] == 0 && ip16[11] == 0 {
+		return true
+	}
+	// IPv6 deprecated site-local fec0::/10
+	if ip16[0] == 0xfe && (ip16[1]&0xc0) == 0xc0 {
+		return true
+	}
+	// IPv6 Teredo 2001:0000::/32 & Documentation 2001:db8::/32
+	if ip16[0] == 0x20 && ip16[1] == 0x01 && ((ip16[2] == 0x00 && ip16[3] == 0x00) || (ip16[2] == 0x0d && ip16[3] == 0xb8)) {
+		return true
+	}
+	return false
+}
+
 func isPrivateOrBlockedHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
+	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
 		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") ||
 		strings.HasSuffix(h, ".lan") || strings.HasSuffix(h, ".home.arpa") {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		return isBlockedIP(ip)
+		return isStrictBlockedLinkPreviewIP(ip)
 	}
 	ips, err := net.LookupIP(h)
 	if err != nil {
 		return true
 	}
 	for _, ip := range ips {
-		if isBlockedIP(ip) {
+		if isStrictBlockedLinkPreviewIP(ip) {
 			return true
 		}
 	}
 	return false
+}
+
+func newStrictLinkPreviewHTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{
+		Timeout: 3 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return errors.New("ssrf invalid address")
+			}
+			ip := net.ParseIP(host)
+			if ip == nil || isStrictBlockedLinkPreviewIP(ip) {
+				return errors.New("ssrf blocked connect ip")
+			}
+			return nil
+		},
+	}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			low := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
+			if low == "" || low == "localhost" || strings.HasSuffix(low, ".localhost") ||
+				strings.HasSuffix(low, ".local") || strings.HasSuffix(low, ".internal") ||
+				strings.HasSuffix(low, ".lan") || strings.HasSuffix(low, ".home.arpa") {
+				return nil, errors.New("blocked hostname")
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if isStrictBlockedLinkPreviewIP(ip) {
+					return nil, errors.New("blocked private ip")
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, errors.New("dns resolution failed")
+			}
+			for _, ipAddr := range ips {
+				if isStrictBlockedLinkPreviewIP(ipAddr.IP) {
+					return nil, errors.New("blocked private resolved ip")
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+		MaxIdleConns:          16,
+		IdleConnTimeout:       15 * time.Second,
+		TLSHandshakeTimeout:   3 * time.Second,
+		ResponseHeaderTimeout: 4 * time.Second,
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= apiLinkPreviewMaxRedirects {
+				return errors.New("too many redirects")
+			}
+			if (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.User != nil {
+				return errors.New("invalid redirect url")
+			}
+			if isPrivateOrBlockedHost(req.URL.Hostname()) {
+				return errors.New("redirect to private host blocked")
+			}
+			return nil
+		},
+	}
+}
+
+func getStrictLinkPreviewHTTPClient() *http.Client {
+	strictLinkPreviewClientOnce.Do(func() {
+		strictLinkPreviewHTTPClient = newStrictLinkPreviewHTTPClient(5 * time.Second)
+	})
+	return strictLinkPreviewHTTPClient
+}
+
+func parseLinkPreviewOpenGraphHTML(rawHTML string) (title, desc, siteName, imageURL string) {
+	if m := rxTitle.FindStringSubmatch(rawHTML); len(m) == 2 {
+		title = strings.TrimSpace(html.UnescapeString(m[1]))
+	}
+	for _, tag := range rxMetaTag.FindAllString(rawHTML, 64) {
+		pm := rxMetaProp.FindStringSubmatch(tag)
+		cm := rxMetaCont.FindStringSubmatch(tag)
+		if len(pm) < 2 || len(cm) < 2 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(pm[1]))
+		val := strings.TrimSpace(html.UnescapeString(cm[1]))
+		if val == "" {
+			continue
+		}
+		switch key {
+		case "og:title", "twitter:title":
+			title = val
+		case "og:description", "twitter:description":
+			desc = val
+		case "description":
+			if desc == "" {
+				desc = val
+			}
+		case "og:site_name":
+			siteName = val
+		case "og:image", "twitter:image":
+			if imageURL == "" {
+				imageURL = val
+			}
+		}
+	}
+	return
+}
+
+func decodeAPILinkPreviewWebPDims(raw []byte) (int, int, bool) {
+	if len(raw) < 30 || string(raw[0:4]) != "RIFF" || string(raw[8:12]) != "WEBP" {
+		return 0, 0, false
+	}
+	switch string(raw[12:16]) {
+	case "VP8X":
+		w := 1 + (int(raw[24]) | (int(raw[25]) << 8) | (int(raw[26]) << 16))
+		h := 1 + (int(raw[27]) | (int(raw[28]) << 8) | (int(raw[29]) << 16))
+		return w, h, w > 0 && h > 0
+	case "VP8 ":
+		if raw[23] != 0x9d || raw[24] != 0x01 || raw[25] != 0x2a {
+			return 0, 0, false
+		}
+		w := int(binary.LittleEndian.Uint16(raw[26:28]) & 0x3fff)
+		h := int(binary.LittleEndian.Uint16(raw[28:30]) & 0x3fff)
+		return w, h, w > 0 && h > 0
+	case "VP8L":
+		if len(raw) < 25 || raw[20] != 0x2f {
+			return 0, 0, false
+		}
+		bits := binary.LittleEndian.Uint32(raw[21:25])
+		w := int(bits&0x3fff) + 1
+		h := int((bits>>14)&0x3fff) + 1
+		return w, h, w > 0 && h > 0
+	default:
+		return 0, 0, false
+	}
+}
+
+func (s *Server) cacheLinkPreviewImage(ctx context.Context, client *http.Client, allowTestLoopback bool, baseURL *url.URL, rawImgURL string) string {
+	if s.store == nil || strings.TrimSpace(rawImgURL) == "" {
+		return ""
+	}
+	rel, err := url.Parse(strings.TrimSpace(rawImgURL))
+	if err != nil {
+		return ""
+	}
+	resolved := rel
+	if baseURL != nil {
+		resolved = baseURL.ResolveReference(rel)
+	}
+	if (resolved.Scheme != "http" && resolved.Scheme != "https") || resolved.Hostname() == "" || resolved.User != nil {
+		return ""
+	}
+	if !allowTestLoopback && isPrivateOrBlockedHost(resolved.Hostname()) {
+		return ""
+	}
+	imgCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(imgCtx, http.MethodGet, resolved.String(), nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", fmt.Sprintf("FaDianBaoBot/4.6 (+https://%s)", s.cfg.LinkDomain()))
+	req.Header.Set("Accept", "image/jpeg,image/png,image/webp,image/gif;q=0.9,*/*;q=0.1")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, apiLinkPreviewMaxImageBytes+1))
+	if err != nil || len(rawBytes) == 0 || len(rawBytes) > apiLinkPreviewMaxImageBytes {
+		return ""
+	}
+	if ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))); ct != "" {
+		if med, _, mErr := mime.ParseMediaType(ct); mErr == nil {
+			ct = strings.ToLower(strings.TrimSpace(med))
+		}
+		switch ct {
+		case "image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif":
+		default:
+			return ""
+		}
+	}
+	var canonicalMime, ext string
+	switch strings.ToLower(http.DetectContentType(rawBytes)) {
+	case "image/jpeg":
+		canonicalMime, ext = "image/jpeg", ".jpg"
+	case "image/png":
+		canonicalMime, ext = "image/png", ".png"
+	case "image/gif":
+		canonicalMime, ext = "image/gif", ".gif"
+	case "image/webp":
+		canonicalMime, ext = "image/webp", ".webp"
+	default:
+		return ""
+	}
+	var w, h int
+	if canonicalMime == "image/webp" {
+		var ok bool
+		w, h, ok = decodeAPILinkPreviewWebPDims(rawBytes)
+		if !ok || w <= 0 || h <= 0 || w > apiLinkPreviewMaxImageDim || h > apiLinkPreviewMaxImageDim {
+			return ""
+		}
+	} else {
+		cfg, _, decErr := image.DecodeConfig(bytes.NewReader(rawBytes))
+		if decErr != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > apiLinkPreviewMaxImageDim || cfg.Height > apiLinkPreviewMaxImageDim {
+			return ""
+		}
+		w, h = cfg.Width, cfg.Height
+	}
+
+	sum := sha256.Sum256(rawBytes)
+	shaHex := hex.EncodeToString(sum[:])
+	fileID := "wpt_" + shaHex[:16]
+	storageKey := fmt.Sprintf("webpage_thumbs/%s/%s%s", shaHex[:2], fileID, ext)
+	mediaDir := s.cfg.MediaDir
+	if mediaDir == "" {
+		mediaDir = "./media"
+	}
+	dstPath := filepath.Join(mediaDir, filepath.FromSlash(storageKey))
+
+	if existing, gErr := s.store.GetMediaFile(ctx, fileID); gErr == nil && existing != nil &&
+		strings.EqualFold(existing.Kind, "webpage_thumb") && strings.HasPrefix(existing.FileID, "wpt_") {
+		if _, stErr := os.Stat(dstPath); stErr == nil || existing.OSSSynced {
+			return s.SignMediaURLIfLocal("/api/v1/media/" + fileID)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return ""
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(dstPath), fileID+".*.tmp")
+	if err != nil {
+		return ""
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(rawBytes); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return ""
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return ""
+	}
+	_ = os.Chmod(tmpPath, 0o644)
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return ""
+	}
+	mf := &models.MediaFile{
+		FileID:      fileID,
+		UploaderUID: "sys_webpage_cache",
+		Kind:        "webpage_thumb",
+		FileName:    fileID + ext,
+		MimeType:    canonicalMime,
+		SizeBytes:   int64(len(rawBytes)),
+		SHA256:      "",
+		StorageKey:  storageKey,
+		Width:       w,
+		Height:      h,
+		CreatedAt:   time.Now().UTC(),
+	}
+	if err := s.store.SaveMediaFile(ctx, mf); err != nil {
+		if existing, gErr := s.store.GetMediaFile(ctx, fileID); gErr == nil && existing != nil &&
+			strings.EqualFold(existing.Kind, "webpage_thumb") && strings.HasPrefix(existing.FileID, "wpt_") {
+			if s.mediaCache != nil {
+				s.mediaCache.Put(existing)
+			}
+			return s.SignMediaURLIfLocal("/api/v1/media/" + fileID)
+		}
+		return ""
+	}
+	if s.mediaCache != nil {
+		s.mediaCache.Put(mf)
+	}
+	return s.SignMediaURLIfLocal("/api/v1/media/" + fileID)
 }
 
 // validateWebPushEndpoint validates a WebPush subscription endpoint against SSRF (P0-6).
@@ -1557,7 +1923,7 @@ func validateWebPushEndpoint(raw string) error {
 		return errors.New("webpush endpoint host is blocked")
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		if isBlockedIP(ip) {
+		if isStrictBlockedLinkPreviewIP(ip) {
 			return errors.New("webpush endpoint private IP is blocked")
 		}
 		return nil
@@ -1567,7 +1933,7 @@ func validateWebPushEndpoint(raw string) error {
 	}
 	if ips, lookupErr := net.LookupIP(h); lookupErr == nil {
 		for _, ip := range ips {
-			if isBlockedIP(ip) {
+			if isStrictBlockedLinkPreviewIP(ip) {
 				return errors.New("webpush endpoint resolves to a private IP")
 			}
 		}
@@ -1579,52 +1945,106 @@ func (s *Server) handleLinkPreview(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_link_preview") {
 		return
 	}
+	claims := getClaims(r.Context())
+	rateKey := s.clientIP(r)
+	if claims != nil && strings.TrimSpace(claims.UID) != "" {
+		rateKey = claims.UID
+	}
+	if !allowSlidingWindowRate(&s.linkPreviewRateMu, &s.linkPreviewRateMap, rateKey, 60, time.Minute) {
+		writeErr(w, http.StatusTooManyRequests, "链接预览请求过于频繁，请稍后再试")
+		return
+	}
 	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
 	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		writeErr(w, http.StatusBadRequest, "invalid url")
 		return
 	}
-	if isPrivateOrBlockedHost(u.Hostname()) {
+	linkPreviewTestClientMu.RLock()
+	testClient := linkPreviewTestClient
+	linkPreviewTestClientMu.RUnlock()
+	allowTestLoopback := testClient != nil
+
+	if !allowTestLoopback && isPrivateOrBlockedHost(u.Hostname()) {
 		writeErr(w, http.StatusForbidden, "private or loopback host blocked")
 		return
 	}
-	client := newSSRFSafeHTTPClient(5 * time.Second)
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
+	var client *http.Client
+	if allowTestLoopback {
+		cp := *testClient
+		origCheck := testClient.CheckRedirect
+		cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= apiLinkPreviewMaxRedirects {
+				return errors.New("too many redirects")
+			}
+			if (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.User != nil {
+				return errors.New("invalid redirect url")
+			}
+			if origCheck != nil {
+				return origCheck(req, via)
+			}
+			return nil
+		}
+		if cp.Timeout <= 0 || cp.Timeout > 5*time.Second {
+			cp.Timeout = 5 * time.Second
+		}
+		client = &cp
+	} else {
+		client = getStrictLinkPreviewHTTPClient()
+	}
+
+	fetchCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	req.Header.Set("User-Agent", "FaDianBaoLinkPreview/3.0")
+	req.Header.Set("User-Agent", fmt.Sprintf("FaDianBaoBot/4.6 (+https://%s)", s.cfg.LinkDomain()))
+	req.Header.Set("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5")
 	resp, err := client.Do(req)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "fetch preview failed")
 		return
 	}
 	defer resp.Body.Close()
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
-	htmlStr := string(bodyBytes)
-
-	preview := models.LinkPreview{
-		URL:      u.String(),
-		SiteName: u.Hostname(),
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		writeErr(w, http.StatusBadGateway, "fetch preview failed")
+		return
 	}
-	if m := rxOgTitle.FindStringSubmatch(htmlStr); len(m) > 1 {
-		preview.Title = strings.TrimSpace(m[1])
-	} else if m := rxTitle.FindStringSubmatch(htmlStr); len(m) > 1 {
-		preview.Title = strings.TrimSpace(m[1])
-	}
-	if m := rxOgDesc.FindStringSubmatch(htmlStr); len(m) > 1 {
-		preview.Description = strings.TrimSpace(m[1])
-	}
-	if m := rxOgImage.FindStringSubmatch(htmlStr); len(m) > 1 {
-		imgCand := strings.TrimSpace(m[1])
-		if iu, iErr := url.Parse(imgCand); iErr == nil && (iu.Scheme == "http" || iu.Scheme == "https") && iu.Hostname() != "" && !isPrivateOrBlockedHost(iu.Hostname()) {
-			preview.ImageURL = iu.String()
+	if rawCT := strings.TrimSpace(resp.Header.Get("Content-Type")); rawCT != "" {
+		mediaType, _, parseErr := mime.ParseMediaType(rawCT)
+		if parseErr != nil {
+			writeErr(w, http.StatusBadGateway, "unsupported preview content type")
+			return
+		}
+		mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+		if !strings.HasPrefix(mediaType, "text/") && mediaType != "application/xhtml+xml" && mediaType != "application/xml" {
+			writeErr(w, http.StatusBadGateway, "unsupported preview content type")
+			return
 		}
 	}
-	if m := rxOgSite.FindStringSubmatch(htmlStr); len(m) > 1 {
-		preview.SiteName = strings.TrimSpace(m[1])
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, apiLinkPreviewMaxHTMLBytes))
+	title, desc, siteName, rawImgURL := parseLinkPreviewOpenGraphHTML(string(bodyBytes))
+	finalURL := u
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL
+	}
+	if siteName == "" {
+		siteName = finalURL.Hostname()
+	}
+
+	preview := models.LinkPreview{
+		URL:         u.String(),
+		Title:       models.TruncateRunes(title, 200),
+		Description: models.TruncateRunes(desc, 500),
+		SiteName:    models.TruncateRunes(siteName, 128),
+	}
+	if rawImgURL != "" {
+		// Cache OG thumbnail into local media store (Kind: "webpage_thumb") — NEVER leak raw third-party URL!
+		if cachedURL := s.cacheLinkPreviewImage(fetchCtx, client, allowTestLoopback, finalURL, rawImgURL); cachedURL != "" {
+			preview.ImageURL = cachedURL
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"preview": preview})
 }
@@ -2403,6 +2823,9 @@ func (s *Server) handleIncrementViews(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListChannelComments(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_channel_comments") {
+		return
+	}
 	chID := strings.TrimSpace(chi.URLParam(r, "channelID"))
 	postID := chi.URLParam(r, "postMsgID")
 	if chID != "" {
@@ -2430,6 +2853,9 @@ func (s *Server) handleListChannelComments(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleAddChannelComment(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_channel_comments") {
+		return
+	}
 	if s.rejectIfMuted(w, r) {
 		return
 	}

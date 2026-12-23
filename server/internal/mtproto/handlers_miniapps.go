@@ -6,12 +6,16 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/models"
 
 	"github.com/gotd/td/bin"
@@ -416,6 +420,45 @@ func (g *Gateway) buildWebViewResult(app *models.MiniApp, withQueryID bool) *tg.
 	return res
 }
 
+func (g *Gateway) buildSignedWebViewResult(ctx context.Context, me *models.User, app *models.MiniApp, withQueryID bool, startParam, platform string) *tg.WebViewResultURL {
+	res := g.buildWebViewResult(app, withQueryID)
+	baseURL := res.URL
+	if me != nil && app != nil && baseURL != "" {
+		tgUserID := g.idMap.UserID(ctx, g.store, me.UID)
+		if tgUserID <= 0 {
+			tgUserID = models.ComputeUserFdbID(me)
+		}
+		if tgUserID <= 0 {
+			tgUserID = models.DeterministicUserTGIDFallback(me.UID)
+		}
+		firstName := strings.TrimSpace(me.Nickname)
+		if firstName == "" {
+			firstName = strings.TrimSpace(me.Username)
+		}
+		plat := strings.TrimSpace(platform)
+		if plat == "" {
+			plat = "tdesktop"
+		}
+		var queryID int64
+		if withQueryID {
+			queryID = res.QueryID
+		}
+		if initData, ok := api.BuildMiniAppInitData(g.cfg, api.MiniAppInitDataParams{
+			AppID:        app.ID,
+			TGUserID:     tgUserID,
+			FirstName:    firstName,
+			Username:     me.Username,
+			LanguageCode: "zh-hans",
+			QueryID:      queryID,
+			StartParam:   startParam,
+			Platform:     plat,
+		}); ok {
+			res.URL = api.AppendMiniAppWebAppDataFragment(baseURL, initData, plat)
+		}
+	}
+	return res
+}
+
 func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error) {
 	switch id {
 	case tg.MessagesGetAttachMenuBotsRequestTypeID:
@@ -498,7 +541,11 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !ok || app == nil {
 			return nil, true, tgerr.New(400, "BOT_INVALID")
 		}
-		return g.buildWebViewResult(app, false), true, nil
+		sp, _ := req.GetStartParam()
+		if api.HasMiniAppControlChars(sp) {
+			return nil, true, tgerr.New(400, "START_PARAM_INVALID")
+		}
+		return g.buildSignedWebViewResult(r.ctx, me, app, false, sp, req.Platform), true, nil
 
 	case tg.MessagesRequestWebViewRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -516,7 +563,11 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !ok || app == nil {
 			return nil, true, tgerr.New(400, "BOT_INVALID")
 		}
-		return g.buildWebViewResult(app, true), true, nil
+		sp, _ := req.GetStartParam()
+		if api.HasMiniAppControlChars(sp) {
+			return nil, true, tgerr.New(400, "START_PARAM_INVALID")
+		}
+		return g.buildSignedWebViewResult(r.ctx, me, app, true, sp, req.Platform), true, nil
 
 	case tg.MessagesRequestMainWebViewRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -534,7 +585,11 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !ok || app == nil {
 			return nil, true, tgerr.New(400, "BOT_INVALID")
 		}
-		return g.buildWebViewResult(app, false), true, nil
+		sp, _ := req.GetStartParam()
+		if api.HasMiniAppControlChars(sp) {
+			return nil, true, tgerr.New(400, "START_PARAM_INVALID")
+		}
+		return g.buildSignedWebViewResult(r.ctx, me, app, false, sp, req.Platform), true, nil
 
 	case tg.MessagesRequestAppWebViewRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -552,7 +607,11 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !ok || app == nil {
 			return nil, true, tgerr.New(400, "BOT_APP_INVALID")
 		}
-		return g.buildWebViewResult(app, false), true, nil
+		sp, _ := req.GetStartParam()
+		if api.HasMiniAppControlChars(sp) {
+			return nil, true, tgerr.New(400, "START_PARAM_INVALID")
+		}
+		return g.buildSignedWebViewResult(r.ctx, me, app, false, sp, req.Platform), true, nil
 
 	case tg.MessagesToggleBotInAttachMenuRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -613,6 +672,235 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			users = append(users, g.buildMiniAppBotUser(r.ctx, app))
 		}
 		return &tg.BotsPopularAppBots{Users: users}, true, nil
+
+	case tg.BotsInvokeWebViewCustomMethodRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+			return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
+		}
+		var req tg.BotsInvokeWebViewCustomMethodRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		app, ok := g.resolveMiniAppFromInputUser(r.ctx, me, req.Bot)
+		if !ok || app == nil {
+			return nil, true, tgerr.New(400, "BOT_INVALID")
+		}
+		res, code, errCode := api.ExecuteMiniAppCloudStorageMethod(
+			r.ctx, g.store, me.UID, app.ID, req.CustomMethod, []byte(req.Params.Data),
+		)
+		if errCode != "" {
+			if errCode == "INVALID_PARAMETERS" {
+				errCode = "DATA_JSON_INVALID"
+			}
+			return nil, true, tgerr.New(code, errCode)
+		}
+		encoded, mErr := json.Marshal(res)
+		if mErr != nil {
+			return nil, true, tgerr.New(500, "STORAGE_ERROR")
+		}
+		return &tg.DataJSON{Data: string(encoded)}, true, nil
+
+	case tg.MessagesSendWebViewDataRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+			return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
+		}
+		var req tg.MessagesSendWebViewDataRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		app, ok := g.resolveMiniAppFromInputUser(r.ctx, me, req.Bot)
+		if !ok || app == nil {
+			return nil, true, tgerr.New(400, "BOT_INVALID")
+		}
+		if len(req.Data) > 4096 {
+			return nil, true, tgerr.New(400, "DATA_INVALID")
+		}
+		if len(req.ButtonText) > 256 {
+			return nil, true, tgerr.New(400, "BUTTON_TEXT_INVALID")
+		}
+		upd, sendErr := g.doWithRandomID(r.ctx, me.UID, req.RandomID, func() (tg.UpdatesClass, error) {
+			recBytes, _ := json.Marshal(map[string]any{
+				"app_id":      app.ID,
+				"user_uid":    me.UID,
+				"button_text": req.ButtonText,
+				"data":        req.Data,
+				"received_at": time.Now().UTC().Format(time.RFC3339),
+			})
+			_ = g.store.SetSystemKV(r.ctx, fmt.Sprintf("miniapp_wvdata:%s:%d", me.UID, app.ID), string(recBytes))
+			return &tg.Updates{Date: int(time.Now().Unix())}, nil
+		})
+		return upd, true, sendErr
+
+	case tg.MessagesGetBotCallbackAnswerRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetBotCallbackAnswerRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if len(req.Data) > 256 {
+			return nil, true, tgerr.New(400, "DATA_INVALID")
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		goMsgID := g.idMap.ResolveGoMsgID(req.MsgID)
+		if goMsgID == "" {
+			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+		}
+		orig, err := g.store.GetAuditMessage(r.ctx, goMsgID)
+		if err != nil || orig == nil || orig.IsRecalled || orig.ChannelID != rp.ChannelKey || orig.ChannelType != rp.ChannelType {
+			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+		}
+		ans := &tg.MessagesBotCallbackAnswer{CacheTime: 0}
+		dataStr := strings.TrimSpace(string(req.Data))
+		switch {
+		case strings.HasPrefix(dataStr, "miniapp:"):
+			if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+				return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
+			}
+			ref := strings.TrimSpace(strings.TrimPrefix(dataStr, "miniapp:"))
+			var app *models.MiniApp
+			if appID, pErr := strconv.ParseInt(ref, 10, 64); pErr == nil && appID > 0 {
+				cand, gErr := g.store.GetMiniAppByID(r.ctx, appID)
+				if gErr == nil && cand != nil && cand.Enabled &&
+					(!strings.EqualFold(cand.Visibility, "admin_only") || models.IsAdminRole(me.Role)) {
+					app = cand
+				}
+			} else if ref != "" {
+				if cand, gErr := g.store.GetMiniAppBySlug(r.ctx, ref); gErr == nil && cand != nil && cand.Enabled &&
+					(!strings.EqualFold(cand.Visibility, "admin_only") || models.IsAdminRole(me.Role)) {
+					app = cand
+				}
+			}
+			if app == nil {
+				return nil, true, tgerr.New(400, "BOT_INVALID")
+			}
+			wv := g.buildSignedWebViewResult(r.ctx, me, app, false, "", "tdesktop")
+			if wv.URL != "" {
+				ans.SetHasURL(true)
+				ans.SetURL(wv.URL)
+			}
+		case strings.HasPrefix(dataStr, "url:"):
+			if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+				return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
+			}
+			targetRaw := strings.TrimSpace(strings.TrimPrefix(dataStr, "url:"))
+			parsed, uErr := url.Parse(targetRaw)
+			if uErr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil {
+				return nil, true, tgerr.New(400, "URL_INVALID")
+			}
+			ans.SetHasURL(true)
+			ans.SetURL(parsed.String())
+		}
+		return ans, true, nil
+
+	case tg.MessagesProlongWebViewRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+			return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
+		}
+		var req tg.MessagesProlongWebViewRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if req.QueryID == 0 {
+			return nil, true, tgerr.New(400, "QUERY_ID_INVALID")
+		}
+		app, ok := g.resolveMiniAppFromInputUser(r.ctx, me, req.Bot)
+		if !ok || app == nil {
+			return nil, true, tgerr.New(400, "BOT_INVALID")
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.BotsCanSendMessageRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.BotsCanSendMessageRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+			return &tg.BoolFalse{}, true, nil
+		}
+		app, ok := g.resolveMiniAppFromInputUser(r.ctx, me, req.Bot)
+		if !ok || app == nil {
+			return nil, true, tgerr.New(400, "BOT_INVALID")
+		}
+		if v, kvErr := g.store.GetSystemKV(r.ctx, fmt.Sprintf("miniapp_write_access:%s:%d", me.UID, app.ID)); kvErr == nil && v == "1" {
+			return &tg.BoolTrue{}, true, nil
+		}
+		return &tg.BoolFalse{}, true, nil
+
+	case tg.BotsAllowSendMessageRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+			return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
+		}
+		var req tg.BotsAllowSendMessageRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		app, ok := g.resolveMiniAppFromInputUser(r.ctx, me, req.Bot)
+		if !ok || app == nil {
+			return nil, true, tgerr.New(400, "BOT_INVALID")
+		}
+		_ = g.store.SetSystemKV(r.ctx, fmt.Sprintf("miniapp_write_access:%s:%d", me.UID, app.ID), "1")
+		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+
+	case tg.BotsCheckDownloadFileParamsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.BotsCheckDownloadFileParamsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") ||
+			!g.isFeatureAllowed(r.ctx, me, "allow_media_download") ||
+			g.isGlobalProtectContentActiveForViewer(r.ctx, me.UID) {
+			return &tg.BoolFalse{}, true, nil
+		}
+		app, ok := g.resolveMiniAppFromInputUser(r.ctx, me, req.Bot)
+		if !ok || app == nil {
+			return nil, true, tgerr.New(400, "BOT_INVALID")
+		}
+		if api.HasMiniAppControlChars(req.FileName) || api.HasMiniAppControlChars(req.URL) {
+			return &tg.BoolFalse{}, true, nil
+		}
+		fname := strings.TrimSpace(req.FileName)
+		if fname == "" || fname == "." || fname == ".." || len(fname) > 255 || strings.Contains(fname, "..") ||
+			strings.ContainsAny(fname, `/\`) {
+			return &tg.BoolFalse{}, true, nil
+		}
+		parsed, uErr := url.Parse(strings.TrimSpace(req.URL))
+		if uErr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil {
+			return &tg.BoolFalse{}, true, nil
+		}
+		return &tg.BoolTrue{}, true, nil
 	}
 	return nil, false, nil
 }

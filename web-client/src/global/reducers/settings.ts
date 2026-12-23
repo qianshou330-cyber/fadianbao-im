@@ -79,7 +79,7 @@ export function replaceNotifyExceptions<T extends GlobalState>(
 }
 
 export function addNotifyException<T extends GlobalState>(
-  global: T, id: string, notifyException: ApiPeerNotifySettings,
+  global: T, id: string, notifyException: Partial<ApiPeerNotifySettings>,
 ): T {
   return {
     ...global,
@@ -87,7 +87,10 @@ export function addNotifyException<T extends GlobalState>(
       ...global.chats,
       notifyExceptionById: {
         ...global.chats.notifyExceptionById,
-        [id]: notifyException,
+        [id]: {
+          ...global.chats.notifyExceptionById[id],
+          ...notifyException,
+        },
       },
     },
   };

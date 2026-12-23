@@ -1057,7 +1057,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			return nil, true, tgerr.New(500, "CONTACT_TOKEN_SECRET_MISSING")
 		}
 		return &tg.ExportedContactToken{
-			URL:     "https://aiwl2027.com/contact/" + token,
+			URL:     "https://" + g.cfg.LinkDomain() + "/contact/" + token,
 			Expires: int(exp),
 		}, true, nil
 

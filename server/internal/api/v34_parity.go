@@ -715,6 +715,11 @@ func (s *Server) handleUpdateGroupV34Settings(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	if req.LinkedDiscussionGroupID != nil && strings.TrimSpace(*req.LinkedDiscussionGroupID) != "" {
+		if !s.requireFeature(w, r, "allow_channel_comments") {
+			return
+		}
+	}
 	g, err := s.store.UpdateGroupV34Settings(r.Context(), gid, req.PreHistoryHidden, req.EnabledReactionsJSON, req.LinkedDiscussionGroupID, req.JoinToSend, req.ViewForumAsMessages)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

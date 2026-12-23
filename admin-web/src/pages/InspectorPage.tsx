@@ -225,7 +225,9 @@ export default function InspectorPage({
     }, 5000);
   }, []);
 
-  const loadAll = useCallback(async (silent = false) => {
+  const probeTotal = summary && summary.probes_total > 0 ? summary.probes_total : 15;
+
+  const loadAll = useCallback(async (silent = false): Promise<InspectorSummary | null> => {
     const seq = ++reqSeqRef.current;
     if (!silent) setLoading(true);
     try {
@@ -234,19 +236,20 @@ export default function InspectorPage({
         client.listInspectorFindings({ status: statusFilter }),
         client.listInspectorJobs(30),
       ]);
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== reqSeqRef.current) return null;
       setSummary(sum);
       setFindings(fRes.findings || []);
       setJobs(jRes.jobs || []);
       onSummaryChangeRef.current?.(sum);
+      return sum;
     } catch (err) {
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== reqSeqRef.current) return null;
       if (!silent) {
         showToast('err', `加载自动巡检数据失败：${err instanceof Error ? err.message : '未知错误'}`);
       }
+      return null;
     } finally {
-      if (seq !== reqSeqRef.current) return;
-      if (!silent) setLoading(false);
+      if (seq === reqSeqRef.current && !silent) setLoading(false);
     }
   }, [client, statusFilter, showToast]);
 
@@ -261,9 +264,15 @@ export default function InspectorPage({
     if (scanning) return;
     setScanning(true);
     try {
-      await client.triggerInspectorScan();
-      await loadAll(true);
-      showToast('ok', '已完成 13 大核心业务域全面巡检并更新缺陷清单');
+      const scanRes = await client.triggerInspectorScan();
+      const freshSummary = await loadAll(true);
+      const scannedTotal =
+        (freshSummary && freshSummary.probes_total > 0 ? freshSummary.probes_total : 0) ||
+        (scanRes?.summary && scanRes.summary.probes_total > 0 ? scanRes.summary.probes_total : 0) ||
+        (Array.isArray(scanRes?.results) && scanRes.results.length > 0 ? scanRes.results.length : 0) ||
+        (Array.isArray(scanRes?.probes) && scanRes.probes.length > 0 ? scanRes.probes.length : 0) ||
+        probeTotal;
+      showToast('ok', `已完成 ${scannedTotal} 大核心业务域全面巡检并更新缺陷清单`);
     } catch (err) {
       showToast('err', `触发全面巡检失败：${err instanceof Error ? err.message : '未知错误'}`);
     } finally {
@@ -468,7 +477,7 @@ export default function InspectorPage({
 
   return (
     <div className="space-y-6">
-      {/* Unified Sub-Tab Switcher (9-Probe Auto-Inspector + System Component Health & Timeline) */}
+      {/* Unified Sub-Tab Switcher (Dynamic 15-Probe Auto-Inspector + System Component Health & Timeline) */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/90 pb-3">
         <div className="inline-flex p-1 rounded-xl bg-slate-900 border border-slate-800">
           <button
@@ -481,7 +490,7 @@ export default function InspectorPage({
             }`}
           >
             <ShieldCheck className="w-3.5 h-3.5" />
-            <span>13 大探针与深度修复工作台</span>
+            <span>{probeTotal} 大探针与深度修复工作台</span>
             {openCount > 0 && (
               <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold leading-none">
                 {openCount}
@@ -538,7 +547,7 @@ export default function InspectorPage({
             )}
           </div>
           <p className="text-xs text-slate-400 mt-1">
-            7×24 覆盖 13 大核心业务域合成探针与四端异常聚合；所有深度修复严格限定于 7 大安全幂等白名单，先 Dry-Run 影响预览、确认后执行并自动复验转绿。
+            7×24 覆盖 {probeTotal} 大核心业务域合成探针与四端异常聚合；所有深度修复严格限定于 7 大安全幂等白名单，先 Dry-Run 影响预览、确认后执行并自动复验转绿。
           </p>
         </div>
 

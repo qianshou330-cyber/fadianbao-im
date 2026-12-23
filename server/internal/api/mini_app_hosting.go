@@ -21,14 +21,18 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
+	"fadianbao/server/internal/config"
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
 
 	"github.com/coder/websocket"
 	"github.com/go-chi/chi/v5"
@@ -1315,7 +1319,331 @@ func (s *Server) handleServeHostedMiniApp(w http.ResponseWriter, r *http.Request
 	http.ServeContent(w, r, filepath.Base(absTarget), st.ModTime(), f)
 }
 
-// handleLaunchMiniApp serves GET /api/v1/mini-apps/{id}/launch returning failover & relay metadata.
+const (
+	miniAppBotIDBaseShared int64 = 880_000_000
+	miniAppCloudMaxKeys          = 1024
+	miniAppMaxWebViewData        = 4096
+	miniAppMaxButtonText         = 256
+)
+
+var (
+	reMiniAppCloudStorageKey = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	reMiniAppPlatform        = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
+)
+
+// ResolveMiniAppSigningSecret returns the authoritative server secret used to derive per-Mini-App
+// bot tokens for standard Telegram HMAC-SHA256 #tgWebAppData signing (never a hardcoded fallback).
+func ResolveMiniAppSigningSecret(cfg config.Config) string {
+	if s := strings.TrimSpace(cfg.AccessHashSecret); s != "" {
+		return s
+	}
+	return strings.TrimSpace(cfg.JWTSecret)
+}
+
+// DeriveMiniAppBotToken derives a deterministic per-Mini-App bot token from the server secret.
+// The derived token is NEVER exposed in URLs, JSON responses, or logs.
+func DeriveMiniAppBotToken(baseSecret string, appID int64) string {
+	mac := hmac.New(sha256.New, []byte(baseSecret))
+	_, _ = fmt.Fprintf(mac, "fdb-miniapp-bot-token-v1:%d", appID)
+	return fmt.Sprintf("%d:%s", miniAppBotIDBaseShared+appID, hex.EncodeToString(mac.Sum(nil)))
+}
+
+// MiniAppInitDataParams specifies user & launch metadata encoded into standard Telegram initData.
+type MiniAppInitDataParams struct {
+	AppID        int64
+	TGUserID     int64
+	FirstName    string
+	LastName     string
+	Username     string
+	LanguageCode string
+	QueryID      int64
+	StartParam   string
+	Platform     string
+	AuthDate     time.Time
+}
+
+type miniAppInitUserPayload struct {
+	ID              int64  `json:"id"`
+	FirstName       string `json:"first_name"`
+	LastName        string `json:"last_name,omitempty"`
+	Username        string `json:"username,omitempty"`
+	LanguageCode    string `json:"language_code"`
+	AllowsWriteToPM bool   `json:"allows_write_to_pm"`
+}
+
+func escapeInitDataComponent(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+}
+
+func sanitizeMiniAppPlatform(platform, fallback string) string {
+	p := strings.TrimSpace(platform)
+	if reMiniAppPlatform.MatchString(p) {
+		return p
+	}
+	if reMiniAppPlatform.MatchString(fallback) {
+		return fallback
+	}
+	return "web"
+}
+
+// HasMiniAppControlChars reports whether s contains any ASCII control character (< 0x20 or 0x7f),
+// including CR (\r) and LF (\n) which could inject extra lines into initData data_check_string.
+func HasMiniAppControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func stripMiniAppControlChars(s string) string {
+	if !HasMiniAppControlChars(s) {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// BuildMiniAppInitData constructs and signs a standard Telegram WebApp initData query string:
+//
+//	secret_key = HMAC-SHA256(key="WebAppData", msg=derived_bot_token)
+//	hash       = hex(HMAC-SHA256(key=secret_key, msg=sorted_newline_joined_kv_pairs))
+func BuildMiniAppInitData(cfg config.Config, p MiniAppInitDataParams) (string, bool) {
+	baseSecret := ResolveMiniAppSigningSecret(cfg)
+	if baseSecret == "" || p.AppID <= 0 || p.TGUserID <= 0 {
+		return "", false
+	}
+	firstName := strings.TrimSpace(p.FirstName)
+	if firstName == "" {
+		firstName = strings.TrimSpace(p.Username)
+	}
+	if firstName == "" {
+		firstName = "User"
+	}
+	langCode := strings.TrimSpace(p.LanguageCode)
+	if langCode == "" {
+		langCode = "zh-hans"
+	}
+	authDate := p.AuthDate
+	if authDate.IsZero() {
+		authDate = time.Now().UTC()
+	}
+
+	userJSON, err := json.Marshal(miniAppInitUserPayload{
+		ID:              p.TGUserID,
+		FirstName:       firstName,
+		LastName:        strings.TrimSpace(p.LastName),
+		Username:        strings.TrimSpace(p.Username),
+		LanguageCode:    langCode,
+		AllowsWriteToPM: true,
+	})
+	if err != nil {
+		return "", false
+	}
+
+	fields := map[string]string{
+		"auth_date": strconv.FormatInt(authDate.Unix(), 10),
+		"user":      string(userJSON),
+	}
+	if p.QueryID != 0 {
+		fields["query_id"] = strconv.FormatInt(p.QueryID, 10)
+	}
+	if sp := truncateUTF8Bytes(strings.TrimSpace(stripMiniAppControlChars(p.StartParam)), 512); sp != "" {
+		fields["start_param"] = sp
+	}
+
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	checkLines := make([]string, 0, len(keys))
+	encodedParts := make([]string, 0, len(keys)+1)
+	for _, k := range keys {
+		rawVal := fields[k]
+		if k != "user" && strings.ContainsAny(rawVal, "\r\n") {
+			rawVal = strings.NewReplacer("\r", "", "\n", "").Replace(rawVal)
+		}
+		checkLines = append(checkLines, k+"="+rawVal)
+		encodedParts = append(encodedParts, k+"="+escapeInitDataComponent(rawVal))
+	}
+	dataCheckString := strings.Join(checkLines, "\n")
+	if strings.Count(dataCheckString, "\n") != len(keys)-1 {
+		return "", false
+	}
+
+	botToken := DeriveMiniAppBotToken(baseSecret, p.AppID)
+	secretMAC := hmac.New(sha256.New, []byte("WebAppData"))
+	_, _ = secretMAC.Write([]byte(botToken))
+	secretKey := secretMAC.Sum(nil)
+
+	hashMAC := hmac.New(sha256.New, secretKey)
+	_, _ = hashMAC.Write([]byte(dataCheckString))
+	hashHex := hex.EncodeToString(hashMAC.Sum(nil))
+
+	encodedParts = append(encodedParts, "hash="+hashHex)
+	return strings.Join(encodedParts, "&"), true
+}
+
+// AppendMiniAppWebAppDataFragment appends standard Telegram #tgWebAppData=...&tgWebAppVersion=8.0&tgWebAppPlatform=...
+// to baseURL, using "&" if baseURL already contains a "#" fragment.
+func AppendMiniAppWebAppDataFragment(baseURL, initData, platform string) string {
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" || strings.TrimSpace(initData) == "" {
+		return trimmed
+	}
+	plat := sanitizeMiniAppPlatform(platform, "web")
+	frag := "tgWebAppData=" + escapeInitDataComponent(initData) + "&tgWebAppVersion=8.0&tgWebAppPlatform=" + plat
+	if strings.Contains(trimmed, "#") {
+		if strings.HasSuffix(trimmed, "#") || strings.HasSuffix(trimmed, "&") {
+			return trimmed + frag
+		}
+		return trimmed + "&" + frag
+	}
+	return trimmed + "#" + frag
+}
+
+// ExecuteMiniAppCloudStorageMethod executes Telegram Mini App CloudStorage custom methods
+// (saveStorageValue, getStorageValues, deleteStorageValues, getStorageKeys) against store.Store.
+// Shared by both MTProto bots.invokeWebViewCustomMethod and REST POST /api/v1/mini-apps/{id}/custom-method.
+func ExecuteMiniAppCloudStorageMethod(ctx context.Context, st store.Store, uid string, appID int64, method string, rawParams []byte) (any, int, string) {
+	if st == nil || strings.TrimSpace(uid) == "" || appID <= 0 {
+		return nil, http.StatusBadRequest, "BOT_INVALID"
+	}
+	trimmedMethod := strings.TrimSpace(method)
+	trimmedParams := bytes.TrimSpace(rawParams)
+	if len(trimmedParams) == 0 || bytes.Equal(trimmedParams, []byte("null")) {
+		trimmedParams = []byte("{}")
+	}
+	// Validate that params is a JSON object
+	var objCheck map[string]json.RawMessage
+	if err := json.Unmarshal(trimmedParams, &objCheck); err != nil || objCheck == nil {
+		return nil, http.StatusBadRequest, "INVALID_PARAMETERS"
+	}
+
+	switch trimmedMethod {
+	case "saveStorageValue":
+		var p struct {
+			Key   string  `json:"key"`
+			Value *string `json:"value"`
+		}
+		if err := json.Unmarshal(trimmedParams, &p); err != nil {
+			return nil, http.StatusBadRequest, "INVALID_PARAMETERS"
+		}
+		if !reMiniAppCloudStorageKey.MatchString(p.Key) {
+			return nil, http.StatusBadRequest, "STORAGE_KEY_INVALID"
+		}
+		if p.Value == nil {
+			if err := st.MiniAppCloudStorageDelete(ctx, uid, appID, []string{p.Key}); err != nil {
+				return nil, http.StatusInternalServerError, "STORAGE_ERROR"
+			}
+			return true, http.StatusOK, ""
+		}
+		if err := st.MiniAppCloudStorageSet(ctx, uid, appID, p.Key, *p.Value); err != nil {
+			switch {
+			case errors.Is(err, store.ErrInvalidCloudStorageKey):
+				return nil, http.StatusBadRequest, "STORAGE_KEY_INVALID"
+			case errors.Is(err, store.ErrCloudStorageValueTooLarge):
+				return nil, http.StatusBadRequest, "STORAGE_VALUE_TOO_LONG"
+			case errors.Is(err, store.ErrCloudStorageQuotaExceeded):
+				return nil, http.StatusBadRequest, "STORAGE_QUOTA_EXCEEDED"
+			default:
+				return nil, http.StatusInternalServerError, "STORAGE_ERROR"
+			}
+		}
+		return true, http.StatusOK, ""
+
+	case "getStorageValues":
+		var p struct {
+			Keys []string `json:"keys"`
+		}
+		if err := json.Unmarshal(trimmedParams, &p); err != nil {
+			return nil, http.StatusBadRequest, "INVALID_PARAMETERS"
+		}
+		if len(p.Keys) > miniAppCloudMaxKeys {
+			return nil, http.StatusBadRequest, "STORAGE_QUOTA_EXCEEDED"
+		}
+		for _, k := range p.Keys {
+			if !reMiniAppCloudStorageKey.MatchString(k) {
+				return nil, http.StatusBadRequest, "STORAGE_KEY_INVALID"
+			}
+		}
+		stored, err := st.MiniAppCloudStorageGet(ctx, uid, appID, p.Keys)
+		if err != nil {
+			if errors.Is(err, store.ErrInvalidCloudStorageKey) {
+				return nil, http.StatusBadRequest, "STORAGE_KEY_INVALID"
+			}
+			return nil, http.StatusInternalServerError, "STORAGE_ERROR"
+		}
+		result := make(map[string]string, len(p.Keys))
+		for _, k := range p.Keys {
+			result[k] = stored[k]
+		}
+		return result, http.StatusOK, ""
+
+	case "deleteStorageValues":
+		var p struct {
+			Keys []string `json:"keys"`
+		}
+		if err := json.Unmarshal(trimmedParams, &p); err != nil {
+			return nil, http.StatusBadRequest, "INVALID_PARAMETERS"
+		}
+		if len(p.Keys) > miniAppCloudMaxKeys {
+			return nil, http.StatusBadRequest, "STORAGE_QUOTA_EXCEEDED"
+		}
+		for _, k := range p.Keys {
+			if !reMiniAppCloudStorageKey.MatchString(k) {
+				return nil, http.StatusBadRequest, "STORAGE_KEY_INVALID"
+			}
+		}
+		if err := st.MiniAppCloudStorageDelete(ctx, uid, appID, p.Keys); err != nil {
+			if errors.Is(err, store.ErrInvalidCloudStorageKey) {
+				return nil, http.StatusBadRequest, "STORAGE_KEY_INVALID"
+			}
+			return nil, http.StatusInternalServerError, "STORAGE_ERROR"
+		}
+		return true, http.StatusOK, ""
+
+	case "getStorageKeys":
+		keys, err := st.MiniAppCloudStorageKeys(ctx, uid, appID)
+		if err != nil {
+			return nil, http.StatusInternalServerError, "STORAGE_ERROR"
+		}
+		if keys == nil {
+			keys = []string{}
+		}
+		return keys, http.StatusOK, ""
+
+	default:
+		return nil, http.StatusBadRequest, "CUSTOM_METHOD_INVALID"
+	}
+}
+
+// handleLaunchMiniApp serves GET /api/v1/mini-apps/{id}/launch returning failover, relay,
+// and standard Telegram HMAC-SHA256 signed #tgWebAppData launch metadata.
 func (s *Server) handleLaunchMiniApp(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(strings.TrimSpace(chi.URLParam(r, "id")), 10, 64)
 	if err != nil || id <= 0 {
@@ -1338,6 +1666,7 @@ func (s *Server) handleLaunchMiniApp(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "admin permission required")
 			return
 		}
+		optClaims = claims
 	}
 
 	proxyURL := s.miniAppSandboxURL(fmt.Sprintf("/api/v1/mini-apps/%d/proxy/", app.ID))
@@ -1358,7 +1687,55 @@ func (s *Server) handleLaunchMiniApp(w http.ResponseWriter, r *http.Request) {
 		wsRelayURL = fmt.Sprintf("/api/v1/mini-apps/%d/ws/", app.ID)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	rawStartParam := r.URL.Query().Get("start_param")
+	if HasMiniAppControlChars(rawStartParam) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_START_PARAM"})
+		return
+	}
+
+	initData := ""
+	if optClaims != nil && strings.TrimSpace(optClaims.UID) != "" {
+		u, _ := s.store.GetUserByUID(r.Context(), optClaims.UID)
+		var tgUserID int64
+		if s.mtprotoUserIDFn != nil {
+			tgUserID = s.mtprotoUserIDFn(r.Context(), optClaims.UID)
+		}
+		if tgUserID <= 0 && u != nil {
+			tgUserID = models.ComputeUserFdbID(u)
+		}
+		if tgUserID <= 0 {
+			tgUserID = models.DeterministicUserTGIDFallback(optClaims.UID)
+		}
+		firstName := optClaims.Username
+		username := optClaims.Username
+		if u != nil {
+			if strings.TrimSpace(u.Nickname) != "" {
+				firstName = u.Nickname
+			}
+			if strings.TrimSpace(u.Username) != "" {
+				username = u.Username
+			}
+		}
+		platform := sanitizeMiniAppPlatform(r.URL.Query().Get("platform"), "web")
+		startParam := strings.TrimSpace(rawStartParam)
+		if signed, ok := BuildMiniAppInitData(s.cfg, MiniAppInitDataParams{
+			AppID:        app.ID,
+			TGUserID:     tgUserID,
+			FirstName:    firstName,
+			Username:     username,
+			LanguageCode: "zh-hans",
+			StartParam:   startParam,
+			Platform:     platform,
+		}); ok {
+			initData = signed
+			launchURL = AppendMiniAppWebAppDataFragment(launchURL, initData, platform)
+			if hostedURL != "" {
+				hostedURL = AppendMiniAppWebAppDataFragment(hostedURL, initData, platform)
+			}
+		}
+	}
+
+	resp := map[string]any{
 		"id":                  app.ID,
 		"slug":                app.Slug,
 		"title":               app.Title,
@@ -1374,6 +1751,127 @@ func (s *Server) handleLaunchMiniApp(w http.ResponseWriter, r *http.Request) {
 		"ws_relay_enabled":    app.WSRelayEnabled,
 		"ws_relay_url":        wsRelayURL,
 		"current_pkg_version": app.CurrentPkgVersion,
+	}
+	if initData != "" {
+		resp["tg_web_app_data"] = initData
+		resp["init_data"] = initData
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleMiniAppCustomMethod serves POST /api/v1/mini-apps/{id}/custom-method for Web A CloudStorage parity (P0-WEB-6).
+func (s *Server) handleMiniAppCustomMethod(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	if claims == nil || strings.TrimSpace(claims.UID) == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "UNAUTHORIZED"})
+		return
+	}
+	if !s.checkFeature(r.Context(), claims, "allow_mini_apps") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "MINI_APPS_DISABLED_BY_ADMIN"})
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(chi.URLParam(r, "id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_MINI_APP_ID"})
+		return
+	}
+	app, err := s.store.GetMiniAppByID(r.Context(), id)
+	if err != nil || app == nil || !app.Enabled {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "MINI_APP_NOT_FOUND"})
+		return
+	}
+	if strings.EqualFold(app.Visibility, "admin_only") && !models.IsAdminRole(claims.Role) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "ADMIN_PERMISSION_REQUIRED"})
+		return
+	}
+	var req struct {
+		Method       string          `json:"method"`
+		CustomMethod string          `json:"custom_method"`
+		Params       json.RawMessage `json:"params"`
+		Parameters   string          `json:"parameters"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_PARAMETERS"})
+		return
+	}
+	method := strings.TrimSpace(req.Method)
+	if method == "" {
+		method = strings.TrimSpace(req.CustomMethod)
+	}
+	if method == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "METHOD_REQUIRED"})
+		return
+	}
+	rawParams := bytes.TrimSpace(req.Params)
+	if len(rawParams) == 0 || bytes.Equal(rawParams, []byte("null")) {
+		if strings.TrimSpace(req.Parameters) != "" {
+			rawParams = []byte(req.Parameters)
+		} else {
+			rawParams = []byte("{}")
+		}
+	}
+	res, statusCode, errCode := ExecuteMiniAppCloudStorageMethod(r.Context(), s.store, claims.UID, app.ID, method, rawParams)
+	if errCode != "" {
+		writeJSON(w, statusCode, map[string]any{"error": errCode})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
+// handleMiniAppWebViewData serves POST /api/v1/mini-apps/{id}/web-view-data for Web A sendWebViewData parity (P0-WEB-6).
+func (s *Server) handleMiniAppWebViewData(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	if claims == nil || strings.TrimSpace(claims.UID) == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "UNAUTHORIZED"})
+		return
+	}
+	if !s.checkFeature(r.Context(), claims, "allow_mini_apps") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "MINI_APPS_DISABLED_BY_ADMIN"})
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(chi.URLParam(r, "id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_MINI_APP_ID"})
+		return
+	}
+	app, err := s.store.GetMiniAppByID(r.Context(), id)
+	if err != nil || app == nil || !app.Enabled {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "MINI_APP_NOT_FOUND"})
+		return
+	}
+	if strings.EqualFold(app.Visibility, "admin_only") && !models.IsAdminRole(claims.Role) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "ADMIN_PERMISSION_REQUIRED"})
+		return
+	}
+	var req struct {
+		ButtonText string `json:"button_text"`
+		Data       string `json:"data"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_PARAMETERS"})
+		return
+	}
+	if len(req.Data) > miniAppMaxWebViewData {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "DATA_INVALID"})
+		return
+	}
+	if len(req.ButtonText) > miniAppMaxButtonText {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "BUTTON_TEXT_INVALID"})
+		return
+	}
+	recBytes, _ := json.Marshal(map[string]any{
+		"app_id":      app.ID,
+		"user_uid":    claims.UID,
+		"button_text": req.ButtonText,
+		"data":        req.Data,
+		"received_at": time.Now().UTC().Format(time.RFC3339),
+	})
+	_ = s.store.SetSystemKV(r.Context(), fmt.Sprintf("miniapp_wvdata:%s:%d", claims.UID, app.ID), string(recBytes))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"app_id":         app.ID,
+		"button_text":    req.ButtonText,
+		"received_bytes": len(req.Data),
 	})
 }
 

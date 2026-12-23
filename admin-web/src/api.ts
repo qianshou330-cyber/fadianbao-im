@@ -203,7 +203,7 @@ export interface FeatureFlags {
   allow_saved_messages: boolean;
   allow_global_search: boolean;
   allow_media_download: boolean;
-  // v4.6.8+ screenshot notify mirror & v4.6.17 (Round 26: 10 new -> 59 total)
+  // v4.6.8+ screenshot notify mirror & v4.6.17 (Round 26: +10)
   enable_screenshot_notify?: boolean;
   allow_voice_transcription: boolean;
   allow_mini_apps: boolean;
@@ -215,6 +215,12 @@ export interface FeatureFlags {
   allow_chat_folders: boolean;
   allow_chat_themes: boolean;
   allow_qr_login: boolean;
+  // v4.6.18 (Round 27: +5 -> 64 boolean + 2 policies = 66 keys)
+  allow_location_share: boolean;
+  allow_contact_share: boolean;
+  allow_custom_proxy: boolean;
+  allow_cloud_drafts: boolean;
+  allow_channel_comments: boolean;
 }
 
 export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
@@ -279,6 +285,11 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_chat_folders: true,
   allow_chat_themes: true,
   allow_qr_login: true,
+  allow_location_share: false,
+  allow_contact_share: false,
+  allow_custom_proxy: false,
+  allow_cloud_drafts: true,
+  allow_channel_comments: true,
 };
 
 export interface SystemSettings {
@@ -2129,6 +2140,16 @@ export class AdminApiClient {
     const codeDefect = Number(
       src.code_defect_count ?? src.code_level_count ?? raw?.code_defect_count ?? Math.max(0, openCount - autoRepairable),
     ) || 0;
+    const explicitProbesTotal = Number(src.probes_total ?? raw?.probes_total ?? 0);
+    const probesArrayLen = Array.isArray(src.probes)
+      ? src.probes.length
+      : Array.isArray(raw?.probes)
+        ? raw.probes.length
+        : 0;
+    const probesTotal =
+      (Number.isFinite(explicitProbesTotal) && explicitProbesTotal > 0 ? explicitProbesTotal : 0) ||
+      probesArrayLen ||
+      15;
     return {
       status: String(src.status || (openP0 > 0 ? 'critical' : openCount > 0 ? 'degraded' : 'healthy')),
       open_count: openCount,
@@ -2139,7 +2160,7 @@ export class AdminApiClient {
       auto_repairable_count: autoRepairable,
       code_defect_count: codeDefect,
       last_scan_at: src.last_scan_at ?? raw?.last_scan_at ?? null,
-      probes_total: Number(src.probes_total ?? 9) || 9,
+      probes_total: probesTotal,
       probes_healthy: Number(src.probes_healthy ?? 0) || 0,
       probes_failing: Number(src.probes_failing ?? 0) || 0,
     };
@@ -2436,8 +2457,10 @@ export interface InspectorRepairJob {
 
 export interface InspectorScanResponse {
   ok?: boolean;
+  scanned_at?: string;
   summary?: InspectorSummary;
   findings?: InspectorFinding[];
+  results?: Record<string, any>[];
   probes?: Record<string, any>[];
   message?: string;
 }

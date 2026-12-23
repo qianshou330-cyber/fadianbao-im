@@ -474,15 +474,15 @@ func TestRound6MiniAppsAttachMenuIconsWebViewAndResolveUsername(t *testing.T) {
 		t.Fatalf("RequestSimpleWebView failed: %v", err)
 	}
 	simpleWV := simpleRes.(*tg.WebViewResultURL)
-	if simpleWV.URL != "https://dasfdjghgkghgd.com" || simpleWV.Fullscreen || simpleWV.Fullsize {
-		t.Fatalf("unexpected RequestSimpleWebView result (expected https://dasfdjghgkghgd.com & non-fullscreen): %+v", simpleWV)
+	if !strings.HasPrefix(simpleWV.URL, "https://dasfdjghgkghgd.com#tgWebAppData=") || simpleWV.Fullscreen || simpleWV.Fullsize {
+		t.Fatalf("unexpected RequestSimpleWebView result (expected https://dasfdjghgkghgd.com#tgWebAppData=... & non-fullscreen): %+v", simpleWV)
 	}
 	wvRes, err := callRPC(t, gw, sessMember, &tg.MessagesRequestWebViewRequest{Peer: &tg.InputPeerSelf{}, Bot: botInUser, Platform: "tdesktop"})
 	if err != nil {
 		t.Fatalf("RequestWebView: %v", err)
 	}
 	wv := wvRes.(*tg.WebViewResultURL)
-	if wv.URL != "https://dasfdjghgkghgd.com" || wv.QueryID == 0 || wv.Fullscreen || wv.Fullsize {
+	if !strings.HasPrefix(wv.URL, "https://dasfdjghgkghgd.com#tgWebAppData=") || wv.QueryID == 0 || wv.Fullscreen || wv.Fullsize {
 		t.Fatalf("unexpected RequestWebView result: %+v", wv)
 	}
 	mainRes, err := callRPC(t, gw, sessMember, &tg.MessagesRequestMainWebViewRequest{Peer: &tg.InputPeerSelf{}, Bot: botInUser, Platform: "tdesktop"})
@@ -490,7 +490,7 @@ func TestRound6MiniAppsAttachMenuIconsWebViewAndResolveUsername(t *testing.T) {
 		t.Fatalf("RequestMainWebView failed: %v", err)
 	}
 	mainWV := mainRes.(*tg.WebViewResultURL)
-	if mainWV.URL != "https://dasfdjghgkghgd.com" || mainWV.Fullscreen || mainWV.Fullsize {
+	if !strings.HasPrefix(mainWV.URL, "https://dasfdjghgkghgd.com#tgWebAppData=") || mainWV.Fullscreen || mainWV.Fullsize {
 		t.Fatalf("unexpected RequestMainWebView result: %+v", mainWV)
 	}
 	botAppRes, err := callRPC(t, gw, sessMember, &tg.MessagesGetBotAppRequest{
@@ -509,7 +509,7 @@ func TestRound6MiniAppsAttachMenuIconsWebViewAndResolveUsername(t *testing.T) {
 		t.Fatalf("RequestAppWebView failed: %v", err)
 	}
 	appWV := appWVRes.(*tg.WebViewResultURL)
-	if appWV.URL != "https://dasfdjghgkghgd.com" || appWV.Fullscreen || appWV.Fullsize {
+	if !strings.HasPrefix(appWV.URL, "https://dasfdjghgkghgd.com#tgWebAppData=") || appWV.Fullscreen || appWV.Fullsize {
 		t.Fatalf("unexpected RequestAppWebView result: %+v", appWV)
 	}
 	// Explicit fullscreen_webview app (admin_ops) still returns Fullscreen=true && Fullsize=true

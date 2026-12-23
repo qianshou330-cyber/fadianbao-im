@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -2120,6 +2121,29 @@ func (s *Server) handleAdminTestTranslate(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// ErrTTLMediaBurned is returned when attempting to transcribe a burned view-once voice/video-note message.
+var ErrTTLMediaBurned = errors.New("ttl_media_burned")
+
+func normalizeTranscriptionMimeType(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "audio/ogg"
+	}
+	base, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		if idx := strings.IndexByte(trimmed, ';'); idx >= 0 {
+			base = trimmed[:idx]
+		} else {
+			base = trimmed
+		}
+	}
+	base = strings.ToLower(strings.TrimSpace(base))
+	if strings.HasPrefix(base, "audio/") || base == "video/mp4" || base == "video/webm" || base == "video/quicktime" {
+		return base
+	}
+	return "audio/ogg"
+}
+
 // TranscribeAudio uses the configured Google Gemini multimodal API to transcribe audio bytes into text.
 func (s *Server) TranscribeAudio(ctx context.Context, oggBytes []byte, mimeType string) (string, error) {
 	if len(oggBytes) == 0 {
@@ -2135,10 +2159,7 @@ func (s *Server) TranscribeAudio(ctx context.Context, oggBytes []byte, mimeType 
 	if !isGeminiProvider(apiURL, apiKey) || (apiKey == "" && apiURL == "") {
 		return "", fmt.Errorf("语音转文字服务暂未配置，请在管理后台配置翻译接口")
 	}
-	mt := strings.TrimSpace(mimeType)
-	if mt == "" || !strings.HasPrefix(strings.ToLower(mt), "audio/") {
-		mt = "audio/ogg"
-	}
+	mt := normalizeTranscriptionMimeType(mimeType)
 	parts := []map[string]any{
 		{
 			"inline_data": map[string]any{
@@ -2174,19 +2195,30 @@ func (s *Server) TranscribeMessageByID(ctx context.Context, msgID string) (strin
 	if err := json.Unmarshal([]byte(msg.PayloadJSON), &payload); err != nil {
 		return "", false, fmt.Errorf("invalid message payload")
 	}
-	if cached, _ := payload["transcription"].(string); strings.TrimSpace(cached) != "" {
-		return strings.TrimSpace(cached), true, nil
+	if ttlRead, _ := payload["ttl_read"].(bool); ttlRead {
+		return "", false, ErrTTLMediaBurned
 	}
 	fileID, _ := payload["file_id"].(string)
+	fileID = strings.TrimSpace(fileID)
 	if fileID == "" {
-		if uStr, _ := payload["url"].(string); uStr != "" {
-			if idx := strings.LastIndex(uStr, "/"); idx >= 0 {
+		if uStr, _ := payload["url"].(string); strings.TrimSpace(uStr) != "" {
+			if extracted := extractMediaFileIDFromURLAPI(uStr); extracted != "" {
+				fileID = extracted
+			} else if idx := strings.LastIndex(uStr, "/"); idx >= 0 {
 				fileID = strings.TrimSpace(uStr[idx+1:])
 				if qIdx := strings.IndexByte(fileID, '?'); qIdx >= 0 {
 					fileID = fileID[:qIdx]
 				}
 			}
 		}
+	}
+	if fileID != "" {
+		if burned, bErr := s.store.IsTTLMediaBurned(ctx, fileID); bErr != nil || burned {
+			return "", false, ErrTTLMediaBurned
+		}
+	}
+	if cached, _ := payload["transcription"].(string); strings.TrimSpace(cached) != "" {
+		return strings.TrimSpace(cached), true, nil
 	}
 	if fileID == "" {
 		return "", false, fmt.Errorf("message has no audio attachment")
@@ -2229,10 +2261,7 @@ func (s *Server) TranscribeMessageByID(ctx context.Context, msgID string) (strin
 	if len(audioBytes) > maxTranscribeAudioBytes {
 		return "", false, fmt.Errorf("语音文件过大（超过 20MB），暂不支持转文字")
 	}
-	mimeType := mf.MimeType
-	if !strings.HasPrefix(strings.ToLower(mimeType), "audio/") {
-		mimeType = "audio/ogg"
-	}
+	mimeType := normalizeTranscriptionMimeType(mf.MimeType)
 	text, err := s.TranscribeAudio(ctx, audioBytes, mimeType)
 	if err != nil {
 		return "", false, err
@@ -2302,6 +2331,10 @@ func (s *Server) handleTranscribeMessage(w http.ResponseWriter, r *http.Request)
 	}
 	text, cached, err := s.TranscribeMessageByID(r.Context(), msgID)
 	if err != nil {
+		if errors.Is(err, ErrTTLMediaBurned) {
+			writeErr(w, http.StatusGone, "该阅后即焚语音已销毁")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

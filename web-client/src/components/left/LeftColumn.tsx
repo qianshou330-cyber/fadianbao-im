@@ -405,7 +405,9 @@ function LeftColumn({
     }
 
     if (contentKey === LeftColumnContent.ChatList && isFirstChatFolderActive) {
-      openLeftColumnContent({ contentKey: LeftColumnContent.GlobalSearch });
+      if (fdbFeatureFlags.isAllowed('allow_global_search')) {
+        openLeftColumnContent({ contentKey: LeftColumnContent.GlobalSearch });
+      }
 
       return;
     }
@@ -419,6 +421,10 @@ function LeftColumn({
       return;
     }
 
+    if (!fdbFeatureFlags.isAllowed('allow_global_search')) {
+      return;
+    }
+
     openLeftColumnContent({ contentKey: LeftColumnContent.GlobalSearch });
 
     if (query !== searchQuery) {
@@ -427,6 +433,10 @@ function LeftColumn({
   });
 
   const handleTopicSearch = useLastCallback(() => {
+    if (!fdbFeatureFlags.isAllowed('allow_global_search')) {
+      return;
+    }
+
     openLeftColumnContent({ contentKey: LeftColumnContent.GlobalSearch });
     setGlobalSearchQuery({ query: '' });
     setGlobalSearchChatId({ id: forumPanelChatId });
@@ -454,7 +464,7 @@ function LeftColumn({
   );
 
   const handleHotkeySearch = useLastCallback(() => {
-    if (contentKey === LeftColumnContent.GlobalSearch) {
+    if (!fdbFeatureFlags.isAllowed('allow_global_search') || contentKey === LeftColumnContent.GlobalSearch) {
       return false;
     }
 

@@ -80,3 +80,6 @@ var V4615Round24TTLIndexesAndCleanupSQL string
 //go:embed 026_round25_auxiliary_sessions.sql
 var V4616Round25AuxiliarySessionsSQL string
 
+//go:embed 027_round27_parity.sql
+var V4618Round27ParitySQL string
+

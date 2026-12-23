@@ -16,6 +16,7 @@ import {
   selectTheme,
 } from '../../../global/selectors';
 import { selectSharedSettings } from '../../../global/selectors/sharedState';
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { IS_TAURI } from '../../../util/browser/globalEnvironment';
 import { IS_MAC_OS } from '../../../util/browser/windowEnvironment';
 import buildClassName from '../../../util/buildClassName';
@@ -109,8 +110,11 @@ const LeftMainHeader = ({
 
   const lang = useLang();
   const { isMobile } = useAppLayout();
+  const { isAllowed } = useFdbFeatureFlags();
 
   const areContactsVisible = content === LeftColumnContent.Contacts;
+  const allowGlobalSearch = isAllowed('allow_global_search');
+  const isSearchDisabledByFlag = !allowGlobalSearch && !areContactsVisible;
   const hasMenu = content === LeftColumnContent.ChatList;
 
   const isSearchButton = isForumPanelOpen && isFoldersSidebarShown && !IS_WITH_WINDOW_BUTTONS;
@@ -177,6 +181,7 @@ const LeftMainHeader = ({
   }, [hasMenu, isSearchButton, isMobile, lang, onReset, shouldSkipTransition]);
 
   const handleSearchFocus = useLastCallback(() => {
+    if (isSearchDisabledByFlag) return;
     if (!searchQuery) {
       onSearchQuery('');
     }
@@ -191,6 +196,7 @@ const LeftMainHeader = ({
   });
 
   const handleSearchEnter = useLastCallback(() => {
+    if (isSearchDisabledByFlag) return;
     if (searchQuery && content === LeftColumnContent.GlobalSearch) {
       searchMessagesGlobal({
         type: 'publicPosts',
@@ -257,33 +263,39 @@ const LeftMainHeader = ({
             isSearchButton && 'forum-search-button',
           )}
         />
-        <SearchInput
-          inputId="telegram-search-input"
-          resultsItemSelector=".LeftSearch .ListItem-button"
-          className={buildClassName(
-            (globalSearchChatId || searchDate) ? 'with-picker-item' : undefined,
-            shouldHideSearch && 'SearchInput--hidden',
-            hasMenu && isFoldersSidebarShown && !IS_WITH_WINDOW_BUTTONS && 'SearchInput--no-left-margin',
-          )}
-          value={isClosingSearch ? undefined : (contactsFilter || searchQuery)}
-          focused={isSearchFocused}
-          isLoading={isLoading || connectionStatusPosition === 'minimized'}
-          spinnerColor={connectionStatusPosition === 'minimized' ? 'yellow' : undefined}
-          spinnerBackgroundColor={connectionStatusPosition === 'minimized' && theme === 'light' ? 'light' : undefined}
-          placeholder={searchInputPlaceholder}
-          autoComplete="off"
-          canClose={Boolean(globalSearchChatId || searchDate)}
-          onChange={onSearchQuery}
-          onReset={onReset}
-          onFocus={handleSearchFocus}
-          onSpinnerClick={connectionStatusPosition === 'minimized' ? toggleConnectionStatus : undefined}
-          onEnter={handleSearchEnter}
-        >
-          {searchContent}
-          <StoryToggler
-            canShow={withStoryToggler}
-          />
-        </SearchInput>
+        {!isSearchDisabledByFlag ? (
+          <SearchInput
+            inputId="telegram-search-input"
+            resultsItemSelector=".LeftSearch .ListItem-button"
+            className={buildClassName(
+              (globalSearchChatId || searchDate) ? 'with-picker-item' : undefined,
+              shouldHideSearch && 'SearchInput--hidden',
+              hasMenu && isFoldersSidebarShown && !IS_WITH_WINDOW_BUTTONS && 'SearchInput--no-left-margin',
+            )}
+            value={isClosingSearch ? undefined : (contactsFilter || searchQuery)}
+            focused={isSearchFocused}
+            isLoading={isLoading || connectionStatusPosition === 'minimized'}
+            spinnerColor={connectionStatusPosition === 'minimized' ? 'yellow' : undefined}
+            spinnerBackgroundColor={connectionStatusPosition === 'minimized' && theme === 'light' ? 'light' : undefined}
+            placeholder={searchInputPlaceholder}
+            autoComplete="off"
+            canClose={Boolean(globalSearchChatId || searchDate)}
+            onChange={onSearchQuery}
+            onReset={onReset}
+            onFocus={handleSearchFocus}
+            onSpinnerClick={connectionStatusPosition === 'minimized' ? toggleConnectionStatus : undefined}
+            onEnter={handleSearchEnter}
+          >
+            {searchContent}
+            <StoryToggler
+              canShow={withStoryToggler}
+            />
+          </SearchInput>
+        ) : (
+          <div className="SearchInput SearchInput--hidden" style="flex: 1; display: flex; align-items: center; justify-content: flex-end;">
+            <StoryToggler canShow={withStoryToggler} />
+          </div>
+        )}
         {hasPasscode && (
           <Button
             round

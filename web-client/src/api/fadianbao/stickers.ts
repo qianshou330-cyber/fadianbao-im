@@ -753,3 +753,362 @@ export function resolveStickerAssetInfo(
   }
   return found;
 }
+
+interface BuiltinEmojiTgsDef {
+  id: string;
+  emoji: string;
+}
+
+const BUILTIN_ANIMATED_EMOJI_DEFS: ReadonlyArray<BuiltinEmojiTgsDef> = [
+  // Primary 32 official custom/animated emojis (909001..909032)
+  { id: '909001', emoji: '😂' },
+  { id: '909002', emoji: '🤣' },
+  { id: '909003', emoji: '😍' },
+  { id: '909004', emoji: '🥰' },
+  { id: '909005', emoji: '😎' },
+  { id: '909006', emoji: '🥳' },
+  { id: '909007', emoji: '😭' },
+  { id: '909008', emoji: '😡' },
+  { id: '909009', emoji: '🤔' },
+  { id: '909010', emoji: '🤯' },
+  { id: '909011', emoji: '🥺' },
+  { id: '909012', emoji: '🤗' },
+  { id: '909013', emoji: '❤️' },
+  { id: '909014', emoji: '💖' },
+  { id: '909015', emoji: '🔥' },
+  { id: '909016', emoji: '💯' },
+  { id: '909017', emoji: '🎉' },
+  { id: '909018', emoji: '🚀' },
+  { id: '909019', emoji: '✨' },
+  { id: '909020', emoji: '👍' },
+  { id: '909021', emoji: '👏' },
+  { id: '909022', emoji: '🙏' },
+  { id: '909023', emoji: '🤝' },
+  { id: '909024', emoji: '🤑' },
+  { id: '909025', emoji: '💎' },
+  { id: '909026', emoji: '👑' },
+  { id: '909027', emoji: '🏆' },
+  { id: '909028', emoji: '🐱' },
+  { id: '909029', emoji: '🐼' },
+  { id: '909030', emoji: '☕' },
+  { id: '909031', emoji: '🍻' },
+  { id: '909032', emoji: '🦆' },
+  // Extended bundled classic faces, gestures, celebration & nature emojis (900101..900910)
+  { id: '900503', emoji: '😀' },
+  { id: '900504', emoji: '😁' },
+  { id: '900505', emoji: '😆' },
+  { id: '900506', emoji: '😅' },
+  { id: '900507', emoji: '😊' },
+  { id: '900508', emoji: '😇' },
+  { id: '900509', emoji: '😉' },
+  { id: '900510', emoji: '😌' },
+  { id: '900513', emoji: '😘' },
+  { id: '900514', emoji: '😋' },
+  { id: '900515', emoji: '😜' },
+  { id: '900516', emoji: '🤪' },
+  { id: '900517', emoji: '🤨' },
+  { id: '900518', emoji: '🤓' },
+  { id: '900520', emoji: '🤩' },
+  { id: '900522', emoji: '😏' },
+  { id: '900523', emoji: '😔' },
+  { id: '900525', emoji: '😢' },
+  { id: '900527', emoji: '😱' },
+  { id: '900527', emoji: '😮' },
+  { id: '900528', emoji: '😳' },
+  { id: '900531', emoji: '😤' },
+  { id: '900533', emoji: '🤭' },
+  { id: '900534', emoji: '🤫' },
+  { id: '900536', emoji: '🙄' },
+  { id: '900537', emoji: '😴' },
+  { id: '900538', emoji: '🥱' },
+  { id: '900539', emoji: '😷' },
+  { id: '900540', emoji: '🤠' },
+  { id: '900541', emoji: '🤡' },
+  { id: '900542', emoji: '👻' },
+  { id: '900543', emoji: '👽' },
+  { id: '900544', emoji: '💩' },
+  { id: '900602', emoji: '🧡' },
+  { id: '900604', emoji: '💕' },
+  { id: '900605', emoji: '💞' },
+  { id: '900606', emoji: '💔' },
+  { id: '900607', emoji: '💋' },
+  { id: '900608', emoji: '💝' },
+  { id: '900609', emoji: '💌' },
+  { id: '900610', emoji: '🌹' },
+  { id: '900612', emoji: '👎' },
+  { id: '900614', emoji: '🙌' },
+  { id: '900617', emoji: '👌' },
+  { id: '900618', emoji: '✌️' },
+  { id: '900619', emoji: '🤞' },
+  { id: '900620', emoji: '🤘' },
+  { id: '900621', emoji: '💪' },
+  { id: '900622', emoji: '👊' },
+  { id: '900623', emoji: '👋' },
+  { id: '900624', emoji: '✋' },
+  { id: '900625', emoji: '👀' },
+  { id: '900626', emoji: '🙈' },
+  { id: '900702', emoji: '💸' },
+  { id: '900703', emoji: '🪙' },
+  { id: '900710', emoji: '🌟' },
+  { id: '900711', emoji: '⚡' },
+  { id: '900715', emoji: '🎊' },
+  { id: '900716', emoji: '🎆' },
+  { id: '900717', emoji: '🎈' },
+  { id: '900718', emoji: '🎁' },
+  { id: '900719', emoji: '🎀' },
+  { id: '900721', emoji: '🎂' },
+  { id: '900722', emoji: '🍾' },
+  { id: '900724', emoji: '🥂' },
+  { id: '900801', emoji: '🐒' },
+  { id: '900802', emoji: '🐵' },
+  { id: '900803', emoji: '🧐' },
+  { id: '900804', emoji: '🫣' },
+  { id: '900809', emoji: '🐻' },
+  { id: '900810', emoji: '🦊' },
+  { id: '900811', emoji: '🦁' },
+  { id: '900812', emoji: '🐸' },
+  { id: '900813', emoji: '🦄' },
+  { id: '900814', emoji: '🐧' },
+  { id: '900815', emoji: '🦉' },
+  { id: '900816', emoji: '🐣' },
+  { id: '900817', emoji: '🦚' },
+  { id: '900818', emoji: '🐢' },
+  { id: '900819', emoji: '🐙' },
+  { id: '900820', emoji: '🦋' },
+  { id: '900821', emoji: '🐝' },
+  { id: '900822', emoji: '🌸' },
+  { id: '900823', emoji: '🍀' },
+  { id: '900824', emoji: '🌈' },
+  { id: '900825', emoji: '🌞' },
+  { id: '900827', emoji: '🍷' },
+  { id: '900828', emoji: '🍔' },
+  { id: '900829', emoji: '🍕' },
+  { id: '900830', emoji: '🍜' },
+  { id: '900831', emoji: '🍩' },
+  { id: '900832', emoji: '🍓' },
+  { id: '900108', emoji: '🤖' },
+  { id: '900109', emoji: '🎨' },
+  { id: '900110', emoji: '✍️' },
+  { id: '900112', emoji: '🔑' },
+  { id: '900113', emoji: '💠' },
+  { id: '900207', emoji: '🐶' },
+  { id: '900209', emoji: '⏰' },
+  { id: '900210', emoji: '📊' },
+  { id: '900311', emoji: '⭐' },
+  { id: '900312', emoji: '🌠' },
+  { id: '900313', emoji: '💫' },
+  { id: '900315', emoji: '💥' },
+  { id: '900403', emoji: '🤷' },
+  { id: '900405', emoji: '📞' },
+  { id: '900406', emoji: '📸' },
+  { id: '900409', emoji: '🔒' },
+  { id: '900411', emoji: '📅' },
+  { id: '900412', emoji: '📱' },
+  { id: '900902', emoji: '🔗' },
+  { id: '900903', emoji: '💬' },
+  { id: '900909', emoji: '🎶' },
+  { id: '900910', emoji: '🔔' },
+  // Theme picker emoticons mapped to bundled local .tgs assets
+  { id: '900113', emoji: '🌊' },
+  { id: '900823', emoji: '🌲' },
+  { id: '900825', emoji: '🌅' },
+  { id: '900312', emoji: '🌌' },
+];
+
+const BUILTIN_ANIMATED_EMOJI_EFFECT_DEFS: ReadonlyArray<BuiltinEmojiTgsDef> = [
+  { id: '900104', emoji: '❤️' },
+  { id: '900104', emoji: '💖' },
+  { id: '900314', emoji: '🔥' },
+  { id: '900315', emoji: '💥' },
+  { id: '900316', emoji: '🎉' },
+  { id: '900317', emoji: '🎊' },
+  { id: '900318', emoji: '🎁' },
+  { id: '900311', emoji: '⭐' },
+  { id: '900312', emoji: '🌠' },
+  { id: '900313', emoji: '💫' },
+  { id: '900103', emoji: '✨' },
+  { id: '900106', emoji: '💎' },
+  { id: '900107', emoji: '🏆' },
+  { id: '900105', emoji: '🎂' },
+  { id: '900316', emoji: '🥳' },
+  { id: '900316', emoji: '😂' },
+  { id: '900316', emoji: '👍' },
+  { id: '900314', emoji: '🚀' },
+  { id: '900313', emoji: '😮' },
+  { id: '900313', emoji: '🤯' },
+];
+
+interface BuiltinDicePackSpec {
+  id: string;
+  shortName: string;
+  title: string;
+  docIds: string[];
+  isSlotMachine?: boolean;
+}
+
+const BUILTIN_DICE_SPECS: Record<string, BuiltinDicePackSpec> = {
+  '🎰': {
+    id: '9091',
+    shortName: 'fadianbao_dice_slot',
+    title: '幸运老虎机',
+    isSlotMachine: true,
+    docIds: Array.from({ length: 21 }, (_, idx) => String(909100 + idx)),
+  },
+  '🎲': {
+    id: '9092',
+    shortName: 'fadianbao_dice_cube',
+    title: '幸运骰子',
+    docIds: ['909200', '909201', '909202', '909203', '909204', '909205', '909206'],
+  },
+  '🎯': {
+    id: '9093',
+    shortName: 'fadianbao_dice_dart',
+    title: '飞镖靶心',
+    docIds: ['909300', '909301', '909302', '909303', '909304', '909305', '909306'],
+  },
+  '🏀': {
+    id: '9094',
+    shortName: 'fadianbao_dice_basketball',
+    title: '趣味投篮',
+    docIds: ['909400', '909401', '909402', '909403', '909404', '909405'],
+  },
+  '⚽': {
+    id: '9095',
+    shortName: 'fadianbao_dice_football',
+    title: '点球射门',
+    docIds: ['909500', '909501', '909502', '909503', '909504', '909505'],
+  },
+  '🎳': {
+    id: '9096',
+    shortName: 'fadianbao_dice_bowling',
+    title: '保龄球大作战',
+    docIds: ['909600', '909601', '909602', '909603', '909604', '909605', '909606'],
+  },
+};
+
+function buildBundledTgsSticker(
+  docId: string,
+  emoji: string,
+  shortName: string,
+  setId: string,
+): ApiSticker {
+  const url = getBundledBuiltinStickerUrl(docId);
+  const sticker: ApiSticker = {
+    mediaType: 'sticker',
+    id: docId,
+    stickerSetInfo: { id: setId, accessHash: setId, shortName },
+    emoji,
+    isLottie: true,
+    isVideo: false,
+    width: 512,
+    height: 512,
+    isFree: true,
+  };
+  if (!stickerAssetById.has(docId)) {
+    stickerAssetById.set(docId, {
+      url,
+      rawUrl: url,
+      mimeType: 'application/x-tgsticker',
+      format: 'tgs',
+      isLottie: true,
+      isVideo: false,
+      fileName: `${docId}.tgs`,
+    });
+  }
+  if (!BUILTIN_STICKER_URL_BY_ID.has(docId)) {
+    BUILTIN_STICKER_URL_BY_ID.set(docId, url);
+    BUILTIN_STICKER_BY_ID.set(docId, sticker);
+    BUILTIN_STICKER_MIME_BY_ID.set(docId, 'application/x-tgsticker');
+  }
+  return sticker;
+}
+
+let cachedAnimatedEmojiResult: { set: ApiStickerSet; stickers: ApiSticker[] } | undefined;
+let cachedAnimatedEmojiEffectsResult: { set: ApiStickerSet; stickers: ApiSticker[] } | undefined;
+const cachedDiceSetByEmoji = new Map<
+  string,
+  { set: ApiStickerSet; stickers: ApiSticker[]; packs: Record<string, ApiSticker[]> }
+>();
+
+export function getBuiltinAnimatedEmojiSet(): { set: ApiStickerSet; stickers: ApiSticker[] } {
+  if (cachedAnimatedEmojiResult) return cachedAnimatedEmojiResult;
+  const setId = '9090';
+  const shortName = 'fadianbao_animated_emojis';
+  const stickers = BUILTIN_ANIMATED_EMOJI_DEFS.map(
+    (item) => buildBundledTgsSticker(item.id, item.emoji, shortName, setId),
+  );
+  const set: ApiStickerSet = {
+    id: setId,
+    accessHash: setId,
+    shortName,
+    title: '发电报动态表情',
+    count: stickers.length,
+    installedDate: DEFAULT_INSTALLED_DATE,
+    hasAnimatedThumb: true,
+    stickers,
+    packs: groupStickersByEmoji(stickers),
+    covers: stickers.slice(0, 5),
+  };
+  cachedAnimatedEmojiResult = { set, stickers };
+  return cachedAnimatedEmojiResult;
+}
+
+export function getBuiltinAnimatedEmojiEffectsSet(): { set: ApiStickerSet; stickers: ApiSticker[] } {
+  if (cachedAnimatedEmojiEffectsResult) return cachedAnimatedEmojiEffectsResult;
+  const setId = '9099';
+  const shortName = 'fadianbao_animated_emoji_effects';
+  const stickers = BUILTIN_ANIMATED_EMOJI_EFFECT_DEFS.map(
+    (item) => buildBundledTgsSticker(item.id, item.emoji, shortName, setId),
+  );
+  const set: ApiStickerSet = {
+    id: setId,
+    accessHash: setId,
+    shortName,
+    title: '发电报表情交互特效',
+    count: stickers.length,
+    installedDate: DEFAULT_INSTALLED_DATE,
+    hasAnimatedThumb: true,
+    stickers,
+    packs: groupStickersByEmoji(stickers),
+    covers: stickers.slice(0, 5),
+  };
+  cachedAnimatedEmojiEffectsResult = { set, stickers };
+  return cachedAnimatedEmojiEffectsResult;
+}
+
+export function getBuiltinDiceStickerSet(
+  rawEmoji: string,
+): { set: ApiStickerSet; stickers: ApiSticker[]; packs: Record<string, ApiSticker[]> } | undefined {
+  const emoji = String(rawEmoji || '').replace(/\ufe0f/g, '').trim();
+  const spec = BUILTIN_DICE_SPECS[emoji] || BUILTIN_DICE_SPECS[String(rawEmoji || '').trim()];
+  if (!spec) return undefined;
+
+  const cached = cachedDiceSetByEmoji.get(spec.id);
+  if (cached) return cached;
+
+  const stickers = spec.docIds.map((docId, idx) => {
+    // Web A selectIdleDiceSticker matches '#\u20E3' and selectDiceSticker matches `${value}\u20E3`!
+    // SlotMachine indexes stickers[0..20] positionally.
+    const keycapEmoji = idx === 0
+      ? '#\u20E3'
+      : (spec.isSlotMachine ? `${idx}` : `${idx}\u20E3`);
+    return buildBundledTgsSticker(docId, keycapEmoji, spec.shortName, spec.id);
+  });
+  const packs = groupStickersByEmoji(stickers);
+  const set: ApiStickerSet = {
+    id: spec.id,
+    accessHash: spec.id,
+    shortName: spec.shortName,
+    title: spec.title,
+    count: stickers.length,
+    installedDate: DEFAULT_INSTALLED_DATE,
+    hasAnimatedThumb: true,
+    stickers,
+    packs,
+    covers: stickers.slice(0, 5),
+  };
+  const result = { set, stickers, packs };
+  cachedDiceSetByEmoji.set(spec.id, result);
+  return result;
+}
+

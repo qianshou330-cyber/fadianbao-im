@@ -1,6 +1,8 @@
 // FaDianBao Core HTTP + WebSocket Client & State Bridge for Official Telegram Web A
 import type {
+  ApiCommentsInfo,
   ApiMessage,
+  ApiTypingStatus,
   ApiUpdate,
   ApiUser,
   ApiUserStatus,
@@ -72,6 +74,7 @@ import {
   mapGoGroupCallToApiGroupCall,
   mapGoGroupToApiChat,
   mapGoPollToApiPoll,
+  mapGoReactionsToApiReactions,
   mapGoStoryToApiStory,
   mapGoTodoToApiMediaTodo,
   mapGoUserToApiUser,
@@ -103,6 +106,77 @@ const PRESERVED_FDB_KEYS = new Set([
   'fdb_media_cdn_base_url',
   'fdb_media_cdn_urls',
 ]);
+
+type SimpleTypingActionType = Exclude<ApiTypingStatus['type'], 'watchingAnimations'>;
+
+export function mapGoTypingActionToApiType(rawAction?: string): SimpleTypingActionType {
+  const clean = String(rawAction || '').trim();
+  const lower = clean.toLowerCase();
+  switch (lower) {
+    case 'recordaudio':
+    case 'record_audio':
+    case 'recording_audio':
+    case 'recordvoice':
+    case 'record_voice':
+    case 'recording_voice':
+      return 'recordAudio';
+    case 'uploadaudio':
+    case 'upload_audio':
+    case 'uploading_audio':
+      return 'uploadAudio';
+    case 'recordvideo':
+    case 'record_video':
+    case 'recording_video':
+      return 'recordVideo';
+    case 'uploadvideo':
+    case 'upload_video':
+    case 'uploading_video':
+      return 'uploadVideo';
+    case 'uploadphoto':
+    case 'upload_photo':
+    case 'uploading_photo':
+      return 'uploadPhoto';
+    case 'uploadfile':
+    case 'upload_file':
+    case 'uploading_file':
+    case 'uploaddocument':
+    case 'upload_document':
+    case 'uploading_document':
+      return 'uploadFile';
+    case 'recordround':
+    case 'record_round':
+    case 'recording_round':
+    case 'recordvideonote':
+    case 'record_video_note':
+    case 'recording_video_note':
+      return 'recordRound';
+    case 'uploadround':
+    case 'upload_round':
+    case 'uploading_round':
+    case 'uploadvideonote':
+    case 'upload_video_note':
+      return 'uploadRound';
+    case 'choosesticker':
+    case 'choose_sticker':
+    case 'choosing_sticker':
+      return 'chooseSticker';
+    case 'chooselocation':
+    case 'choose_location':
+    case 'geo':
+    case 'location':
+      return 'chooseLocation';
+    case 'choosecontact':
+    case 'choose_contact':
+    case 'contact':
+      return 'chooseContact';
+    case 'playinggame':
+    case 'playing_game':
+    case 'game':
+      return 'playingGame';
+    default:
+      return 'typing';
+  }
+}
 const WS_BACKOFF_CAPS_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 const MAX_CACHED_CHATS = 50;
 const MAX_CACHED_MSGS_PER_CHAT = 200;
@@ -368,7 +442,7 @@ class FdbClient {
       fetchIceServers: fetchIce,
       tgToUid: (tgId) => tgIdToGoUserId(tgId),
       uidToTg: (uid) => goUserIdToTgId(uid),
-      joinSfu: async (groupId, sdpOffer, callId) => {
+      joinSfu: async (groupId, sdpOffer, callId, opts) => {
         try {
           return await this.apiFetch<{ sfu_enabled?: boolean; sdp_answer?: string; answer?: string; sdp?: string }>(
             `/api/v1/groups/${encodeURIComponent(groupId)}/call/sfu-join`,
@@ -379,6 +453,29 @@ class FdbClient {
                 sdp_offer: sdpOffer,
                 offer: sdpOffer,
                 sdp: sdpOffer,
+                has_video: Boolean(opts?.hasVideo),
+                has_presentation: Boolean(opts?.hasPresentation),
+              }),
+            },
+          );
+        } catch {
+          return { sfu_enabled: false };
+        }
+      },
+      renegotiateSfu: async (groupId, sdpOffer, callId, opts) => {
+        try {
+          return await this.apiFetch<{ sfu_enabled?: boolean; sdp_answer?: string; answer?: string; sdp?: string }>(
+            `/api/v1/groups/${encodeURIComponent(groupId)}/call/sfu-renegotiate`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                call_id: callId,
+                type: 'offer',
+                sdp: sdpOffer,
+                sdp_offer: sdpOffer,
+                offer: sdpOffer,
+                has_video: Boolean(opts?.hasVideo),
+                has_presentation: Boolean(opts?.hasPresentation),
               }),
             },
           );
@@ -3601,6 +3698,7 @@ class FdbClient {
       }
 
       case 'presence.snapshot': {
+        if (!fdbFeatureFlags.isAllowed('allow_online_presence')) break;
         const statuses: Record<string, boolean> = evt.payload?.online || evt.payload?.statuses || {};
         const nowExp = Math.floor(Date.now() / 1000) + 600;
         Object.entries(statuses).forEach(([uid, online]) => {
@@ -3621,6 +3719,7 @@ class FdbClient {
       }
 
       case 'draft.updated': {
+        if (!fdbFeatureFlags.isAllowed('allow_cloud_drafts')) break;
         const { tgChatId } = this.resolveTgChatIdFromEvent(evt);
         const text = String(evt.payload?.text || '');
         const draftReplyRaw = String(evt.payload?.reply_to_msg_id || '').trim();
@@ -3648,6 +3747,7 @@ class FdbClient {
       }
 
       case 'presence.update': {
+        if (!fdbFeatureFlags.isAllowed('allow_online_presence')) return;
         const uid = String(evt.payload?.uid || evt.from_uid || '');
         if (!uid) return;
         const tgId = goUserIdToTgId(uid);
@@ -3669,18 +3769,19 @@ class FdbClient {
       }
 
       case 'typing.update': {
+        if (!fdbFeatureFlags.isAllowed('allow_typing_indicator')) return;
         const fromUid = String(evt.from_uid || evt.payload?.from_uid || '');
         if (!fromUid || fromUid === this.currentUser?.uid) return;
         const { tgChatId } = this.resolveTgChatIdFromEvent(evt);
         const peerTgId = goUserIdToTgId(fromUid);
         const action = String(evt.payload?.action || 'typing');
-        const isCancel = action === 'cancel';
+        const isCancel = action.toLowerCase() === 'cancel';
         this.emit({
           '@type': 'updateChatTypingStatus',
           id: tgChatId,
           peerId: peerTgId,
           typingStatus: isCancel ? undefined : {
-            type: 'typing',
+            type: mapGoTypingActionToApiType(action),
             timestamp: Date.now(),
           },
         });
@@ -4548,9 +4649,36 @@ class FdbClient {
       from_uid: senderUid,
       msg_type: msgType,
       payload_json: JSON.stringify(payload),
+      comment_count: Number(payload.comment_count || 0) || undefined,
       created_at: payload.sent_at || new Date(evt.ts || Date.now()).toISOString(),
     };
-    const apiMsg = mapGoAuditMessageToApiMessage(auditMsg, tgChatId, this.currentUser?.uid, groupId);
+    const groupObj = groupId ? this.groupsById.get(groupId) : undefined;
+    const linkedChatTgId = groupObj?.linked_discussion_group_id
+      ? goGroupIdToTgId(groupObj.linked_discussion_group_id)
+      : undefined;
+    const apiMsg = mapGoAuditMessageToApiMessage(
+      auditMsg,
+      tgChatId,
+      this.currentUser?.uid,
+      groupId,
+      Boolean(linkedChatTgId),
+    );
+    if (
+      fdbFeatureFlags.isAllowed('allow_channel_comments')
+      && (Number(auditMsg.comment_count || 0) > 0 || Boolean(linkedChatTgId))
+    ) {
+      const commentsInfo: ApiCommentsInfo = {
+        isCommentsInfo: true,
+        chatId: linkedChatTgId || tgChatId,
+        originChannelId: tgChatId,
+        originMessageId: apiMsg.id,
+        messagesCount: Number(auditMsg.comment_count || 0),
+      };
+      this.enqueueEmit({
+        '@type': 'updateEntities',
+        threadInfos: [commentsInfo],
+      });
+    }
 
     if (msgType === 13 && groupId) {
       const svcAction = String(payload.service_action || '').trim();
@@ -4724,32 +4852,11 @@ class FdbClient {
 
   public applyReactionsMap(tgChatId: string, tgMsgId: number, reactionsMap: Record<string, string[]>) {
     const myUid = this.currentUser?.uid || '';
-    const results: NonNullable<ApiMessage['reactions']>['results'] = [];
-    const recentReactions: NonNullable<ApiMessage['reactions']>['recentReactions'] = [];
-    let chosenIdx = 0;
-
-    Object.entries(reactionsMap || {}).forEach(([emoji, rawUids]) => {
-      const uids = Array.isArray(rawUids) ? rawUids.filter(Boolean) : [];
-      if (!emoji || uids.length === 0) return;
-      const isChosen = Boolean(myUid && uids.includes(myUid));
-      results.push({
-        reaction: { type: 'emoji', emoticon: emoji },
-        count: uids.length,
-        ...(isChosen ? { chosenOrder: chosenIdx++ } : {}),
-      });
-      uids.slice(0, 3).forEach((uid) => {
-        recentReactions.push({
-          peerId: goUserIdToTgId(uid),
-          reaction: { type: 'emoji', emoticon: emoji },
-          addedDate: Math.floor(Date.now() / 1000),
-        });
-      });
-    });
-
-    const apiReactions = {
+    const mapped = mapGoReactionsToApiReactions(reactionsMap, myUid);
+    const apiReactions: NonNullable<ApiMessage['reactions']> = {
       canSeeList: true,
-      results,
-      recentReactions: recentReactions.slice(0, 10),
+      results: mapped?.results || [],
+      recentReactions: mapped?.recentReactions || [],
     };
 
     const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);

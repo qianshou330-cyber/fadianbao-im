@@ -316,7 +316,7 @@ func (s *PostgresStore) ListPinnedUserStories(ctx context.Context, targetUID, vi
 		       s.media_url, COALESCE(s.media_file_id,''), s.media_type, s.thumb_url, COALESCE(s.thumb_file_id,''),
 		       COALESCE(s.duration_ms,0), COALESCE(s.width,0), COALESCE(s.height,0), COALESCE(s.noforwards,TRUE),
 		       s.caption, COALESCE(s.entities_json,''), s.privacy, COALESCE(s.allow_user_ids_json,'[]'), COALESCE(s.block_user_ids_json,'[]'),
-		       s.is_pinned, COALESCE(s.is_edited,FALSE), s.edited_at,
+		       s.is_pinned, COALESCE(s.is_pinned_to_top,FALSE), COALESCE(s.is_edited,FALSE), s.edited_at,
 		       s.views_count,
 		       (SELECT COUNT(*) FROM story_views sv2 WHERE sv2.story_id = s.story_id AND sv2.reaction <> '') AS reactions_count,
 		       (sv.viewer_uid IS NOT NULL) AS viewed_by_me, COALESCE(sv.reaction, ''),

@@ -249,6 +249,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V4616Round25AuxiliarySessionsSQL); err != nil {
 		return fmt.Errorf("init v4.6.16 round25 auxiliary sessions schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V4618Round27ParitySQL); err != nil {
+		return fmt.Errorf("init v4.6.18 round27 parity schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -309,13 +312,13 @@ func (s *PostgresStore) GetUserByUsernameOrPhone(ctx context.Context, login stri
 	var u models.User
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, uid, username, phone, nickname, avatar_url, bio, birthday, online_privacy,
-		       account_ttl_days, default_history_ttl_sec, default_reaction,
+		       account_ttl_days, COALESCE(session_ttl_days, 365), default_history_ttl_sec, default_reaction,
 		       disabled_reason, last_seen_at, invited_by_uid, invited_by_code, password_hash, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 		FROM users
 		WHERE LOWER(username) = LOWER($1) OR (phone <> '' AND phone = $1)
 		LIMIT 1
 	`, login).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.Birthday, &u.OnlinePrivacy,
-		&u.AccountTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
+		&u.AccountTTLDays, &u.SessionTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
 		&u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt, &u.UsernameLocked, &u.UsernameChangedAt, &u.MutedUntil, &u.MutedReason, &u.AdminRemark)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -330,11 +333,11 @@ func (s *PostgresStore) GetUserByUID(ctx context.Context, uid string) (*models.U
 	var u models.User
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, uid, username, phone, nickname, avatar_url, bio, birthday, online_privacy,
-		       account_ttl_days, default_history_ttl_sec, default_reaction,
+		       account_ttl_days, COALESCE(session_ttl_days, 365), default_history_ttl_sec, default_reaction,
 		       disabled_reason, last_seen_at, invited_by_uid, invited_by_code, password_hash, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 		FROM users WHERE uid = $1 LIMIT 1
 	`, uid).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.Birthday, &u.OnlinePrivacy,
-		&u.AccountTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
+		&u.AccountTTLDays, &u.SessionTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
 		&u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt, &u.UsernameLocked, &u.UsernameChangedAt, &u.MutedUntil, &u.MutedReason, &u.AdminRemark)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -965,6 +968,7 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 
 func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.Group, error) {
 	var g models.Group
+	var bannedRaw string
 	err := s.pool.QueryRow(ctx, `
 		SELECT group_id, name, kind, description, avatar_url,
 		       COALESCE(video_file_id,''), COALESCE(video_start_ts,0), COALESCE(video_emoji_markup::text,''),
@@ -972,7 +976,7 @@ func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.G
 		       invite_slug, public_username, slow_mode_sec, COALESCE(history_ttl_sec, 0), is_muted_all, protect_content,
 		       participants_hidden, signatures_enabled, join_request_required,
 		       pre_history_hidden, enabled_reactions_json, linked_discussion_group_id,
-		       join_to_send, view_forum_as_messages, COALESCE(default_banned_rights_json, ''), member_count, created_at
+		       join_to_send, view_forum_as_messages, COALESCE(default_banned_rights_json, ''), COALESCE(banned_uids_json, '[]'), member_count, created_at
 		FROM groups WHERE group_id = $1
 	`, groupID).Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL,
 		&g.VideoFileID, &g.VideoStartTS, &g.VideoEmojiMarkup,
@@ -980,13 +984,14 @@ func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.G
 		&g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.HistoryTTLSec, &g.IsMutedAll, &g.ProtectContent,
 		&g.ParticipantsHidden, &g.SignaturesEnabled, &g.JoinRequestRequired,
 		&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
-		&g.JoinToSend, &g.ViewForumAsMessages, &g.DefaultBannedRightsJSON, &g.MemberCount, &g.CreatedAt)
+		&g.JoinToSend, &g.ViewForumAsMessages, &g.DefaultBannedRightsJSON, &bannedRaw, &g.MemberCount, &g.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	g.BannedUIDs = decodeBannedUIDsJSON(bannedRaw)
 	if g.MemberCount <= 200 {
 		rows, err := s.pool.Query(ctx, `SELECT user_uid FROM group_members WHERE group_id = $1 LIMIT 200`, groupID)
 		if err == nil {

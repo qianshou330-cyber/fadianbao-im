@@ -2,6 +2,8 @@ package sfu
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -99,25 +101,38 @@ type peer struct {
 	joinedAt time.Time
 
 	// Hot-path atomics avoid lock contention in RTP forwarding loops.
-	muted          atomic.Bool
-	speaking       atomic.Bool
-	audioLevel     atomic.Uint32
-	audioPackets   atomic.Uint64
-	videoPackets   atomic.Uint64
-	lastActiveUnix atomic.Int64
+	muted                atomic.Bool
+	disallowVideo        atomic.Bool
+	disallowPresentation atomic.Bool
+	speaking             atomic.Bool
+	audioLevel           atomic.Uint32
+	audioPackets         atomic.Uint64
+	videoPackets         atomic.Uint64
+	lastActiveUnix       atomic.Int64
 
-	mu                 sync.Mutex
-	pc                 *webrtc.PeerConnection
-	presentationPC     *webrtc.PeerConnection
-	hasVideo           bool
-	hasPresentation    bool
-	audioSSRC          uint32
-	videoSSRCs         []uint32
-	presentationSSRCs  []uint32
-	connectionState    string
-	disconnectedSince  time.Time
-	needsRenegotiation bool
-	closed             bool
+	mu                     sync.Mutex
+	pc                     *webrtc.PeerConnection
+	presentationPC         *webrtc.PeerConnection
+	videoGen               uint64
+	presentationGen        uint64
+	pendingVideoReserves   int
+	pendingPresReserves    int
+	pendingVideoPrevSSRCs  []uint32
+	pendingVideoPrevGroups []TGSSRCGroup
+	pendingPresPrevSSRCs   []uint32
+	pendingPresPrevGroups  []TGSSRCGroup
+	hasVideo               bool
+	hasPresentation        bool
+	audioSSRC              uint32
+	outboundAudioSSRC      uint32
+	videoSSRCs             []uint32
+	videoSSRCGroups        []TGSSRCGroup
+	presentationSSRCs      []uint32
+	presentationSSRCGroups []TGSSRCGroup
+	connectionState        string
+	disconnectedSince      time.Time
+	needsRenegotiation     bool
+	closed                 bool
 
 	standbyAudio []*subSlot
 	standbyVideo []*subSlot
@@ -125,64 +140,333 @@ type peer struct {
 	subs         map[string]*subSlot // pubTrack.key -> subSlot
 }
 
+const videoOrientationExtURI = "urn:3gpp:video-orientation"
+
 type publishedTrack struct {
-	key            string
-	publisherID    string
-	kind           webrtc.RTPCodecType
-	isPresentation bool
-	codec          webrtc.RTPCodecCapability
-	ssrc           uint32
-	remote         *webrtc.TrackRemote
-	pc             *webrtc.PeerConnection
+	key                   string
+	publisherID           string
+	publisherUserID       string
+	kind                  webrtc.RTPCodecType
+	isPresentation        bool
+	codec                 webrtc.RTPCodecCapability
+	ssrc                  uint32
+	outboundSSRC          uint32
+	audioLevelExtID       uint8
+	videoOrientationExtID uint8
+	remote                *webrtc.TrackRemote
+	pc                    *webrtc.PeerConnection
+	detachedForDisallow   atomic.Bool
 
 	mu          sync.RWMutex
+	closed      bool
 	subscribers map[string]*subSlot // subscriber peerID -> subSlot
+}
+
+func (p *publishedTrack) publisherUID() string {
+	if p == nil {
+		return ""
+	}
+	if strings.TrimSpace(p.publisherUserID) != "" {
+		return p.publisherUserID
+	}
+	return p.publisherID
+}
+
+func extractNegotiatedExtIDs(exts []webrtc.RTPHeaderExtensionParameter) (audioLevelExtID, videoOrientExtID uint8) {
+	for _, ext := range exts {
+		if ext.ID <= 0 || ext.ID > 255 {
+			continue
+		}
+		switch ext.URI {
+		case sdp.AudioLevelURI:
+			if audioLevelExtID == 0 {
+				audioLevelExtID = uint8(ext.ID)
+			}
+		case videoOrientationExtURI:
+			if videoOrientExtID == 0 {
+				videoOrientExtID = uint8(ext.ID)
+			}
+		}
+	}
+	return audioLevelExtID, videoOrientExtID
+}
+
+func setRemappedExtension(hdr *rtp.Header, dstID uint8, raw []byte) {
+	if hdr == nil || dstID == 0 || len(raw) == 0 || len(raw) > 255 {
+		return
+	}
+	cp := append([]byte(nil), raw...)
+	if dstID > 14 {
+		hdr.Extension = true
+		hdr.ExtensionProfile = rtp.ExtensionProfileTwoByte
+	}
+	if err := hdr.SetExtension(dstID, cp); err != nil {
+		hdr.Extension = false
+		hdr.ExtensionProfile = 0
+		hdr.Extensions = nil
+	}
+}
+
+func sanitizeAndRemapHeaderExtensions(src *rtp.Header, dst *rtp.Header, kind webrtc.RTPCodecType, srcAudioExtID, srcVideoExtID, dstAudioExtID, dstVideoExtID uint8) {
+	dst.Extension = false
+	dst.ExtensionProfile = 0
+	dst.Extensions = nil
+	if src == nil {
+		return
+	}
+	switch kind {
+	case webrtc.RTPCodecTypeAudio:
+		if srcAudioExtID > 0 && dstAudioExtID > 0 {
+			if raw := src.GetExtension(srcAudioExtID); len(raw) > 0 {
+				setRemappedExtension(dst, dstAudioExtID, raw)
+			}
+		}
+	case webrtc.RTPCodecTypeVideo:
+		if srcVideoExtID > 0 && dstVideoExtID > 0 {
+			if raw := src.GetExtension(srcVideoExtID); len(raw) > 0 {
+				setRemappedExtension(dst, dstVideoExtID, raw)
+			}
+		}
+	}
+}
+
+// tgTrackBinding stores a bound Pion TrackLocalContext for a Telegram peer's outbound slot.
+type tgTrackBinding struct {
+	id                    string
+	ssrc                  uint32
+	defaultPT             uint8
+	ptByMime              map[string]uint8
+	audioLevelExtID       uint8
+	videoOrientationExtID uint8
+	writeStream           webrtc.TrackLocalWriter
+}
+
+// tgDynamicSSRCTrack implements webrtc.TrackLocal for Telegram tgcalls outbound slots so each
+// publisher is forwarded on an exclusive pre-allocated slot with its deterministic outbound SSRC
+// and pinned tgcalls payload type (Opus 111 / VP8 100 / VP9 102 / H264 104).
+type tgDynamicSSRCTrack struct {
+	mu       sync.RWMutex
+	id       string
+	streamID string
+	kind     webrtc.RTPCodecType
+	codec    webrtc.RTPCodecCapability
+	bindings []tgTrackBinding
+}
+
+func newTGDynamicSSRCTrack(codec webrtc.RTPCodecCapability, id, streamID string) *tgDynamicSSRCTrack {
+	kind := webrtc.RTPCodecTypeAudio
+	if strings.HasPrefix(strings.ToLower(codec.MimeType), "video/") {
+		kind = webrtc.RTPCodecTypeVideo
+	}
+	return &tgDynamicSSRCTrack{
+		id:       id,
+		streamID: streamID,
+		kind:     kind,
+		codec:    codec,
+	}
+}
+
+func (t *tgDynamicSSRCTrack) ID() string                       { return t.id }
+func (t *tgDynamicSSRCTrack) RID() string                      { return "" }
+func (t *tgDynamicSSRCTrack) StreamID() string                 { return t.streamID }
+func (t *tgDynamicSSRCTrack) Kind() webrtc.RTPCodecType        { return t.kind }
+func (t *tgDynamicSSRCTrack) Codec() webrtc.RTPCodecCapability { return t.codec }
+
+func (t *tgDynamicSSRCTrack) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
+	codecs := ctx.CodecParameters()
+	var matched webrtc.RTPCodecParameters
+	found := false
+	for _, cp := range codecs {
+		if strings.EqualFold(cp.MimeType, t.codec.MimeType) {
+			if t.codec.SDPFmtpLine == "" || strings.EqualFold(cp.SDPFmtpLine, t.codec.SDPFmtpLine) {
+				matched = cp
+				found = true
+				break
+			}
+			if !found {
+				matched = cp
+				found = true
+			}
+		}
+	}
+	if !found {
+		for _, cp := range codecs {
+			if strings.EqualFold(cp.MimeType, webrtc.MimeTypeRTX) {
+				continue
+			}
+			matched = cp
+			found = true
+			break
+		}
+	}
+	if !found {
+		return webrtc.RTPCodecParameters{}, webrtc.ErrUnsupportedCodec
+	}
+
+	ptByMime := make(map[string]uint8, len(codecs))
+	for _, cp := range codecs {
+		if strings.EqualFold(cp.MimeType, webrtc.MimeTypeRTX) {
+			continue
+		}
+		mk := strings.ToLower(cp.MimeType)
+		// Preserve the first registered preferred profile for each MIME (e.g. H264 42e01f PT 104 before 42001f PT 106).
+		if _, exists := ptByMime[mk]; !exists {
+			ptByMime[mk] = uint8(cp.PayloadType)
+		}
+	}
+
+	dstAudioExtID, dstVideoExtID := extractNegotiatedExtIDs(ctx.HeaderExtensions())
+
+	t.mu.Lock()
+	t.bindings = append(t.bindings, tgTrackBinding{
+		id:                    ctx.ID(),
+		ssrc:                  uint32(ctx.SSRC()),
+		defaultPT:             uint8(matched.PayloadType),
+		ptByMime:              ptByMime,
+		audioLevelExtID:       dstAudioExtID,
+		videoOrientationExtID: dstVideoExtID,
+		writeStream:           ctx.WriteStream(),
+	})
+	t.mu.Unlock()
+	return matched, nil
+}
+
+func (t *tgDynamicSSRCTrack) Unbind(ctx webrtc.TrackLocalContext) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i := range t.bindings {
+		if t.bindings[i].id == ctx.ID() {
+			t.bindings = append(t.bindings[:i], t.bindings[i+1:]...)
+			return nil
+		}
+	}
+	return nil
+}
+
+func (t *tgDynamicSSRCTrack) WriteRTPWithMeta(pkt *rtp.Packet, mimeType string, overrideSSRC uint32, srcAudioLevelExtID, srcVideoOrientExtID uint8) error {
+	if pkt == nil {
+		return nil
+	}
+	t.mu.RLock()
+	if len(t.bindings) == 0 {
+		t.mu.RUnlock()
+		return nil
+	}
+	bindings := append([]tgTrackBinding(nil), t.bindings...)
+	t.mu.RUnlock()
+
+	mimeKey := strings.ToLower(mimeType)
+	var firstErr error
+	for _, b := range bindings {
+		hdr := pkt.Header.Clone()
+		sanitizeAndRemapHeaderExtensions(&pkt.Header, &hdr, t.kind, srcAudioLevelExtID, srcVideoOrientExtID, b.audioLevelExtID, b.videoOrientationExtID)
+		if pt, ok := b.ptByMime[mimeKey]; ok && pt != 0 {
+			hdr.PayloadType = pt
+		} else {
+			hdr.PayloadType = b.defaultPT
+		}
+		if overrideSSRC != 0 {
+			hdr.SSRC = overrideSSRC
+		} else {
+			hdr.SSRC = b.ssrc
+		}
+		if pkt.PaddingSize != 0 && hdr.PaddingSize == 0 {
+			hdr.PaddingSize = pkt.PaddingSize
+		}
+		if _, err := b.writeStream.WriteRTP(&hdr, pkt.Payload); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// sdpRTPTrack wraps Pion's TrackLocalStaticRTP to capture negotiated RTP header extension IDs
+// per PeerConnection on Bind, stripping raw sender extensions and remapping only audio-level
+// (for audio) or video-orientation (for video) to the receiver's negotiated extension IDs.
+type sdpRTPTrack struct {
+	*webrtc.TrackLocalStaticRTP
+	mu                    sync.RWMutex
+	audioLevelExtID       uint8
+	videoOrientationExtID uint8
+}
+
+func newSDPRTPTrack(codec webrtc.RTPCodecCapability, id, streamID string) (*sdpRTPTrack, error) {
+	base, err := webrtc.NewTrackLocalStaticRTP(codec, id, streamID)
+	if err != nil {
+		return nil, err
+	}
+	return &sdpRTPTrack{TrackLocalStaticRTP: base}, nil
+}
+
+func (t *sdpRTPTrack) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
+	cp, err := t.TrackLocalStaticRTP.Bind(ctx)
+	if err != nil {
+		return cp, err
+	}
+	dstAudioExtID, dstVideoExtID := extractNegotiatedExtIDs(ctx.HeaderExtensions())
+	t.mu.Lock()
+	t.audioLevelExtID = dstAudioExtID
+	t.videoOrientationExtID = dstVideoExtID
+	t.mu.Unlock()
+	return cp, nil
+}
+
+func (t *sdpRTPTrack) WriteRTPWithExt(pkt *rtp.Packet, srcAudioLevelExtID, srcVideoOrientExtID uint8) error {
+	if pkt == nil {
+		return nil
+	}
+	t.mu.RLock()
+	dstAudioExtID := t.audioLevelExtID
+	dstVideoExtID := t.videoOrientationExtID
+	t.mu.RUnlock()
+
+	out := pkt.Clone()
+	sanitizeAndRemapHeaderExtensions(&pkt.Header, &out.Header, t.Kind(), srcAudioLevelExtID, srcVideoOrientExtID, dstAudioExtID, dstVideoExtID)
+	return t.TrackLocalStaticRTP.WriteRTP(out)
 }
 
 type subSlot struct {
 	mu           sync.Mutex
 	subscriberID string
-	track        *webrtc.TrackLocalStaticRTP
+	staticTrack  *sdpRTPTrack        // WebRTC SDP peer outbound track (browser/standard SDP)
+	tgTrack      *tgDynamicSSRCTrack // Telegram tgcalls outbound slot (deterministic SSRC + pinned PT)
 	sender       *webrtc.RTPSender
 	kind         webrtc.RTPCodecType
 	isStandby    bool
 	boundPubKey  string
-	sharedTG     bool
-	lastPubKey   string
-	nextSeq      uint16
-	lastTS       uint32
-	initialized  bool
+	boundPub     *publishedTrack
+	outboundSSRC uint32
+	codecMime    string
 }
 
-func (s *subSlot) writeRTP(pubKey string, pkt *rtp.Packet) {
-	if s == nil || s.track == nil || pkt == nil {
+func (s *subSlot) writeRTP(pub *publishedTrack, pkt *rtp.Packet) {
+	if s == nil || pub == nil || pkt == nil {
 		return
 	}
-	out := pkt.Clone()
-
 	s.mu.Lock()
-	if s.sharedTG {
-		if !s.initialized {
-			s.initialized = true
-			s.lastPubKey = pubKey
-			s.nextSeq = out.Header.SequenceNumber + 1
-			s.lastTS = out.Header.Timestamp
-		} else if s.lastPubKey != pubKey {
-			// Smooth sequence & timestamp continuity when multiplexing speakers into one tgcalls audio m-line.
-			s.lastPubKey = pubKey
-			out.Header.SequenceNumber = s.nextSeq
-			s.nextSeq++
-			s.lastTS += 960 // 20ms @ 48kHz Opus frame step
-			out.Header.Timestamp = s.lastTS
-		} else {
-			out.Header.SequenceNumber = s.nextSeq
-			s.nextSeq++
-			s.lastTS = out.Header.Timestamp
-		}
+	if s.boundPub != pub || s.boundPubKey == "" || s.boundPubKey != pub.key {
+		s.mu.Unlock()
+		return
 	}
+	tgTr := s.tgTrack
+	stTr := s.staticTrack
+	ssrc := s.outboundSSRC
+	mime := s.codecMime
 	s.mu.Unlock()
 
-	_ = s.track.WriteRTP(out)
+	if tgTr != nil {
+		if ssrc == 0 {
+			ssrc = pub.outboundSSRC
+		}
+		if mime == "" {
+			mime = pub.codec.MimeType
+		}
+		_ = tgTr.WriteRTPWithMeta(pkt, mime, ssrc, pub.audioLevelExtID, pub.videoOrientationExtID)
+		return
+	}
+	if stTr != nil {
+		_ = stTr.WriteRTPWithExt(pkt, pub.audioLevelExtID, pub.videoOrientationExtID)
+	}
 }
 
 // NewEngine initializes the Pion WebRTC v4 MediaEngine, single-port UDP/TCP ICE-Lite muxes,
@@ -355,14 +639,18 @@ func newSFUMediaEngine() (*webrtc.MediaEngine, error) {
 		{Type: "nack", Parameter: "pli"},
 	}
 
-	// VP8 (PT 96) + RTX (PT 97).
+	// Official tgcalls pinned video PT table (P0-SFU-1):
+	//   100 VP8/90000   + 101 rtx (apt=100)
+	//   102 VP9/90000   + 103 rtx (apt=102)
+	//   104 H264 42e01f + 105 rtx (apt=104)
+	//   106 H264 42001f + 107 rtx (apt=106) (Safari/mobile fallback)
 	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
 			MimeType:     webrtc.MimeTypeVP8,
 			ClockRate:    90000,
 			RTCPFeedback: videoFeedback,
 		},
-		PayloadType: 96,
+		PayloadType: 100,
 	}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, err
 	}
@@ -370,19 +658,18 @@ func newSFUMediaEngine() (*webrtc.MediaEngine, error) {
 		RTPCodecCapability: webrtc.RTPCodecCapability{
 			MimeType:    webrtc.MimeTypeRTX,
 			ClockRate:   90000,
-			SDPFmtpLine: "apt=96",
+			SDPFmtpLine: "apt=100",
 		},
-		PayloadType: 97,
+		PayloadType: 101,
 	}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, err
 	}
 
-	// H264 Constrained Baseline (PT 102) + RTX (PT 103).
 	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
-			MimeType:     webrtc.MimeTypeH264,
+			MimeType:     webrtc.MimeTypeVP9,
 			ClockRate:    90000,
-			SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+			SDPFmtpLine:  "profile-id=0",
 			RTCPFeedback: videoFeedback,
 		},
 		PayloadType: 102,
@@ -400,12 +687,11 @@ func newSFUMediaEngine() (*webrtc.MediaEngine, error) {
 		return nil, err
 	}
 
-	// H264 Baseline 42001f (PT 104) + RTX (PT 105) for mobile/Safari fallback.
 	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
 			MimeType:     webrtc.MimeTypeH264,
 			ClockRate:    90000,
-			SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+			SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
 			RTCPFeedback: videoFeedback,
 		},
 		PayloadType: 104,
@@ -419,6 +705,28 @@ func newSFUMediaEngine() (*webrtc.MediaEngine, error) {
 			SDPFmtpLine: "apt=104",
 		},
 		PayloadType: 105,
+	}, webrtc.RTPCodecTypeVideo); err != nil {
+		return nil, err
+	}
+
+	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:     webrtc.MimeTypeH264,
+			ClockRate:    90000,
+			SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+			RTCPFeedback: videoFeedback,
+		},
+		PayloadType: 106,
+	}, webrtc.RTPCodecTypeVideo); err != nil {
+		return nil, err
+	}
+	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeRTX,
+			ClockRate:   90000,
+			SDPFmtpLine: "apt=106",
+		},
+		PayloadType: 107,
 	}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, err
 	}
@@ -825,6 +1133,75 @@ func (r *room) snapshot() RoomState {
 	}
 }
 
+func cloneSSRCGroups(src []TGSSRCGroup) []TGSSRCGroup {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]TGSSRCGroup, 0, len(src))
+	for _, g := range src {
+		out = append(out, TGSSRCGroup{
+			Semantics: g.Semantics,
+			Sources:   append([]uint32(nil), g.Sources...),
+		})
+	}
+	return out
+}
+
+func deterministicRoomSSRC(roomID, peerID, tag string, salt uint32) uint32 {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("fdb-sfu-ssrc|%s|%s|%s|%d", roomID, peerID, tag, salt)))
+	v := binary.BigEndian.Uint32(sum[:4]) & 0x7fffffff
+	if v == 0 {
+		v = 1001
+	}
+	return v
+}
+
+func (r *room) allocateUniqueSSRCLocked(preferred uint32, excludePeerID, peerID, tag string, extraForbidden ...uint32) uint32 {
+	inUse := func(candidate uint32) bool {
+		if candidate == 0 {
+			return true
+		}
+		for _, f := range extraForbidden {
+			if f != 0 && candidate == f {
+				return true
+			}
+		}
+		for id, other := range r.peers {
+			if id == excludePeerID {
+				continue
+			}
+			other.mu.Lock()
+			conflict := other.outboundAudioSSRC == candidate ||
+				other.audioSSRC == candidate ||
+				containsSSRC(other.videoSSRCs, candidate) ||
+				containsSSRC(other.presentationSSRCs, candidate)
+			if !conflict {
+				for _, pub := range other.published {
+					if pub != nil && pub.outboundSSRC == candidate {
+						conflict = true
+						break
+					}
+				}
+			}
+			other.mu.Unlock()
+			if conflict {
+				return true
+			}
+		}
+		return false
+	}
+	if preferred != 0 && !inUse(preferred) {
+		return preferred
+	}
+	for salt := uint32(0); salt < 1024; salt++ {
+		cand := deterministicRoomSSRC(r.id, peerID, tag, salt)
+		if !inUse(cand) {
+			return cand
+		}
+	}
+	return deterministicRoomSSRC(r.id, peerID, tag, 9999)
+}
+
 func (p *peer) snapshot() ParticipantState {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -843,23 +1220,26 @@ func (p *peer) snapshot() ParticipantState {
 	}
 
 	return ParticipantState{
-		PeerID:             p.id,
-		UserID:             p.userID,
-		Mode:               p.mode,
-		Muted:              p.muted.Load(),
-		HasVideo:           p.hasVideo,
-		HasPresentation:    p.hasPresentation,
-		Speaking:           p.speaking.Load(),
-		AudioLevel:         uint8(p.audioLevel.Load()),
-		AudioSSRC:          p.audioSSRC,
-		VideoSSRCs:         videoSSRCs,
-		PresentationSSRCs:  presSSRCs,
-		AudioPackets:       p.audioPackets.Load(),
-		VideoPackets:       p.videoPackets.Load(),
-		NeedsRenegotiation: p.needsRenegotiation,
-		ConnectionState:    connState,
-		JoinedAtUnix:       p.joinedAt.Unix(),
-		LastActiveUnix:     p.lastActiveUnix.Load(),
+		PeerID:                 p.id,
+		UserID:                 p.userID,
+		Mode:                   p.mode,
+		Muted:                  p.muted.Load(),
+		HasVideo:               p.hasVideo,
+		HasPresentation:        p.hasPresentation,
+		Speaking:               p.speaking.Load(),
+		AudioLevel:             uint8(p.audioLevel.Load()),
+		AudioSSRC:              p.audioSSRC,
+		OutboundAudioSSRC:      p.outboundAudioSSRC,
+		VideoSSRCs:             videoSSRCs,
+		VideoSSRCGroups:        cloneSSRCGroups(p.videoSSRCGroups),
+		PresentationSSRCs:      presSSRCs,
+		PresentationSSRCGroups: cloneSSRCGroups(p.presentationSSRCGroups),
+		AudioPackets:           p.audioPackets.Load(),
+		VideoPackets:           p.videoPackets.Load(),
+		NeedsRenegotiation:     p.needsRenegotiation,
+		ConnectionState:        connState,
+		JoinedAtUnix:           p.joinedAt.Unix(),
+		LastActiveUnix:         p.lastActiveUnix.Load(),
 	}
 }
 
@@ -873,32 +1253,38 @@ func (e *Engine) JoinTelegramPeer(ctx context.Context, roomID string, req JoinTe
 		}
 	}
 
+	videoSSRCGroups := extractVideoSSRCGroups(payload)
 	videoSSRCs := extractVideoSSRCs(payload)
 	audioSSRC := extractAudioSSRC(payload)
-	wantsVideo := req.HasVideo || len(videoSSRCs) > 0 || len(collectPayloadSSRCGroups(payload)) > 0 || payload.Video != nil
+	// P0-SFU-4: offerIncludeVideo controls SDP m=video negotiation ONLY (including pre-allocated
+	// simulcast ssrc-groups on voice-only iOS joins); maxVideo quota counts ONLY active video (req.HasVideo).
+	offerIncludeVideo := req.OfferIncludeVideo || req.HasVideo || len(videoSSRCs) > 0 || len(collectPayloadSSRCGroups(payload)) > 0 || payload.Video != nil
 
 	offerSDP, err := TelegramJoinPayloadToOfferSDP(payload, TelegramSDPOptions{
-		IncludeVideo: wantsVideo,
+		IncludeVideo: offerIncludeVideo,
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	answerSDP, p, roomSnap, err := e.joinPeerWithOffer(ctx, roomID, joinOfferParams{
-		peerID:     req.PeerID,
-		userID:     req.UserID,
-		mode:       PeerModeTelegram,
-		muted:      req.Muted,
-		hasVideo:   wantsVideo,
-		offerSDP:   offerSDP,
-		audioSSRC:  audioSSRC,
-		videoSSRCs: videoSSRCs,
+		peerID:               req.PeerID,
+		userID:               req.UserID,
+		mode:                 PeerModeTelegram,
+		muted:                req.Muted,
+		hasVideo:             req.HasVideo,
+		disallowVideo:        req.DisallowVideo,
+		disallowPresentation: req.DisallowPresentation,
+		offerSDP:             offerSDP,
+		audioSSRC:            audioSSRC,
+		videoSSRCs:           videoSSRCs,
+		videoSSRCGroups:      videoSSRCGroups,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	tgResp, err := AnswerSDPToTelegramJoinResponse(answerSDP, e.cfg.PublicIP, e.udpPort, e.tcpPort)
+	tgResp, err := AnswerSDPToTelegramJoinResponse(answerSDP, e.cfg.PublicIP, e.udpPort, e.tcpPort, "v_"+p.id)
 	if err != nil {
 		_, _ = e.LeavePeer(roomID, p.id)
 		return nil, err
@@ -935,20 +1321,59 @@ func (e *Engine) JoinSDPPeer(ctx context.Context, roomID string, req JoinSDPPeer
 	}
 
 	wantsVideo := req.HasVideo
-	if !wantsVideo && !req.HasPresentation && summary.hasSendVideo {
-		wantsVideo = true
+
+	var videoSSRCs []uint32
+	var videoGroups []TGSSRCGroup
+	var presSSRCs []uint32
+	var presGroups []TGSSRCGroup
+
+	switch {
+	case wantsVideo && req.HasPresentation:
+		if len(summary.camVideoSSRCs) > 0 {
+			videoSSRCs = append([]uint32(nil), summary.camVideoSSRCs...)
+		} else if len(summary.videoSSRCs) > 0 {
+			videoSSRCs = []uint32{summary.videoSSRCs[0]}
+		}
+		if len(summary.presVideoSSRCs) > 0 {
+			for _, u := range summary.presVideoSSRCs {
+				if !containsSSRC(videoSSRCs, u) {
+					presSSRCs = appendUniqueSSRC(presSSRCs, u)
+				}
+			}
+		} else {
+			for _, u := range summary.videoSSRCs {
+				if !containsSSRC(videoSSRCs, u) {
+					presSSRCs = appendUniqueSSRC(presSSRCs, u)
+				}
+			}
+		}
+	case wantsVideo:
+		videoSSRCs = append([]uint32(nil), summary.videoSSRCs...)
+	case req.HasPresentation:
+		presSSRCs = append([]uint32(nil), summary.videoSSRCs...)
+	}
+	if len(videoSSRCs) > 0 {
+		videoGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: append([]uint32(nil), videoSSRCs...)}}
+	}
+	if len(presSSRCs) > 0 {
+		presGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: append([]uint32(nil), presSSRCs...)}}
 	}
 
 	answerSDP, p, roomSnap, err := e.joinPeerWithOffer(ctx, roomID, joinOfferParams{
-		peerID:          req.PeerID,
-		userID:          req.UserID,
-		mode:            PeerModeSDP,
-		muted:           req.Muted,
-		hasVideo:        wantsVideo,
-		hasPresentation: req.HasPresentation,
-		offerSDP:        req.SDP,
-		audioSSRC:       summary.audioSSRC,
-		videoSSRCs:      summary.videoSSRCs,
+		peerID:                 req.PeerID,
+		userID:                 req.UserID,
+		mode:                   PeerModeSDP,
+		muted:                  req.Muted,
+		hasVideo:               wantsVideo,
+		hasPresentation:        req.HasPresentation,
+		disallowVideo:          req.DisallowVideo,
+		disallowPresentation:   req.DisallowPresentation,
+		offerSDP:               req.SDP,
+		audioSSRC:              summary.audioSSRC,
+		videoSSRCs:             videoSSRCs,
+		videoSSRCGroups:        videoGroups,
+		presentationSSRCs:      presSSRCs,
+		presentationSSRCGroups: presGroups,
 	})
 	if err != nil {
 		return nil, err
@@ -967,15 +1392,20 @@ func (e *Engine) JoinSDPPeer(ctx context.Context, roomID string, req JoinSDPPeer
 }
 
 type joinOfferParams struct {
-	peerID          string
-	userID          string
-	mode            PeerMode
-	muted           bool
-	hasVideo        bool
-	hasPresentation bool
-	offerSDP        string
-	audioSSRC       uint32
-	videoSSRCs      []uint32
+	peerID                 string
+	userID                 string
+	mode                   PeerMode
+	muted                  bool
+	hasVideo               bool
+	hasPresentation        bool
+	disallowVideo          bool
+	disallowPresentation   bool
+	offerSDP               string
+	audioSSRC              uint32
+	videoSSRCs             []uint32
+	videoSSRCGroups        []TGSSRCGroup
+	presentationSSRCs      []uint32
+	presentationSSRCGroups []TGSSRCGroup
 }
 
 func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params joinOfferParams) (string, *peer, RoomState, error) {
@@ -993,6 +1423,17 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 		return "", nil, RoomState{}, err
 	}
 
+	if params.disallowVideo {
+		params.hasVideo = false
+		params.videoSSRCs = nil
+		params.videoSSRCGroups = nil
+	}
+	if params.disallowPresentation {
+		params.hasPresentation = false
+		params.presentationSSRCs = nil
+		params.presentationSSRCGroups = nil
+	}
+
 	requestedVideoSlots := 0
 	if params.hasVideo {
 		requestedVideoSlots++
@@ -1003,20 +1444,25 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 
 	// Atomically enforce room voice/video quotas and reserve the peer slot under room.mu.
 	newPeer := &peer{
-		id:              peerID,
-		userID:          strings.TrimSpace(params.userID),
-		roomID:          r.id,
-		mode:            params.mode,
-		joinedAt:        time.Now(),
-		hasVideo:        params.hasVideo,
-		hasPresentation: params.hasPresentation,
-		audioSSRC:       params.audioSSRC,
-		videoSSRCs:      append([]uint32(nil), params.videoSSRCs...),
-		connectionState: webrtc.PeerConnectionStateNew.String(),
-		published:       make(map[string]*publishedTrack),
-		subs:            make(map[string]*subSlot),
+		id:                     peerID,
+		userID:                 strings.TrimSpace(params.userID),
+		roomID:                 r.id,
+		mode:                   params.mode,
+		joinedAt:               time.Now(),
+		hasVideo:               params.hasVideo,
+		hasPresentation:        params.hasPresentation,
+		audioSSRC:              params.audioSSRC,
+		videoSSRCs:             append([]uint32(nil), params.videoSSRCs...),
+		videoSSRCGroups:        cloneSSRCGroups(params.videoSSRCGroups),
+		presentationSSRCs:      append([]uint32(nil), params.presentationSSRCs...),
+		presentationSSRCGroups: cloneSSRCGroups(params.presentationSSRCGroups),
+		connectionState:        webrtc.PeerConnectionStateNew.String(),
+		published:              make(map[string]*publishedTrack),
+		subs:                   make(map[string]*subSlot),
 	}
 	newPeer.muted.Store(params.muted)
+	newPeer.disallowVideo.Store(params.disallowVideo)
+	newPeer.disallowPresentation.Store(params.disallowPresentation)
 
 	var oldPeer *peer
 	var existingPubs []*publishedTrack
@@ -1050,6 +1496,24 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 		oldPeer = prev
 		e.detachPeerLocked(r, oldPeer)
 	}
+	// Assign deterministic, room-unique outbound SSRCs (guaranteed distinct from audio SSRC).
+	newPeer.outboundAudioSSRC = r.allocateUniqueSSRCLocked(params.audioSSRC, peerID, peerID, "aud")
+	if newPeer.audioSSRC == 0 {
+		newPeer.audioSSRC = newPeer.outboundAudioSSRC
+	}
+	if params.hasVideo && len(newPeer.videoSSRCs) == 0 {
+		forbidden := append([]uint32{newPeer.audioSSRC, newPeer.outboundAudioSSRC}, newPeer.presentationSSRCs...)
+		vssrc := r.allocateUniqueSSRCLocked(0, peerID, peerID, "cam", forbidden...)
+		newPeer.videoSSRCs = []uint32{vssrc}
+		newPeer.videoSSRCGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: []uint32{vssrc}}}
+	}
+	if params.hasPresentation && len(newPeer.presentationSSRCs) == 0 {
+		forbidden := append([]uint32{newPeer.audioSSRC, newPeer.outboundAudioSSRC}, newPeer.videoSSRCs...)
+		pssrc := r.allocateUniqueSSRCLocked(0, peerID, peerID, "scr", forbidden...)
+		newPeer.presentationSSRCs = []uint32{pssrc}
+		newPeer.presentationSSRCGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: []uint32{pssrc}}}
+	}
+
 	// Snapshot already-published tracks from other peers before adding newPeer.
 	for otherID, other := range r.peers {
 		if otherID == peerID {
@@ -1090,45 +1554,98 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 	var videoPubsForPLI []*publishedTrack
 	attachedAudio := 0
 	attachedVideo := 0
+	isTGPeer := params.mode == PeerModeTelegram
 
 	for _, pub := range existingPubs {
 		switch pub.kind {
 		case webrtc.RTPCodecTypeAudio:
 			if attachedAudio < summary.audioRecvSlots {
-				slot, err := e.createAndAddTrack(pc, newPeer.id, pub.codec, pub.publisherID, pub.key, false)
+				var slot *subSlot
+				var err error
+				if isTGPeer {
+					slot, err = e.createAndAddTelegramTrack(pc, newPeer.id, pub.codec, "tg-out-audio", fmt.Sprintf("tg-audio-%d", attachedAudio), true)
+				} else {
+					streamID := formatWebTrackStreamID(pub.publisherUID(), pub.kind, pub.isPresentation)
+					trackID := formatWebTrackID(pub.publisherUID(), pub.kind, pub.isPresentation, pub.outboundSSRC)
+					slot, err = e.createAndAddTrack(pc, newPeer.id, pub.codec, streamID, trackID, false)
+				}
 				if err != nil {
 					return "", nil, RoomState{}, fmt.Errorf("attach existing audio track: %w", err)
 				}
 				slot.boundPubKey = pub.key
+				slot.boundPub = pub
+				slot.outboundSSRC = pub.outboundSSRC
+				slot.codecMime = pub.codec.MimeType
 				newPeer.mu.Lock()
-				newPeer.subs[pub.key] = slot
+				if pub.addSubscriber(newPeer.id, slot) {
+					newPeer.subs[pub.key] = slot
+					if isTGPeer {
+						newPeer.standbyAudio = append(newPeer.standbyAudio, slot)
+					}
+					attachedAudio++
+				} else {
+					slot.mu.Lock()
+					slot.boundPubKey = ""
+					slot.boundPub = nil
+					slot.outboundSSRC = 0
+					slot.codecMime = ""
+					slot.mu.Unlock()
+					if isTGPeer {
+						newPeer.standbyAudio = append(newPeer.standbyAudio, slot)
+						attachedAudio++
+					}
+				}
 				newPeer.mu.Unlock()
-				pub.addSubscriber(newPeer.id, slot)
-				attachedAudio++
 			} else {
 				overflowPubs = append(overflowPubs, pub)
 			}
 		case webrtc.RTPCodecTypeVideo:
 			if attachedVideo < summary.videoRecvSlots {
-				slot, err := e.createAndAddTrack(pc, newPeer.id, pub.codec, pub.publisherID, pub.key, false)
+				var slot *subSlot
+				var err error
+				if isTGPeer {
+					slot, err = e.createAndAddTelegramTrack(pc, newPeer.id, pub.codec, "tg-out-video", fmt.Sprintf("tg-video-%d", attachedVideo), true)
+				} else {
+					streamID := formatWebTrackStreamID(pub.publisherUID(), pub.kind, pub.isPresentation)
+					trackID := formatWebTrackID(pub.publisherUID(), pub.kind, pub.isPresentation, pub.outboundSSRC)
+					slot, err = e.createAndAddTrack(pc, newPeer.id, pub.codec, streamID, trackID, false)
+				}
 				if err != nil {
 					return "", nil, RoomState{}, fmt.Errorf("attach existing video track: %w", err)
 				}
 				slot.boundPubKey = pub.key
+				slot.boundPub = pub
+				slot.outboundSSRC = pub.outboundSSRC
+				slot.codecMime = pub.codec.MimeType
 				newPeer.mu.Lock()
-				newPeer.subs[pub.key] = slot
+				if pub.addSubscriber(newPeer.id, slot) {
+					newPeer.subs[pub.key] = slot
+					if isTGPeer {
+						newPeer.standbyVideo = append(newPeer.standbyVideo, slot)
+					}
+					videoPubsForPLI = append(videoPubsForPLI, pub)
+					attachedVideo++
+				} else {
+					slot.mu.Lock()
+					slot.boundPubKey = ""
+					slot.boundPub = nil
+					slot.outboundSSRC = 0
+					slot.codecMime = ""
+					slot.mu.Unlock()
+					if isTGPeer {
+						newPeer.standbyVideo = append(newPeer.standbyVideo, slot)
+						attachedVideo++
+					}
+				}
 				newPeer.mu.Unlock()
-				pub.addSubscriber(newPeer.id, slot)
-				videoPubsForPLI = append(videoPubsForPLI, pub)
-				attachedVideo++
 			} else {
 				overflowPubs = append(overflowPubs, pub)
 			}
 		}
 	}
 
-	// Pre-allocate standby audio/video tracks for any remaining Offer receive m-lines so that
-	// when another peer starts sending RTP shortly after, packets flow immediately with zero renegotiation.
+	// Pre-allocate standby audio/video tracks for all remaining Offer receive m-lines so that
+	// concurrent speakers and video/presentation streams flow immediately on independent slots with zero renegotiation.
 	for attachedAudio < summary.audioRecvSlots {
 		opusCap := webrtc.RTPCodecCapability{
 			MimeType:    webrtc.MimeTypeOpus,
@@ -1136,7 +1653,13 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 			Channels:    2,
 			SDPFmtpLine: "minptime=10;useinbandfec=1",
 		}
-		slot, err := e.createAndAddTrack(pc, newPeer.id, opusCap, "room-"+r.id, fmt.Sprintf("standby-audio-%d", attachedAudio), true)
+		var slot *subSlot
+		var err error
+		if isTGPeer {
+			slot, err = e.createAndAddTelegramTrack(pc, newPeer.id, opusCap, "room-"+r.id, fmt.Sprintf("standby-audio-%d", attachedAudio), true)
+		} else {
+			slot, err = e.createAndAddTrack(pc, newPeer.id, opusCap, "room-"+r.id, fmt.Sprintf("standby-audio-%d", attachedAudio), true)
+		}
 		if err != nil {
 			return "", nil, RoomState{}, fmt.Errorf("attach standby audio track: %w", err)
 		}
@@ -1146,7 +1669,13 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 		attachedAudio++
 	}
 	for attachedVideo < summary.videoRecvSlots && summary.preferredVideoCodec.MimeType != "" {
-		slot, err := e.createAndAddTrack(pc, newPeer.id, summary.preferredVideoCodec, "room-"+r.id, fmt.Sprintf("standby-video-%d", attachedVideo), true)
+		var slot *subSlot
+		var err error
+		if isTGPeer {
+			slot, err = e.createAndAddTelegramTrack(pc, newPeer.id, summary.preferredVideoCodec, "room-"+r.id, fmt.Sprintf("standby-video-%d", attachedVideo), true)
+		} else {
+			slot, err = e.createAndAddTrack(pc, newPeer.id, summary.preferredVideoCodec, "room-"+r.id, fmt.Sprintf("standby-video-%d", attachedVideo), true)
+		}
 		if err != nil {
 			return "", nil, RoomState{}, fmt.Errorf("attach standby video track: %w", err)
 		}
@@ -1220,6 +1749,122 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 	return answerSDP, newPeer, r.snapshot(), nil
 }
 
+// upgradeBoundSDPStandbySlots replaces any bound opaque standby ("room-...") tracks on a
+// PeerModeSDP subscriber with properly labeled `fdb-u-<uid>-{aud,cam,scr}` tracks before
+// SDP offer/answer generation so early-joining Web A peers obtain exact deterministic stream IDs.
+func (e *Engine) upgradeBoundSDPStandbySlots(p *peer, pc *webrtc.PeerConnection) (int, []*publishedTrack) {
+	if p == nil || pc == nil {
+		return 0, nil
+	}
+	type upgradeItem struct {
+		oldSlot *subSlot
+		pub     *publishedTrack
+	}
+
+	p.mu.Lock()
+	if p.closed || p.mode != PeerModeSDP || p.pc != pc {
+		p.mu.Unlock()
+		return 0, nil
+	}
+	var items []upgradeItem
+	collect := func(list []*subSlot) {
+		for _, slot := range list {
+			slot.mu.Lock()
+			if slot.isStandby && slot.boundPub != nil && slot.boundPubKey != "" {
+				items = append(items, upgradeItem{oldSlot: slot, pub: slot.boundPub})
+			}
+			slot.mu.Unlock()
+		}
+	}
+	collect(p.standbyAudio)
+	collect(p.standbyVideo)
+	p.mu.Unlock()
+
+	if len(items) == 0 {
+		return 0, nil
+	}
+
+	removeSlotFromSlice := func(list []*subSlot, target *subSlot) []*subSlot {
+		for i, s := range list {
+			if s == target {
+				return append(list[:i], list[i+1:]...)
+			}
+		}
+		return list
+	}
+
+	upgraded := 0
+	var videoPubs []*publishedTrack
+	for _, it := range items {
+		streamID := formatWebTrackStreamID(it.pub.publisherUID(), it.pub.kind, it.pub.isPresentation)
+		trackID := formatWebTrackID(it.pub.publisherUID(), it.pub.kind, it.pub.isPresentation, it.pub.outboundSSRC)
+		newSlot, err := e.createAndAddTrack(pc, p.id, it.pub.codec, streamID, trackID, false)
+		if err != nil {
+			continue
+		}
+		newSlot.boundPubKey = it.pub.key
+		newSlot.boundPub = it.pub
+		newSlot.outboundSSRC = it.pub.outboundSSRC
+		newSlot.codecMime = it.pub.codec.MimeType
+
+		var oldSender *webrtc.RTPSender
+		var abortNewSender *webrtc.RTPSender
+
+		p.mu.Lock()
+		if p.closed || p.pc != pc {
+			abortNewSender = newSlot.sender
+			p.mu.Unlock()
+			_ = pc.RemoveTrack(abortNewSender)
+			continue
+		}
+		it.oldSlot.mu.Lock()
+		stillBound := it.oldSlot.boundPub == it.pub && it.oldSlot.boundPubKey == it.pub.key
+		if stillBound {
+			it.oldSlot.boundPub = nil
+			it.oldSlot.boundPubKey = ""
+			it.oldSlot.outboundSSRC = 0
+			it.oldSlot.codecMime = ""
+			oldSender = it.oldSlot.sender
+		}
+		it.oldSlot.mu.Unlock()
+
+		if !stillBound {
+			abortNewSender = newSlot.sender
+			p.mu.Unlock()
+			_ = pc.RemoveTrack(abortNewSender)
+			continue
+		}
+
+		if it.oldSlot.kind == webrtc.RTPCodecTypeAudio {
+			p.standbyAudio = removeSlotFromSlice(p.standbyAudio, it.oldSlot)
+		} else {
+			p.standbyVideo = removeSlotFromSlice(p.standbyVideo, it.oldSlot)
+		}
+
+		if !it.pub.addSubscriber(p.id, newSlot) {
+			delete(p.subs, it.pub.key)
+			abortNewSender = newSlot.sender
+			p.mu.Unlock()
+			if oldSender != nil {
+				_ = pc.RemoveTrack(oldSender)
+			}
+			_ = pc.RemoveTrack(abortNewSender)
+			continue
+		}
+		p.subs[it.pub.key] = newSlot
+		p.mu.Unlock()
+
+		if oldSender != nil {
+			_ = pc.RemoveTrack(oldSender)
+		}
+		upgraded++
+		if it.pub.kind == webrtc.RTPCodecTypeVideo {
+			videoPubs = append(videoPubs, it.pub)
+		}
+	}
+	return upgraded, videoPubs
+}
+
 // RenegotiateSDPPeer handles Unified Plan renegotiation for Web/SDP peers:
 //   - Type=="offer" (default when SDP!=""): accepts client Offer and returns Answer.
 //   - Type=="request_offer" (or SDP==""): creates a server Offer containing all current room tracks.
@@ -1230,57 +1875,6 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 	if peerID == "" {
 		return nil, wrapSFUError(ErrInvalidPayload, "peer_id is required")
 	}
-	r, err := e.lookupRoom(roomID)
-	if err != nil {
-		return nil, err
-	}
-
-	r.mu.Lock()
-	p, ok := r.peers[peerID]
-	if !ok {
-		r.mu.Unlock()
-		return nil, wrapSFUError(ErrPeerNotFound, "peer %q not found in room %q", peerID, roomID)
-	}
-	if req.HasVideo != nil || req.HasPresentation != nil {
-		p.mu.Lock()
-		nextVideo := p.hasVideo
-		nextPres := p.hasPresentation
-		if req.HasVideo != nil {
-			nextVideo = *req.HasVideo
-		}
-		if req.HasPresentation != nil {
-			nextPres = *req.HasPresentation
-		}
-		needed := 0
-		if nextVideo {
-			needed++
-		}
-		if nextPres {
-			needed++
-		}
-		p.mu.Unlock()
-
-		if needed > 0 && r.countVideoStreamsLocked(peerID)+needed > r.maxVideo {
-			r.mu.Unlock()
-			return nil, wrapSFUError(
-				ErrVideoLimitExceeded,
-				"room %q reached max concurrent video/presentation publishers (%d)",
-				r.id, r.maxVideo,
-			)
-		}
-		p.mu.Lock()
-		p.hasVideo = nextVideo
-		p.hasPresentation = nextPres
-		p.mu.Unlock()
-	}
-	p.mu.Lock()
-	pc := p.pc
-	p.mu.Unlock()
-	r.mu.Unlock()
-
-	if pc == nil {
-		return nil, wrapSFUError(ErrPeerNotFound, "peer %q has no active PeerConnection", peerID)
-	}
 
 	reqType := strings.ToLower(strings.TrimSpace(req.Type))
 	if reqType == "" {
@@ -1290,6 +1884,376 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 			reqType = "offer"
 		}
 	}
+	switch reqType {
+	case "request_offer":
+	case "answer":
+		if strings.TrimSpace(req.SDP) == "" {
+			return nil, wrapSFUError(ErrInvalidPayload, "answer sdp is required")
+		}
+	case "offer":
+		if strings.TrimSpace(req.SDP) == "" {
+			return nil, wrapSFUError(ErrInvalidPayload, "offer sdp is required")
+		}
+	default:
+		return nil, wrapSFUError(ErrInvalidPayload, "unsupported renegotiation type %q", req.Type)
+	}
+
+	var offerSummary offerMediaSummary
+	var hasOfferSummary bool
+	if reqType == "offer" {
+		var sErr error
+		offerSummary, sErr = inspectOfferSDP(req.SDP)
+		if sErr != nil {
+			return nil, sErr
+		}
+		hasOfferSummary = true
+	}
+
+	r, err := e.lookupRoom(roomID)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		p                  *peer
+		pc                 *webrtc.PeerConnection
+		hasMediaUpdate     bool
+		myVideoGen         uint64
+		myPresGen          uint64
+		reservedVideo      bool
+		joinedVideoReserve bool
+		reservedPres       bool
+		joinedPresReserve  bool
+		prevVideo          bool
+		prevPres           bool
+		nextVideo          bool
+		nextPres           bool
+		prevVideoSSRCs     []uint32
+		prevVideoGroups    []TGSSRCGroup
+		prevPresSSRCs      []uint32
+		prevPresGroups     []TGSSRCGroup
+		nextVideoSSRCs     []uint32
+		nextVideoGroups    []TGSSRCGroup
+		nextPresSSRCs      []uint32
+		nextPresGroups     []TGSSRCGroup
+	)
+
+	var oldPresPC *webrtc.PeerConnection
+	var sendersToRemove []senderRemoval
+	cleanupDetached := func() {
+		for _, rem := range sendersToRemove {
+			_ = rem.pc.RemoveTrack(rem.sender)
+		}
+		if oldPresPC != nil {
+			_ = oldPresPC.Close()
+		}
+	}
+
+	r.mu.Lock()
+	var ok bool
+	p, ok = r.peers[peerID]
+	if !ok {
+		r.mu.Unlock()
+		return nil, wrapSFUError(ErrPeerNotFound, "peer %q not found in room %q", peerID, roomID)
+	}
+
+	var detachedPubs []*publishedTrack
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		r.mu.Unlock()
+		return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
+	}
+	if req.DisallowVideo != nil {
+		p.disallowVideo.Store(*req.DisallowVideo)
+		if *req.DisallowVideo {
+			p.hasVideo = false
+			p.videoSSRCs = nil
+			p.videoSSRCGroups = nil
+			p.pendingVideoReserves = 0
+			p.pendingVideoPrevSSRCs = nil
+			p.pendingVideoPrevGroups = nil
+			p.videoGen++
+			for key, pub := range p.published {
+				if pub.kind == webrtc.RTPCodecTypeVideo && !pub.isPresentation {
+					pub.detachedForDisallow.Store(true)
+					detachedPubs = append(detachedPubs, pub)
+					delete(p.published, key)
+				}
+			}
+		}
+	}
+	if req.DisallowPresentation != nil {
+		p.disallowPresentation.Store(*req.DisallowPresentation)
+		if *req.DisallowPresentation {
+			p.hasPresentation = false
+			p.presentationSSRCs = nil
+			p.presentationSSRCGroups = nil
+			p.pendingPresReserves = 0
+			p.pendingPresPrevSSRCs = nil
+			p.pendingPresPrevGroups = nil
+			p.presentationGen++
+			if p.presentationPC != nil {
+				oldPresPC = p.presentationPC
+				p.presentationPC = nil
+			}
+			for key, pub := range p.published {
+				if pub.isPresentation {
+					pub.detachedForDisallow.Store(true)
+					detachedPubs = append(detachedPubs, pub)
+					delete(p.published, key)
+				}
+			}
+		}
+	}
+	pc = p.pc
+	prevVideo = p.hasVideo
+	prevPres = p.hasPresentation
+	prevVideoSSRCs = append([]uint32(nil), p.videoSSRCs...)
+	prevVideoGroups = cloneSSRCGroups(p.videoSSRCGroups)
+	prevPresSSRCs = append([]uint32(nil), p.presentationSSRCs...)
+	prevPresGroups = cloneSSRCGroups(p.presentationSSRCGroups)
+	audioSSRC := p.audioSSRC
+	outboundAudioSSRC := p.outboundAudioSSRC
+	p.mu.Unlock()
+	if len(detachedPubs) > 0 {
+		sendersToRemove = e.detachPublishedTracksLocked(r, detachedPubs)
+	}
+
+	if pc == nil {
+		r.mu.Unlock()
+		cleanupDetached()
+		return nil, wrapSFUError(ErrPeerNotFound, "peer %q has no active PeerConnection", peerID)
+	}
+
+	if req.HasVideo != nil || req.HasPresentation != nil {
+		nextVideo = prevVideo
+		nextPres = prevPres
+		if req.HasVideo != nil {
+			nextVideo = *req.HasVideo && !p.disallowVideo.Load()
+		}
+		if req.HasPresentation != nil {
+			nextPres = *req.HasPresentation && !p.disallowPresentation.Load()
+		}
+		reservedVideo = !prevVideo && nextVideo
+		reservedPres = !prevPres && nextPres
+
+		// Never release downward (true->false) quota before SDP negotiation succeeds:
+		// pre-negotiation only reserves upward (!prev && next) quota increases, making
+		// VideoCount > maxVideo on rollback mathematically impossible.
+		if reservedVideo || reservedPres {
+			needed := 0
+			if prevVideo || nextVideo {
+				needed++
+			}
+			if prevPres || nextPres {
+				needed++
+			}
+			if r.countVideoStreamsLocked(peerID)+needed > r.maxVideo {
+				r.mu.Unlock()
+				cleanupDetached()
+				return nil, wrapSFUError(
+					ErrVideoLimitExceeded,
+					"room %q reached max concurrent video/presentation publishers (%d)",
+					r.id, r.maxVideo,
+				)
+			}
+		}
+
+		filterValid := func(in []uint32, exclude ...uint32) []uint32 {
+			var out []uint32
+			for _, u := range in {
+				if u == 0 || u == audioSSRC || u == outboundAudioSSRC || containsSSRC(exclude, u) {
+					continue
+				}
+				out = appendUniqueSSRC(out, u)
+			}
+			return out
+		}
+
+		nextVideoSSRCs = append([]uint32(nil), prevVideoSSRCs...)
+		nextVideoGroups = cloneSSRCGroups(prevVideoGroups)
+		nextPresSSRCs = append([]uint32(nil), prevPresSSRCs...)
+		nextPresGroups = cloneSSRCGroups(prevPresGroups)
+
+		if req.HasVideo != nil {
+			if !nextVideo {
+				nextVideoSSRCs = nil
+				nextVideoGroups = nil
+			} else {
+				var extracted []uint32
+				if hasOfferSummary {
+					if nextPres && len(offerSummary.camVideoSSRCs) > 0 {
+						extracted = filterValid(offerSummary.camVideoSSRCs, nextPresSSRCs...)
+					} else if !nextPres {
+						extracted = filterValid(offerSummary.videoSSRCs)
+					} else {
+						extracted = filterValid(offerSummary.videoSSRCs, nextPresSSRCs...)
+					}
+				}
+				if len(extracted) > 0 {
+					nextVideoSSRCs = extracted
+					nextVideoGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: append([]uint32(nil), extracted...)}}
+				} else if len(nextVideoSSRCs) == 0 {
+					forbidden := append([]uint32{audioSSRC, outboundAudioSSRC}, nextPresSSRCs...)
+					alloc := r.allocateUniqueSSRCLocked(0, peerID, peerID, "cam", forbidden...)
+					nextVideoSSRCs = []uint32{alloc}
+					nextVideoGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: []uint32{alloc}}}
+				}
+			}
+		}
+
+		if req.HasPresentation != nil {
+			if !nextPres {
+				nextPresSSRCs = nil
+				nextPresGroups = nil
+			} else {
+				var extracted []uint32
+				if hasOfferSummary {
+					if len(offerSummary.presVideoSSRCs) > 0 {
+						extracted = filterValid(offerSummary.presVideoSSRCs, nextVideoSSRCs...)
+					} else if !nextVideo {
+						extracted = filterValid(offerSummary.videoSSRCs)
+					} else {
+						extracted = filterValid(offerSummary.videoSSRCs, nextVideoSSRCs...)
+					}
+				}
+				if len(extracted) > 0 {
+					nextPresSSRCs = extracted
+					nextPresGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: append([]uint32(nil), extracted...)}}
+				} else if len(nextPresSSRCs) == 0 {
+					forbidden := append([]uint32{audioSSRC, outboundAudioSSRC}, nextVideoSSRCs...)
+					alloc := r.allocateUniqueSSRCLocked(0, peerID, peerID, "scr", forbidden...)
+					nextPresSSRCs = []uint32{alloc}
+					nextPresGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: []uint32{alloc}}}
+				}
+			}
+		}
+
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			cleanupDetached()
+			return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
+		}
+		if req.HasVideo != nil {
+			if reservedVideo {
+				p.hasVideo = true
+				p.videoSSRCs = nextVideoSSRCs
+				p.videoSSRCGroups = nextVideoGroups
+				p.pendingVideoReserves = 1
+				p.pendingVideoPrevSSRCs = prevVideoSSRCs
+				p.pendingVideoPrevGroups = prevVideoGroups
+				p.videoGen++
+				myVideoGen = p.videoGen
+			} else if prevVideo && nextVideo && p.pendingVideoReserves > 0 {
+				p.pendingVideoReserves++
+				joinedVideoReserve = true
+				myVideoGen = p.videoGen
+			} else {
+				myVideoGen = p.videoGen
+			}
+		}
+		if req.HasPresentation != nil {
+			if reservedPres {
+				p.hasPresentation = true
+				p.presentationSSRCs = nextPresSSRCs
+				p.presentationSSRCGroups = nextPresGroups
+				p.pendingPresReserves = 1
+				p.pendingPresPrevSSRCs = prevPresSSRCs
+				p.pendingPresPrevGroups = prevPresGroups
+				p.presentationGen++
+				myPresGen = p.presentationGen
+			} else if prevPres && nextPres && p.pendingPresReserves > 0 {
+				p.pendingPresReserves++
+				joinedPresReserve = true
+				myPresGen = p.presentationGen
+			} else {
+				myPresGen = p.presentationGen
+			}
+		}
+		p.mu.Unlock()
+		hasMediaUpdate = true
+	}
+	r.mu.Unlock()
+	cleanupDetached()
+
+	rollbackMedia := func() {
+		if !hasMediaUpdate || (!reservedVideo && !joinedVideoReserve && !reservedPres && !joinedPresReserve) {
+			return
+		}
+		r.mu.Lock()
+		p.mu.Lock()
+		if !p.closed {
+			if (reservedVideo || joinedVideoReserve) && p.videoGen == myVideoGen && p.pendingVideoReserves > 0 {
+				p.pendingVideoReserves--
+				if p.pendingVideoReserves == 0 {
+					p.hasVideo = false
+					p.videoSSRCs = p.pendingVideoPrevSSRCs
+					p.videoSSRCGroups = p.pendingVideoPrevGroups
+					p.pendingVideoPrevSSRCs = nil
+					p.pendingVideoPrevGroups = nil
+					p.videoGen++
+				}
+			}
+			if (reservedPres || joinedPresReserve) && p.presentationGen == myPresGen && p.pendingPresReserves > 0 {
+				p.pendingPresReserves--
+				if p.pendingPresReserves == 0 {
+					p.hasPresentation = false
+					p.presentationSSRCs = p.pendingPresPrevSSRCs
+					p.presentationSSRCGroups = p.pendingPresPrevGroups
+					p.pendingPresPrevSSRCs = nil
+					p.pendingPresPrevGroups = nil
+					p.presentationGen++
+				}
+			}
+		}
+		p.mu.Unlock()
+		r.mu.Unlock()
+	}
+
+	commitMedia := func() {
+		if !hasMediaUpdate {
+			return
+		}
+		r.mu.Lock()
+		p.mu.Lock()
+		if !p.closed {
+			if req.HasVideo != nil && p.videoGen == myVideoGen {
+				p.pendingVideoReserves = 0
+				p.pendingVideoPrevSSRCs = nil
+				p.pendingVideoPrevGroups = nil
+				commitVideo := nextVideo && !p.disallowVideo.Load()
+				p.hasVideo = commitVideo
+				if commitVideo {
+					p.videoSSRCs = nextVideoSSRCs
+					p.videoSSRCGroups = nextVideoGroups
+				} else {
+					p.videoSSRCs = nil
+					p.videoSSRCGroups = nil
+				}
+				p.videoGen++
+			}
+			if req.HasPresentation != nil && p.presentationGen == myPresGen {
+				p.pendingPresReserves = 0
+				p.pendingPresPrevSSRCs = nil
+				p.pendingPresPrevGroups = nil
+				commitPres := nextPres && !p.disallowPresentation.Load()
+				p.hasPresentation = commitPres
+				if commitPres {
+					p.presentationSSRCs = nextPresSSRCs
+					p.presentationSSRCGroups = nextPresGroups
+				} else {
+					p.presentationSSRCs = nil
+					p.presentationSSRCGroups = nil
+				}
+				p.presentationGen++
+			}
+		}
+		p.mu.Unlock()
+		r.mu.Unlock()
+	}
 
 	waitCtx := ctx
 	if waitCtx == nil {
@@ -1298,24 +2262,33 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 
 	switch reqType {
 	case "request_offer":
+		_, upgradedVideoPubs := e.upgradeBoundSDPStandbySlots(p, pc)
 		offer, err := pc.CreateOffer(nil)
 		if err != nil {
+			rollbackMedia()
 			return nil, fmt.Errorf("create renegotiation offer: %w", err)
 		}
 		gatherComplete := webrtc.GatheringCompletePromise(pc)
 		if err := pc.SetLocalDescription(offer); err != nil {
+			rollbackMedia()
 			return nil, fmt.Errorf("set local renegotiation offer: %w", err)
 		}
 		select {
 		case <-gatherComplete:
 		case <-waitCtx.Done():
+			rollbackMedia()
 			return nil, waitCtx.Err()
 		case <-time.After(5 * time.Second):
 		}
 		localDesc := pc.LocalDescription()
 		if localDesc == nil {
+			rollbackMedia()
 			return nil, errors.New("renegotiation local offer unexpectedly nil")
 		}
+		for _, vp := range upgradedVideoPubs {
+			sendRTCPPLI(vp)
+		}
+		commitMedia()
 		ps := p.snapshot()
 		return &RenegotiateSDPPeerResponse{
 			RoomID:             r.id,
@@ -1327,18 +2300,28 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 		}, nil
 
 	case "answer":
-		if strings.TrimSpace(req.SDP) == "" {
-			return nil, wrapSFUError(ErrInvalidPayload, "answer sdp is required")
-		}
 		if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 			Type: webrtc.SDPTypeAnswer,
 			SDP:  req.SDP,
 		}); err != nil {
+			rollbackMedia()
 			return nil, wrapSFUError(ErrInvalidPayload, "set remote renegotiation answer failed: %v", err)
 		}
+		var videoPubsForPLI []*publishedTrack
 		p.mu.Lock()
 		p.needsRenegotiation = false
+		for _, slot := range p.subs {
+			slot.mu.Lock()
+			if slot.boundPub != nil && slot.boundPub.kind == webrtc.RTPCodecTypeVideo {
+				videoPubsForPLI = append(videoPubsForPLI, slot.boundPub)
+			}
+			slot.mu.Unlock()
+		}
 		p.mu.Unlock()
+		for _, vp := range videoPubsForPLI {
+			sendRTCPPLI(vp)
+		}
+		commitMedia()
 		ps := p.snapshot()
 		return &RenegotiateSDPPeerResponse{
 			RoomID:             r.id,
@@ -1349,49 +2332,78 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 		}, nil
 
 	case "offer":
-		if strings.TrimSpace(req.SDP) == "" {
-			return nil, wrapSFUError(ErrInvalidPayload, "offer sdp is required")
-		}
 		if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 			Type: webrtc.SDPTypeOffer,
 			SDP:  req.SDP,
 		}); err != nil {
+			rollbackMedia()
 			return nil, wrapSFUError(ErrInvalidPayload, "set remote renegotiation offer failed: %v", err)
 		}
+		upgradedCount, upgradedVideoPubs := e.upgradeBoundSDPStandbySlots(p, pc)
 		answer, err := pc.CreateAnswer(nil)
 		if err != nil {
+			rollbackMedia()
 			return nil, fmt.Errorf("create renegotiation answer: %w", err)
 		}
 		gatherComplete := webrtc.GatheringCompletePromise(pc)
 		if err := pc.SetLocalDescription(answer); err != nil {
+			rollbackMedia()
 			return nil, fmt.Errorf("set local renegotiation answer: %w", err)
 		}
 		select {
 		case <-gatherComplete:
 		case <-waitCtx.Done():
+			rollbackMedia()
 			return nil, waitCtx.Err()
 		case <-time.After(5 * time.Second):
 		}
 		localDesc := pc.LocalDescription()
 		if localDesc == nil {
+			rollbackMedia()
 			return nil, errors.New("renegotiation local answer unexpectedly nil")
 		}
+		// Check whether all labeled non-standby outbound tracks are negotiated in the Answer SDP;
+		// newly added server transceivers that exceeded the client Offer's m-lines still need a follow-up request_offer.
+		stillNeedsReneg := false
 		p.mu.Lock()
-		p.needsRenegotiation = false
+		for _, slot := range p.subs {
+			slot.mu.Lock()
+			st := slot.staticTrack
+			isStandby := slot.isStandby
+			slot.mu.Unlock()
+			if !isStandby && st != nil && !strings.Contains(localDesc.SDP, st.StreamID()) {
+				stillNeedsReneg = true
+				break
+			}
+		}
+		p.needsRenegotiation = stillNeedsReneg
+		userID := p.userID
 		p.mu.Unlock()
+		if stillNeedsReneg || upgradedCount > 0 {
+			for _, vp := range upgradedVideoPubs {
+				sendRTCPPLI(vp)
+			}
+			if stillNeedsReneg {
+				e.emitEvent(PeerEvent{
+					Type:   "renegotiation_needed",
+					RoomID: r.id,
+					PeerID: peerID,
+					UserID: userID,
+				})
+			}
+		}
+		commitMedia()
 		ps := p.snapshot()
 		return &RenegotiateSDPPeerResponse{
 			RoomID:             r.id,
 			PeerID:             peerID,
 			SDP:                localDesc.SDP,
 			Type:               webrtc.SDPTypeAnswer.String(),
-			NeedsRenegotiation: false,
+			NeedsRenegotiation: ps.NeedsRenegotiation,
 			Participant:        ps,
 		}, nil
-
-	default:
-		return nil, wrapSFUError(ErrInvalidPayload, "unsupported renegotiation type %q", req.Type)
 	}
+	return nil, wrapSFUError(ErrInvalidPayload, "unsupported renegotiation type %q", req.Type)
 }
 
 // SetPeerMute enforces server-side audio drop for a peer (admin mute or self mute).
@@ -1435,6 +2447,167 @@ func (e *Engine) SetPeerMute(roomID, peerID string, muted bool) (*SetPeerMuteRes
 	}, nil
 }
 
+// UpdatePeerMedia toggles active camera video publishing for an existing peer while atomically
+// enforcing the room's maxVideo=9 concurrent publisher quota.
+func (e *Engine) UpdatePeerMedia(roomID string, req UpdatePeerMediaRequest) (*UpdatePeerMediaResponse, error) {
+	peerID := strings.TrimSpace(req.PeerID)
+	if peerID == "" {
+		return nil, wrapSFUError(ErrInvalidPayload, "peer_id is required")
+	}
+	r, err := e.lookupRoom(roomID)
+	if err != nil {
+		return nil, err
+	}
+
+	var oldPresPC *webrtc.PeerConnection
+	var sendersToRemove []senderRemoval
+	cleanupDetached := func() {
+		for _, rem := range sendersToRemove {
+			_ = rem.pc.RemoveTrack(rem.sender)
+		}
+		if oldPresPC != nil {
+			_ = oldPresPC.Close()
+		}
+	}
+
+	r.mu.Lock()
+	p, ok := r.peers[peerID]
+	if !ok {
+		r.mu.Unlock()
+		return nil, wrapSFUError(ErrPeerNotFound, "peer %q not found in room %q", peerID, roomID)
+	}
+	if req.DisallowVideo != nil || req.DisallowPresentation != nil {
+		var detachedPubs []*publishedTrack
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
+		}
+		if req.DisallowVideo != nil {
+			p.disallowVideo.Store(*req.DisallowVideo)
+			if *req.DisallowVideo {
+				p.hasVideo = false
+				p.videoSSRCs = nil
+				p.videoSSRCGroups = nil
+				p.pendingVideoReserves = 0
+				p.pendingVideoPrevSSRCs = nil
+				p.pendingVideoPrevGroups = nil
+				p.videoGen++
+				for key, pub := range p.published {
+					if pub.kind == webrtc.RTPCodecTypeVideo && !pub.isPresentation {
+						pub.detachedForDisallow.Store(true)
+						detachedPubs = append(detachedPubs, pub)
+						delete(p.published, key)
+					}
+				}
+			}
+		}
+		if req.DisallowPresentation != nil {
+			p.disallowPresentation.Store(*req.DisallowPresentation)
+			if *req.DisallowPresentation {
+				p.hasPresentation = false
+				p.presentationSSRCs = nil
+				p.presentationSSRCGroups = nil
+				p.pendingPresReserves = 0
+				p.pendingPresPrevSSRCs = nil
+				p.pendingPresPrevGroups = nil
+				p.presentationGen++
+				if p.presentationPC != nil {
+					oldPresPC = p.presentationPC
+					p.presentationPC = nil
+				}
+				for key, pub := range p.published {
+					if pub.isPresentation {
+						pub.detachedForDisallow.Store(true)
+						detachedPubs = append(detachedPubs, pub)
+						delete(p.published, key)
+					}
+				}
+			}
+		}
+		p.mu.Unlock()
+		if len(detachedPubs) > 0 {
+			sendersToRemove = e.detachPublishedTracksLocked(r, detachedPubs)
+		}
+	}
+	if req.HasVideo != nil {
+		wantVideo := *req.HasVideo
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			cleanupDetached()
+			return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
+		}
+		if wantVideo && p.disallowVideo.Load() {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			cleanupDetached()
+			return nil, wrapSFUError(ErrInvalidPayload, "video publishing is disallowed for peer %q", peerID)
+		}
+		currentlyVideo := p.hasVideo
+		currentlyPres := p.hasPresentation
+		audioSSRC := p.audioSSRC
+		outboundAudioSSRC := p.outboundAudioSSRC
+		hasVideoSSRCs := len(p.videoSSRCs) > 0
+		existingPresSSRCs := append([]uint32(nil), p.presentationSSRCs...)
+		p.mu.Unlock()
+
+		if wantVideo && !currentlyVideo {
+			current := r.countVideoStreamsLocked(peerID)
+			if currentlyPres {
+				current++
+			}
+			if current+1 > r.maxVideo {
+				r.mu.Unlock()
+				cleanupDetached()
+				return nil, wrapSFUError(
+					ErrVideoLimitExceeded,
+					"room %q reached max concurrent video/presentation publishers (%d)",
+					r.id, r.maxVideo,
+				)
+			}
+		}
+		var allocVideoSSRC uint32
+		if wantVideo && !hasVideoSSRCs {
+			forbidden := append([]uint32{audioSSRC, outboundAudioSSRC}, existingPresSSRCs...)
+			allocVideoSSRC = r.allocateUniqueSSRCLocked(0, peerID, peerID, "cam", forbidden...)
+		}
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			cleanupDetached()
+			return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
+		}
+		mutated := wantVideo != currentlyVideo || p.pendingVideoReserves > 0
+		p.hasVideo = wantVideo
+		if allocVideoSSRC != 0 && len(p.videoSSRCs) == 0 {
+			p.videoSSRCs = []uint32{allocVideoSSRC}
+			p.videoSSRCGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: []uint32{allocVideoSSRC}}}
+			mutated = true
+		}
+		if mutated {
+			p.pendingVideoReserves = 0
+			p.pendingVideoPrevSSRCs = nil
+			p.pendingVideoPrevGroups = nil
+			p.videoGen++
+		}
+		p.mu.Unlock()
+	}
+	r.mu.Unlock()
+	cleanupDetached()
+
+	ps := p.snapshot()
+	return &UpdatePeerMediaResponse{
+		RoomID:      r.id,
+		PeerID:      p.id,
+		HasVideo:    ps.HasVideo,
+		Participant: ps,
+	}, nil
+}
+
 // JoinPresentation attaches a dedicated screen-share/presentation stream for an existing peer,
 // enforcing the room's 9-publisher video+presentation quota atomically.
 func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPresentationRequest) (*JoinPresentationResponse, error) {
@@ -1460,16 +2633,106 @@ func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPr
 		return nil, err
 	}
 
-	r.mu.Lock()
+	// 1. Read peer metadata and validate/build presentation Offer SDP BEFORE closing any existing
+	//    presentation PeerConnection or mutating quota state.
+	r.mu.RLock()
 	p, ok := r.peers[peerID]
+	if !ok {
+		r.mu.RUnlock()
+		return nil, wrapSFUError(ErrPeerNotFound, "peer %q not found in room %q", peerID, roomID)
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		r.mu.RUnlock()
+		return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
+	}
+	peerMode := p.mode
+	mainAudioSSRC := p.audioSSRC
+	mainOutboundAudioSSRC := p.outboundAudioSSRC
+	p.mu.Unlock()
+	r.mu.RUnlock()
+
+	mode := req.Mode
+	if mode == "" {
+		mode = peerMode
+	}
+
+	var offerSDP string
+	var presSSRCs []uint32
+	var presGroups []TGSSRCGroup
+
+	switch mode {
+	case PeerModeTelegram:
+		var payload GroupJoinPayload
+		if strings.TrimSpace(req.ParamsJSON) != "" {
+			if err := json.Unmarshal([]byte(req.ParamsJSON), &payload); err != nil {
+				return nil, wrapSFUError(ErrInvalidPayload, "invalid presentation params_json: %v", err)
+			}
+		} else if req.Payload != nil {
+			payload = *req.Payload
+		} else {
+			return nil, wrapSFUError(ErrInvalidPayload, "telegram presentation requires payload or params_json")
+		}
+		presGroups, presSSRCs = extractPresentationSSRCGroups(payload, mainAudioSSRC)
+		offerSDP, err = TelegramJoinPayloadToOfferSDP(payload, TelegramSDPOptions{
+			IncludeVideo: true,
+			Presentation: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+	case PeerModeSDP:
+		if strings.TrimSpace(req.SDP) == "" {
+			return nil, wrapSFUError(ErrInvalidPayload, "sdp presentation requires sdp")
+		}
+		summary, sErr := inspectOfferSDP(req.SDP)
+		if sErr != nil {
+			return nil, sErr
+		}
+		for _, v := range summary.videoSSRCs {
+			if v != 0 && v != mainAudioSSRC && v != mainOutboundAudioSSRC {
+				presSSRCs = appendUniqueSSRC(presSSRCs, v)
+			}
+		}
+		if len(presSSRCs) > 0 {
+			presGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: append([]uint32(nil), presSSRCs...)}}
+		}
+		offerSDP = normalizeSDP(req.SDP)
+	default:
+		return nil, wrapSFUError(ErrInvalidPayload, "unsupported presentation mode %q", mode)
+	}
+
+	// 2. Atomically enforce maxVideo=9 quota and reserve presentation slot with monotonic presentationGen.
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, wrapSFUError(ErrRoomNotFound, "room %q is closed", roomID)
+	}
+	p, ok = r.peers[peerID]
 	if !ok {
 		r.mu.Unlock()
 		return nil, wrapSFUError(ErrPeerNotFound, "peer %q not found in room %q", peerID, roomID)
 	}
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		r.mu.Unlock()
+		return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
+	}
+	if req.DisallowPresentation != nil {
+		p.disallowPresentation.Store(*req.DisallowPresentation)
+	}
+	if p.disallowPresentation.Load() {
+		p.mu.Unlock()
+		r.mu.Unlock()
+		return nil, wrapSFUError(ErrInvalidPayload, "presentation publishing is disallowed for peer %q", peerID)
+	}
 	alreadyPresenting := p.hasPresentation
 	peerHasVideo := p.hasVideo
-	peerMode := p.mode
+	mainAudioSSRC = p.audioSSRC
+	mainOutboundAudioSSRC = p.outboundAudioSSRC
+	existingVideoSSRCs := append([]uint32(nil), p.videoSSRCs...)
 	p.mu.Unlock()
 
 	if !alreadyPresenting {
@@ -1486,73 +2749,48 @@ func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPr
 			)
 		}
 	}
-	// Reserve presentation slot atomically before SDP negotiation.
+
+	if len(presSSRCs) == 0 {
+		forbidden := append([]uint32{mainAudioSSRC, mainOutboundAudioSSRC}, existingVideoSSRCs...)
+		fallbackPres := r.allocateUniqueSSRCLocked(0, peerID, peerID, "scr", forbidden...)
+		presSSRCs = []uint32{fallbackPres}
+		presGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: []uint32{fallbackPres}}}
+	}
+
 	p.mu.Lock()
-	oldPresPC := p.presentationPC
-	p.presentationPC = nil
+	if p.closed {
+		p.mu.Unlock()
+		r.mu.Unlock()
+		return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
+	}
+	// Keep any existing live p.presentationPC intact until the replacement presPC negotiates
+	// and commits successfully, so semantically invalid re-joins never disrupt active screen-shares.
 	p.hasPresentation = true
+	p.pendingPresReserves = 0
+	p.pendingPresPrevSSRCs = nil
+	p.pendingPresPrevGroups = nil
+	p.presentationGen++
+	myGen := p.presentationGen
 	p.mu.Unlock()
 	r.mu.Unlock()
 
-	if oldPresPC != nil {
-		_ = oldPresPC.Close()
-	}
-
-	mode := req.Mode
-	if mode == "" {
-		mode = peerMode
-	}
-
-	var offerSDP string
-	var presSSRCs []uint32
-
+	// Release presentation quota on failure ONLY when our generation is still active AND no
+	// live presentationPC exists (so failed initial joins release quota with 0 leak, while
+	// failed re-joins preserve the healthy existing presentationPC intact).
 	rollback := func() {
+		r.mu.Lock()
 		p.mu.Lock()
-		if !alreadyPresenting {
+		if p.presentationGen == myGen && p.presentationPC == nil {
 			p.hasPresentation = false
 			p.presentationSSRCs = nil
+			p.presentationSSRCGroups = nil
+			p.pendingPresReserves = 0
+			p.pendingPresPrevSSRCs = nil
+			p.pendingPresPrevGroups = nil
+			p.presentationGen++
 		}
 		p.mu.Unlock()
-	}
-
-	switch mode {
-	case PeerModeTelegram:
-		var payload GroupJoinPayload
-		if strings.TrimSpace(req.ParamsJSON) != "" {
-			if err := json.Unmarshal([]byte(req.ParamsJSON), &payload); err != nil {
-				rollback()
-				return nil, wrapSFUError(ErrInvalidPayload, "invalid presentation params_json: %v", err)
-			}
-		} else if req.Payload != nil {
-			payload = *req.Payload
-		} else {
-			rollback()
-			return nil, wrapSFUError(ErrInvalidPayload, "telegram presentation requires payload or params_json")
-		}
-		presSSRCs = extractVideoSSRCs(payload)
-		offerSDP, err = TelegramJoinPayloadToOfferSDP(payload, TelegramSDPOptions{
-			IncludeVideo: true,
-			Presentation: true,
-		})
-		if err != nil {
-			rollback()
-			return nil, err
-		}
-	case PeerModeSDP:
-		if strings.TrimSpace(req.SDP) == "" {
-			rollback()
-			return nil, wrapSFUError(ErrInvalidPayload, "sdp presentation requires sdp")
-		}
-		summary, err := inspectOfferSDP(req.SDP)
-		if err != nil {
-			rollback()
-			return nil, err
-		}
-		presSSRCs = summary.videoSSRCs
-		offerSDP = req.SDP
-	default:
-		rollback()
-		return nil, wrapSFUError(ErrInvalidPayload, "unsupported presentation mode %q", mode)
+		r.mu.Unlock()
 	}
 
 	presPC, err := e.api.NewPeerConnection(webrtc.Configuration{})
@@ -1604,32 +2842,22 @@ func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPr
 		return nil, errors.New("presentation local answer unexpectedly empty")
 	}
 
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		_ = presPC.Close()
-		return nil, wrapSFUError(ErrPeerNotFound, "peer %q closed during presentation join", peerID)
-	}
-	p.presentationPC = presPC
-	p.hasPresentation = true
-	p.presentationSSRCs = append([]uint32(nil), presSSRCs...)
-	p.mu.Unlock()
-
 	resp := &JoinPresentationResponse{
 		RoomID: r.id,
 		PeerID: p.id,
 		Active: true,
 	}
-
 	if mode == PeerModeTelegram {
-		tgResp, err := AnswerSDPToTelegramJoinResponse(localDesc.SDP, e.cfg.PublicIP, e.udpPort, e.tcpPort)
+		tgResp, err := AnswerSDPToTelegramJoinResponse(localDesc.SDP, e.cfg.PublicIP, e.udpPort, e.tcpPort, "p_"+p.id)
 		if err != nil {
-			_, _ = e.LeavePresentation(r.id, p.id)
+			_ = presPC.Close()
+			rollback()
 			return nil, err
 		}
 		rawJSON, err := json.Marshal(tgResp)
 		if err != nil {
-			_, _ = e.LeavePresentation(r.id, p.id)
+			_ = presPC.Close()
+			rollback()
 			return nil, fmt.Errorf("marshal presentation telegram response: %w", err)
 		}
 		resp.Response = &tgResp
@@ -1637,6 +2865,34 @@ func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPr
 	} else {
 		resp.SDP = localDesc.SDP
 		resp.Type = webrtc.SDPTypeAnswer.String()
+	}
+
+	// 3. Commit under r.mu -> p.mu verifying our generation was not cancelled by LeavePresentation
+	//    or superseded by a newer JoinPresentation (prevents maxVideo=9 overflow), and close any
+	//    superseded oldPresPC ONLY AFTER commit succeeds.
+	var oldPresPC *webrtc.PeerConnection
+	r.mu.Lock()
+	p.mu.Lock()
+	if r.closed || p.closed || r.peers[peerID] != p || p.presentationGen != myGen || !p.hasPresentation {
+		p.mu.Unlock()
+		r.mu.Unlock()
+		_ = presPC.Close()
+		return nil, wrapSFUError(ErrPeerNotFound, "peer %q presentation join cancelled or superseded", peerID)
+	}
+	oldPresPC = p.presentationPC
+	p.presentationPC = presPC
+	p.hasPresentation = true
+	p.pendingPresReserves = 0
+	p.pendingPresPrevSSRCs = nil
+	p.pendingPresPrevGroups = nil
+	p.presentationSSRCs = append([]uint32(nil), presSSRCs...)
+	p.presentationSSRCGroups = cloneSSRCGroups(presGroups)
+	p.presentationGen++
+	p.mu.Unlock()
+	r.mu.Unlock()
+
+	if oldPresPC != nil && oldPresPC != presPC {
+		_ = oldPresPC.Close()
 	}
 
 	resp.Participant = p.snapshot()
@@ -1674,8 +2930,13 @@ func (e *Engine) LeavePresentation(roomID, peerID string) (*LeavePresentationRes
 	p.mu.Lock()
 	presPC = p.presentationPC
 	p.presentationPC = nil
+	p.presentationGen++
+	p.pendingPresReserves = 0
+	p.pendingPresPrevSSRCs = nil
+	p.pendingPresPrevGroups = nil
 	p.hasPresentation = false
 	p.presentationSSRCs = nil
+	p.presentationSSRCGroups = nil
 	for key, pub := range p.published {
 		if pub.isPresentation {
 			presPubs = append(presPubs, pub)
@@ -1809,6 +3070,7 @@ func (e *Engine) detachPublishedTracksLocked(r *room, pubs []*publishedTrack) []
 	var removals []senderRemoval
 	for _, pub := range pubs {
 		pub.mu.Lock()
+		pub.closed = true
 		subs := pub.subscribers
 		pub.subscribers = make(map[string]*subSlot)
 		pub.mu.Unlock()
@@ -1825,7 +3087,9 @@ func (e *Engine) detachPublishedTracksLocked(r *room, pubs []*publishedTrack) []
 				// Release standby slot back to idle pool if it was bound exclusively to this pub.
 				if slot.boundPubKey == pub.key {
 					slot.boundPubKey = ""
-					slot.sharedTG = false
+					slot.boundPub = nil
+					slot.outboundSSRC = 0
+					slot.codecMime = ""
 				}
 			} else if subPeer.pc != nil && slot.sender != nil {
 				removals = append(removals, senderRemoval{pc: subPeer.pc, sender: slot.sender})
@@ -1887,97 +3151,461 @@ func (e *Engine) wirePeerConnectionHandlers(r *room, p *peer, pc *webrtc.PeerCon
 	})
 }
 
-func (e *Engine) handleIncomingTrack(r *room, p *peer, pc *webrtc.PeerConnection, remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver, isPresentation bool) {
-	kind := remote.Kind()
-	codec := remote.Codec().RTPCodecCapability
-	ssrc := uint32(remote.SSRC())
+func looksLikePresentationTrack(streamID, trackID string) bool {
+	combined := strings.ToLower(streamID + " " + trackID)
+	return strings.Contains(combined, "screen") ||
+		strings.Contains(combined, "presentation") ||
+		strings.Contains(combined, "-scr") ||
+		strings.HasSuffix(combined, "scr")
+}
 
-	// Enforce video quota if a peer starts sending unexpected video media.
-	if kind == webrtc.RTPCodecTypeVideo && !isPresentation {
-		r.mu.Lock()
-		p.mu.Lock()
-		alreadyVideo := p.hasVideo
-		alreadyPres := p.hasPresentation
-		p.mu.Unlock()
-		if !alreadyVideo {
-			current := r.countVideoStreamsLocked(p.id)
-			if alreadyPres {
-				current++
-			}
-			if current+1 > r.maxVideo {
-				r.mu.Unlock()
-				e.cfg.Logger.Printf("sfu: dropping over-quota video track peer=%s room=%s", p.id, r.id)
-				return
-			}
-			p.mu.Lock()
-			p.hasVideo = true
-			p.mu.Unlock()
+func ssrcInAdvertised(ssrc uint32, groups []TGSSRCGroup, flat []uint32) bool {
+	if ssrc == 0 {
+		return false
+	}
+	if containsSSRC(flat, ssrc) {
+		return true
+	}
+	for _, g := range groups {
+		if containsSSRC(g.Sources, ssrc) {
+			return true
 		}
-		r.mu.Unlock()
+	}
+	return false
+}
+
+func firstAdvertisedSSRC(groups []TGSSRCGroup, flat []uint32) uint32 {
+	for _, s := range flat {
+		if s != 0 {
+			return s
+		}
+	}
+	for _, g := range groups {
+		for _, s := range g.Sources {
+			if s != 0 {
+				return s
+			}
+		}
+	}
+	return 0
+}
+
+func (e *Engine) handleIncomingTrack(r *room, p *peer, pc *webrtc.PeerConnection, remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver, isPresentation bool) {
+	// Extract sender's negotiated RTP header extension IDs for cross-PeerConnection stripping & remapping.
+	var srcAudioLevelExtID, srcVideoOrientExtID uint8
+	if receiver != nil {
+		srcAudioLevelExtID, srcVideoOrientExtID = extractNegotiatedExtIDs(receiver.GetParameters().HeaderExtensions)
 	}
 
-	pubKey := fmt.Sprintf("%s:%s:%s:%s:%d", p.id, kind.String(), remote.StreamID(), remote.ID(), ssrc)
-	pub := &publishedTrack{
-		key:            pubKey,
-		publisherID:    p.id,
-		kind:           kind,
-		isPresentation: isPresentation,
-		codec:          codec,
-		ssrc:           ssrc,
-		remote:         remote,
-		pc:             pc,
-		subscribers:    make(map[string]*subSlot),
-	}
-
-	// Register published track and snapshot other peers in the room.
-	r.mu.RLock()
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		r.mu.RUnlock()
+	pub, otherPeers, waitPres, needsDrain, overQuota := e.admitIncomingTrack(
+		r, p, pc, remote, receiver, isPresentation, srcAudioLevelExtID, srcVideoOrientExtID, true,
+	)
+	if needsDrain {
+		// BUG-I4-2 / BUG-I5-A: Do NOT return without reading remote.ReadRTP(), because Pion only fires OnTrack once
+		// per SSRC. Drain and discard packets while disallowed or over maxVideo quota (0 quota, 0 VideoPackets,
+		// 0 forwarding) and re-run full admission on each packet once permitted / a video slot opens.
+		e.spawnTracked(func() {
+			e.runVideoTrackLoop(r, p, pc, remote, receiver, isPresentation, srcAudioLevelExtID, srcVideoOrientExtID, nil, waitPres, overQuota)
+		})
 		return
 	}
-	p.published[pub.key] = pub
-	switch {
-	case kind == webrtc.RTPCodecTypeAudio && p.audioSSRC == 0:
-		p.audioSSRC = ssrc
-	case kind == webrtc.RTPCodecTypeVideo && isPresentation:
-		p.presentationSSRCs = appendUniqueSSRC(p.presentationSSRCs, ssrc)
-	case kind == webrtc.RTPCodecTypeVideo:
-		p.videoSSRCs = appendUniqueSSRC(p.videoSSRCs, ssrc)
+	if pub == nil {
+		return
 	}
-	p.mu.Unlock()
-
-	otherPeers := make([]*peer, 0, len(r.peers))
-	for id, other := range r.peers {
-		if id != p.id {
-			otherPeers = append(otherPeers, other)
-		}
-	}
-	r.mu.RUnlock()
 
 	for _, other := range otherPeers {
 		e.attachPublishedTrackToPeer(r, other, pub)
 	}
 
-	if kind == webrtc.RTPCodecTypeVideo {
+	if pub.kind == webrtc.RTPCodecTypeVideo {
 		sendRTCPPLI(pub)
+		e.spawnTracked(func() {
+			e.runVideoTrackLoop(r, p, pc, remote, receiver, isPresentation, srcAudioLevelExtID, srcVideoOrientExtID, pub, false, false)
+		})
+		return
 	}
 
-	// Determine negotiated RFC 6464 audio-level header extension ID for active speaker detection.
-	var audioLevelExtID uint8
-	if kind == webrtc.RTPCodecTypeAudio && receiver != nil {
-		for _, ext := range receiver.GetParameters().HeaderExtensions {
-			if ext.URI == sdp.AudioLevelURI && ext.ID > 0 && ext.ID <= 255 {
-				audioLevelExtID = uint8(ext.ID)
-				break
+	e.spawnTracked(func() {
+		e.readTrackLoop(r, p, pub, srcAudioLevelExtID)
+	})
+}
+
+func (e *Engine) admitIncomingTrack(
+	r *room,
+	p *peer,
+	pc *webrtc.PeerConnection,
+	remote *webrtc.TrackRemote,
+	receiver *webrtc.RTPReceiver,
+	isPresentation bool,
+	srcAudioLevelExtID uint8,
+	srcVideoOrientExtID uint8,
+	logOverQuota bool,
+) (pub *publishedTrack, otherPeers []*peer, waitPres bool, needsDrain bool, overQuota bool) {
+	kind := remote.Kind()
+	codec := remote.Codec().RTPCodecCapability
+	ssrc := uint32(remote.SSRC())
+	pubKey := fmt.Sprintf("%s:%s:%s:%s:%d", p.id, kind.String(), remote.StreamID(), remote.ID(), ssrc)
+
+	// Single r.mu -> p.mu critical section covering SDP video track classification, duplicate/3rd-track
+	// suppression, DisallowVideo/DisallowPresentation enforcement, maxVideo=9 quota, deterministic
+	// outbound SSRC assignment, and p.published insertion (eliminating races between concurrent OnTrack callbacks).
+	r.mu.Lock()
+	p.mu.Lock()
+	if r.closed || p.closed || r.peers[p.id] != p || (pc != p.pc && pc != p.presentationPC) {
+		p.mu.Unlock()
+		r.mu.Unlock()
+		return nil, nil, false, false, false
+	}
+
+	if kind == webrtc.RTPCodecTypeVideo {
+		// Unconditionally scan existing live video tracks on this peer (ignoring same-track simulcast RIDs
+		// and stale tracks from an already-superseded presentationPC) so a 2nd non-"screen" UUID track
+		// (e.g. Chrome getDisplayMedia()) can NEVER bypass DisallowPresentation=true or maxVideo=9.
+		remoteRID := remote.RID()
+		remoteID := remote.ID()
+		hasExistingCam := false
+		hasExistingPres := false
+		for _, existing := range p.published {
+			if existing.kind != webrtc.RTPCodecTypeVideo {
+				continue
+			}
+			if existing.pc != p.pc && existing.pc != p.presentationPC {
+				continue
+			}
+			if remoteRID != "" && existing.remote != nil && existing.remote.ID() == remoteID {
+				continue
+			}
+			if existing.isPresentation {
+				hasExistingPres = true
+			} else {
+				hasExistingCam = true
+			}
+		}
+
+		// For Web A SDP peers sending both camera and screen-share over one PeerConnection,
+		// classify screen-share / 2nd video tracks as presentation unconditionally (no p.hasPresentation gate).
+		if !isPresentation && p.mode == PeerModeSDP {
+			if looksLikePresentationTrack(remote.StreamID(), remoteID) || (p.hasPresentation && !p.hasVideo && !hasExistingPres) || hasExistingCam {
+				isPresentation = true
+			}
+		}
+
+		// Cap each peer to at most 1 camera + 1 presentation video stream (excluding simulcast RIDs of the same track).
+		if isPresentation && hasExistingPres {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			e.cfg.Logger.Printf("sfu: dropping duplicate/3rd+ presentation video track peer=%s room=%s track=%s", p.id, r.id, remoteID)
+			return nil, nil, false, false, false
+		}
+
+		if (!isPresentation && p.disallowVideo.Load()) || (isPresentation && p.disallowPresentation.Load()) {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			e.cfg.Logger.Printf("sfu: draining disallowed video/presentation track peer=%s room=%s presentation=%v", p.id, r.id, isPresentation)
+			return nil, nil, isPresentation, true, false
+		}
+
+		alreadyVideo := p.hasVideo
+		alreadyPres := p.hasPresentation
+		needQuota := (!isPresentation && !alreadyVideo) || (isPresentation && !alreadyPres)
+		if needQuota {
+			p.mu.Unlock()
+			current := r.countVideoStreamsLocked(p.id)
+			if alreadyVideo {
+				current++
+			}
+			if alreadyPres {
+				current++
+			}
+			if current+1 > r.maxVideo {
+				r.mu.Unlock()
+				if logOverQuota {
+					e.cfg.Logger.Printf("sfu: draining over-quota video/presentation track peer=%s room=%s presentation=%v", p.id, r.id, isPresentation)
+				}
+				return nil, nil, isPresentation, true, true
+			}
+			p.mu.Lock()
+			if p.closed || (pc != p.pc && pc != p.presentationPC) {
+				p.mu.Unlock()
+				r.mu.Unlock()
+				return nil, nil, false, false, false
+			}
+			if isPresentation {
+				p.hasPresentation = true
+				p.pendingPresReserves = 0
+				p.pendingPresPrevSSRCs = nil
+				p.pendingPresPrevGroups = nil
+				p.presentationGen++
+			} else {
+				p.hasVideo = true
+				p.pendingVideoReserves = 0
+				p.pendingVideoPrevSSRCs = nil
+				p.pendingVideoPrevGroups = nil
+				p.videoGen++
+			}
+		}
+	}
+	var outboundSSRC uint32
+	switch {
+	case kind == webrtc.RTPCodecTypeAudio && isPresentation:
+		// Allocate a distinct room-unique SSRC for presentation/screen-share system audio so it NEVER collides
+		// with the peer's main microphone outboundAudioSSRC on the same SRTP session.
+		forbidden := make([]uint32, 0, 2+len(p.videoSSRCs)+len(p.presentationSSRCs))
+		forbidden = append(forbidden, p.audioSSRC, p.outboundAudioSSRC)
+		forbidden = append(forbidden, p.videoSSRCs...)
+		forbidden = append(forbidden, p.presentationSSRCs...)
+		p.mu.Unlock()
+		alloc := r.allocateUniqueSSRCLocked(ssrc, p.id, p.id, "scr-aud", forbidden...)
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			return nil, nil, false, false, false
+		}
+		outboundSSRC = alloc
+	case kind == webrtc.RTPCodecTypeAudio:
+		if p.audioSSRC == 0 {
+			p.audioSSRC = ssrc
+		}
+		if p.outboundAudioSSRC == 0 {
+			p.mu.Unlock()
+			alloc := r.allocateUniqueSSRCLocked(ssrc, p.id, p.id, "aud")
+			p.mu.Lock()
+			if p.closed {
+				p.mu.Unlock()
+				r.mu.Unlock()
+				return nil, nil, false, false, false
+			}
+			if p.outboundAudioSSRC == 0 {
+				p.outboundAudioSSRC = alloc
+			}
+		}
+		outboundSSRC = p.outboundAudioSSRC
+	case kind == webrtc.RTPCodecTypeVideo && isPresentation:
+		// Check pre-advertised presentation SSRCs/groups BEFORE mutating so wire RTP SSRC strictly
+		// matches MTProto Presentation.SourceGroups!
+		if len(p.presentationSSRCs) > 0 || len(p.presentationSSRCGroups) > 0 {
+			if ssrc != 0 && ssrc != p.audioSSRC && ssrc != p.outboundAudioSSRC &&
+				ssrcInAdvertised(ssrc, p.presentationSSRCGroups, p.presentationSSRCs) {
+				outboundSSRC = ssrc
+			} else {
+				outboundSSRC = firstAdvertisedSSRC(p.presentationSSRCGroups, p.presentationSSRCs)
+			}
+		} else {
+			pref := ssrc
+			if pref == p.audioSSRC || pref == p.outboundAudioSSRC {
+				pref = 0
+			}
+			forbidden := append([]uint32{p.audioSSRC, p.outboundAudioSSRC}, p.videoSSRCs...)
+			p.mu.Unlock()
+			alloc := r.allocateUniqueSSRCLocked(pref, p.id, p.id, "scr", forbidden...)
+			p.mu.Lock()
+			if p.closed {
+				p.mu.Unlock()
+				r.mu.Unlock()
+				return nil, nil, false, false, false
+			}
+			if len(p.presentationSSRCs) == 0 && len(p.presentationSSRCGroups) == 0 {
+				p.presentationSSRCs = []uint32{alloc}
+				p.presentationSSRCGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: []uint32{alloc}}}
+				outboundSSRC = alloc
+			} else if ssrc != 0 && ssrc != p.audioSSRC && ssrc != p.outboundAudioSSRC &&
+				ssrcInAdvertised(ssrc, p.presentationSSRCGroups, p.presentationSSRCs) {
+				outboundSSRC = ssrc
+			} else {
+				outboundSSRC = firstAdvertisedSSRC(p.presentationSSRCGroups, p.presentationSSRCs)
+			}
+		}
+	case kind == webrtc.RTPCodecTypeVideo:
+		// Check pre-advertised camera video SSRCs/groups BEFORE mutating so wire RTP SSRC strictly
+		// matches MTProto Video.SourceGroups!
+		if len(p.videoSSRCs) > 0 || len(p.videoSSRCGroups) > 0 {
+			if ssrc != 0 && ssrc != p.audioSSRC && ssrc != p.outboundAudioSSRC &&
+				ssrcInAdvertised(ssrc, p.videoSSRCGroups, p.videoSSRCs) {
+				outboundSSRC = ssrc
+			} else {
+				outboundSSRC = firstAdvertisedSSRC(p.videoSSRCGroups, p.videoSSRCs)
+			}
+		} else {
+			pref := ssrc
+			if pref == p.audioSSRC || pref == p.outboundAudioSSRC {
+				pref = 0
+			}
+			forbidden := append([]uint32{p.audioSSRC, p.outboundAudioSSRC}, p.presentationSSRCs...)
+			p.mu.Unlock()
+			alloc := r.allocateUniqueSSRCLocked(pref, p.id, p.id, "cam", forbidden...)
+			p.mu.Lock()
+			if p.closed {
+				p.mu.Unlock()
+				r.mu.Unlock()
+				return nil, nil, false, false, false
+			}
+			if len(p.videoSSRCs) == 0 && len(p.videoSSRCGroups) == 0 {
+				p.videoSSRCs = []uint32{alloc}
+				p.videoSSRCGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: []uint32{alloc}}}
+				outboundSSRC = alloc
+			} else if ssrc != 0 && ssrc != p.audioSSRC && ssrc != p.outboundAudioSSRC &&
+				ssrcInAdvertised(ssrc, p.videoSSRCGroups, p.videoSSRCs) {
+				outboundSSRC = ssrc
+			} else {
+				outboundSSRC = firstAdvertisedSSRC(p.videoSSRCGroups, p.videoSSRCs)
 			}
 		}
 	}
 
-	e.spawnTracked(func() {
-		e.readTrackLoop(r, p, pub, audioLevelExtID)
-	})
+	pub = &publishedTrack{
+		key:                   pubKey,
+		publisherID:           p.id,
+		publisherUserID:       p.userID,
+		kind:                  kind,
+		isPresentation:        isPresentation,
+		codec:                 codec,
+		ssrc:                  ssrc,
+		outboundSSRC:          outboundSSRC,
+		audioLevelExtID:       srcAudioLevelExtID,
+		videoOrientationExtID: srcVideoOrientExtID,
+		remote:                remote,
+		pc:                    pc,
+		subscribers:           make(map[string]*subSlot),
+	}
+	p.published[pub.key] = pub
+	p.mu.Unlock()
+
+	otherPeers = make([]*peer, 0, len(r.peers))
+	for id, other := range r.peers {
+		if id != p.id {
+			otherPeers = append(otherPeers, other)
+		}
+	}
+	r.mu.Unlock()
+	return pub, otherPeers, false, false, false
+}
+
+func (e *Engine) runVideoTrackLoop(
+	r *room,
+	p *peer,
+	pc *webrtc.PeerConnection,
+	remote *webrtc.TrackRemote,
+	receiver *webrtc.RTPReceiver,
+	initialIsPres bool,
+	srcAudioLevelExtID uint8,
+	srcVideoOrientExtID uint8,
+	pub *publishedTrack,
+	waitPres bool,
+	initialLoggedOverQuota bool,
+) {
+	var pendingPkt *rtp.Packet
+	loggedOverQuota := initialLoggedOverQuota
+	for {
+		if pub != nil {
+			reDrain, nextWaitPres, nextPkt := e.readVideoTrackLoop(r, p, pub, pendingPkt)
+			pendingPkt = nil
+			pub = nil
+			if !reDrain {
+				return
+			}
+			waitPres = nextWaitPres
+			pendingPkt = nextPkt
+			loggedOverQuota = false
+		}
+
+		// Drain and discard RTP packets while disallowed or over maxVideo quota without consuming quota,
+		// mutating SSRCs, incrementing VideoPackets, or forwarding. Exits cleanly on EOF/error/room/peer/pc close.
+		var pkt *rtp.Packet
+		if pendingPkt != nil {
+			pkt = pendingPkt
+			pendingPkt = nil
+		} else {
+			var err error
+			pkt, _, err = remote.ReadRTP()
+			if err != nil {
+				return
+			}
+		}
+
+		r.mu.RLock()
+		rClosed := r.closed || r.peers[p.id] != p
+		r.mu.RUnlock()
+		if rClosed {
+			return
+		}
+		p.mu.Lock()
+		inactive := p.closed || (pc != p.pc && pc != p.presentationPC)
+		p.mu.Unlock()
+		if inactive {
+			return
+		}
+
+		if (!waitPres && p.disallowVideo.Load()) || (waitPres && p.disallowPresentation.Load()) {
+			loggedOverQuota = false
+			continue
+		}
+
+		// Disallow is false: re-run full admission path under r.mu -> p.mu and forward this packet once admitted.
+		admittedPub, otherPeers, nextWaitPres, needsDrain, overQuota := e.admitIncomingTrack(
+			r, p, pc, remote, receiver, initialIsPres, srcAudioLevelExtID, srcVideoOrientExtID, !loggedOverQuota,
+		)
+		if needsDrain {
+			waitPres = nextWaitPres
+			loggedOverQuota = overQuota
+			continue
+		}
+		if admittedPub == nil {
+			return
+		}
+		loggedOverQuota = false
+		for _, other := range otherPeers {
+			e.attachPublishedTrackToPeer(r, other, admittedPub)
+		}
+		sendRTCPPLI(admittedPub)
+		pub = admittedPub
+		pendingPkt = pkt
+	}
+}
+
+func (e *Engine) readVideoTrackLoop(r *room, publisher *peer, pub *publishedTrack, firstPkt *rtp.Packet) (reDrain bool, waitPres bool, pendingPkt *rtp.Packet) {
+	defer func() {
+		r.mu.Lock()
+		publisher.mu.Lock()
+		if publisher.published[pub.key] == pub {
+			delete(publisher.published, pub.key)
+		}
+		publisher.mu.Unlock()
+		removals := e.detachPublishedTracksLocked(r, []*publishedTrack{pub})
+		r.mu.Unlock()
+		for _, rem := range removals {
+			_ = rem.pc.RemoveTrack(rem.sender)
+		}
+	}()
+
+	for {
+		var pkt *rtp.Packet
+		if firstPkt != nil {
+			pkt = firstPkt
+			firstPkt = nil
+		} else {
+			var err error
+			pkt, _, err = pub.remote.ReadRTP()
+			if err != nil {
+				return false, false, nil
+			}
+		}
+
+		if pub.detachedForDisallow.Load() {
+			if (!pub.isPresentation && publisher.disallowVideo.Load()) || (pub.isPresentation && publisher.disallowPresentation.Load()) {
+				return true, pub.isPresentation, nil
+			}
+			return true, pub.isPresentation, pkt
+		}
+
+		if (!pub.isPresentation && publisher.disallowVideo.Load()) || (pub.isPresentation && publisher.disallowPresentation.Load()) {
+			continue
+		}
+
+		publisher.videoPackets.Add(1)
+		publisher.lastActiveUnix.Store(time.Now().Unix())
+		pub.fanOut(pkt)
+	}
 }
 
 func (e *Engine) attachPublishedTrackToPeer(r *room, subPeer *peer, pub *publishedTrack) bool {
@@ -1991,7 +3619,8 @@ func (e *Engine) attachPublishedTrackToPeer(r *room, subPeer *peer, pub *publish
 		return true
 	}
 
-	// 1. Try to claim an unclaimed pre-negotiated standby slot (zero-renegotiation fast path!).
+	// 1. Claim an unclaimed pre-negotiated standby slot (zero-renegotiation fast path,
+	//    guaranteed exclusive 1-publisher-per-slot with zero Opus multiplexing!).
 	var standbyList []*subSlot
 	if pub.kind == webrtc.RTPCodecTypeAudio {
 		standbyList = subPeer.standbyAudio
@@ -2000,57 +3629,225 @@ func (e *Engine) attachPublishedTrackToPeer(r *room, subPeer *peer, pub *publish
 	}
 	for _, slot := range standbyList {
 		slot.mu.Lock()
-		free := slot.boundPubKey == ""
-		codecMatches := strings.EqualFold(slot.track.Codec().MimeType, pub.codec.MimeType)
+		free := slot.boundPubKey == "" && slot.boundPub == nil
+		codecMatches := false
+		if slot.tgTrack != nil {
+			// tgDynamicSSRCTrack supports all pinned codecs negotiated for its kind (Opus 111; VP8 100 / VP9 102 / H264 104).
+			codecMatches = slot.kind == pub.kind
+		} else if slot.staticTrack != nil {
+			codecMatches = strings.EqualFold(slot.staticTrack.Codec().MimeType, pub.codec.MimeType)
+		}
 		if free && codecMatches {
 			slot.boundPubKey = pub.key
-			slot.sharedTG = false
+			slot.boundPub = pub
+			slot.outboundSSRC = pub.outboundSSRC
+			slot.codecMime = pub.codec.MimeType
+			isSDPStandby := slot.isStandby && subPeer.mode == PeerModeSDP
 			slot.mu.Unlock()
+
+			// Maintain atomic ownership under subPeer.mu (lock order: subPeer.mu -> pub.mu).
+			if !pub.addSubscriber(subPeer.id, slot) {
+				slot.mu.Lock()
+				if slot.boundPub == pub {
+					slot.boundPubKey = ""
+					slot.boundPub = nil
+					slot.outboundSSRC = 0
+					slot.codecMime = ""
+				}
+				slot.mu.Unlock()
+				subPeer.mu.Unlock()
+				return false
+			}
 			subPeer.subs[pub.key] = slot
+			var emitReneg bool
+			var userID string
+			if isSDPStandby {
+				// Early-joining Web A peer gets immediate RTP on standby AND renegotiation signal
+				// so RenegotiateSDPPeer upgrades the opaque "room-..." slot to deterministic fdb-u-<uid>-{aud,cam,scr}.
+				subPeer.needsRenegotiation = true
+				emitReneg = true
+				userID = subPeer.userID
+			}
 			subPeer.mu.Unlock()
-			pub.addSubscriber(subPeer.id, slot)
+			if emitReneg {
+				e.emitEvent(PeerEvent{
+					Type:   "renegotiation_needed",
+					RoomID: r.id,
+					PeerID: subPeer.id,
+					UserID: userID,
+				})
+			}
 			return true
 		}
 		slot.mu.Unlock()
 	}
 
-	// 2. For Telegram tgcalls peers (single non-renegotiating audio m-line), multiplex additional
-	//    audio speakers smoothly onto the peer's existing bound audio slot.
-	if subPeer.mode == PeerModeTelegram && pub.kind == webrtc.RTPCodecTypeAudio {
-		var targetSlot *subSlot
-		if len(subPeer.standbyAudio) > 0 {
-			targetSlot = subPeer.standbyAudio[0]
-		} else {
-			for _, existing := range subPeer.subs {
-				if existing.kind == webrtc.RTPCodecTypeAudio {
-					targetSlot = existing
-					break
+	// 2. For Telegram tgcalls peers when all pre-allocated audio slots are full (>8 simultaneous tracks),
+	//    reclaim an idle/silent publisher's slot exclusively rather than ever multiplexing two Opus streams.
+	if subPeer.mode == PeerModeTelegram && pub.kind == webrtc.RTPCodecTypeAudio && len(subPeer.standbyAudio) > 0 {
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				subPeer.mu.Lock()
+				if subPeer.closed || subPeer.pc == nil {
+					subPeer.mu.Unlock()
+					return false
+				}
+				if _, already := subPeer.subs[pub.key]; already {
+					subPeer.mu.Unlock()
+					return true
+				}
+				// Claim any slot freed during a retry window before scanning for victims.
+				for _, slot := range subPeer.standbyAudio {
+					slot.mu.Lock()
+					if slot.boundPubKey == "" && slot.boundPub == nil {
+						slot.boundPubKey = pub.key
+						slot.boundPub = pub
+						slot.outboundSSRC = pub.outboundSSRC
+						slot.codecMime = pub.codec.MimeType
+						slot.mu.Unlock()
+						if !pub.addSubscriber(subPeer.id, slot) {
+							slot.mu.Lock()
+							if slot.boundPub == pub {
+								slot.boundPubKey = ""
+								slot.boundPub = nil
+								slot.outboundSSRC = 0
+								slot.codecMime = ""
+							}
+							slot.mu.Unlock()
+							subPeer.mu.Unlock()
+							return false
+						}
+						subPeer.subs[pub.key] = slot
+						subPeer.mu.Unlock()
+						return true
+					}
+					slot.mu.Unlock()
 				}
 			}
-		}
-		if targetSlot != nil {
-			targetSlot.mu.Lock()
-			targetSlot.sharedTG = true
-			targetSlot.mu.Unlock()
-			subPeer.subs[pub.key] = targetSlot
+
+			type candidate struct {
+				slot   *subSlot
+				oldPub *publishedTrack
+				pubID  string
+			}
+			cands := make([]candidate, 0, len(subPeer.standbyAudio))
+			for _, slot := range subPeer.standbyAudio {
+				slot.mu.Lock()
+				if slot.boundPub != nil && slot.boundPubKey != "" {
+					cands = append(cands, candidate{slot: slot, oldPub: slot.boundPub, pubID: slot.boundPub.publisherID})
+				}
+				slot.mu.Unlock()
+			}
 			subPeer.mu.Unlock()
-			pub.addSubscriber(subPeer.id, targetSlot)
+
+			var victim *candidate
+			var victimLastActive int64
+			r.mu.RLock()
+			for i := range cands {
+				owner := r.peers[cands[i].pubID]
+				if owner == nil || owner.muted.Load() || !owner.speaking.Load() {
+					var la int64
+					if owner != nil {
+						la = owner.lastActiveUnix.Load()
+					}
+					if victim == nil || la < victimLastActive {
+						v := cands[i]
+						victim = &v
+						victimLastActive = la
+					}
+				}
+			}
+			r.mu.RUnlock()
+
+			if victim == nil {
+				// All pre-allocated Telegram audio slots are currently held by active speakers; do not corrupt Opus state.
+				return false
+			}
+
+			subPeer.mu.Lock()
+			if subPeer.closed || subPeer.pc == nil {
+				subPeer.mu.Unlock()
+				return false
+			}
+			if _, already := subPeer.subs[pub.key]; already {
+				subPeer.mu.Unlock()
+				return true
+			}
+			victim.slot.mu.Lock()
+			if victim.slot.boundPub != victim.oldPub || victim.slot.boundPubKey != victim.oldPub.key {
+				// Another concurrent reclaimer already claimed or freed this slot; retry without evicting a fresh active speaker.
+				victim.slot.mu.Unlock()
+				subPeer.mu.Unlock()
+				continue
+			}
+			prevPub := victim.slot.boundPub
+			prevKey := victim.slot.boundPubKey
+			victim.slot.boundPubKey = pub.key
+			victim.slot.boundPub = pub
+			victim.slot.outboundSSRC = pub.outboundSSRC
+			victim.slot.codecMime = pub.codec.MimeType
+			victim.slot.mu.Unlock()
+
+			// Atomically detach prevPub and attach pub while holding subPeer.mu (lock order: subPeer.mu -> pub.mu).
+			if prevKey != "" {
+				delete(subPeer.subs, prevKey)
+			}
+			if prevPub != nil {
+				prevPub.removeSubscriber(subPeer.id)
+			}
+			if !pub.addSubscriber(subPeer.id, victim.slot) {
+				victim.slot.mu.Lock()
+				if victim.slot.boundPub == pub {
+					victim.slot.boundPubKey = ""
+					victim.slot.boundPub = nil
+					victim.slot.outboundSSRC = 0
+					victim.slot.codecMime = ""
+				}
+				victim.slot.mu.Unlock()
+				subPeer.mu.Unlock()
+				return false
+			}
+			subPeer.subs[pub.key] = victim.slot
+			subPeer.mu.Unlock()
 			return true
 		}
+		return false
+	}
+
+	if subPeer.mode == PeerModeTelegram {
+		// Telegram clients do not perform SDP renegotiation; wait until a pre-allocated slot frees up.
+		subPeer.mu.Unlock()
+		return false
 	}
 
 	pc := subPeer.pc
 	subPeer.mu.Unlock()
 
-	// 3. Dynamically attach a new TrackLocalStaticRTP to the subscriber's PeerConnection and signal renegotiation.
-	slot, err := e.createAndAddTrack(pc, subPeer.id, pub.codec, pub.publisherID, pub.key, false)
+	// 3. For Web A / SDP peers: dynamically attach a new TrackLocalStaticRTP with deterministic
+	//    Web A stream ID `fdb-u-<uid>-{aud,cam,scr}` and signal renegotiation.
+	streamID := formatWebTrackStreamID(pub.publisherUID(), pub.kind, pub.isPresentation)
+	trackID := formatWebTrackID(pub.publisherUID(), pub.kind, pub.isPresentation, pub.outboundSSRC)
+	slot, err := e.createAndAddTrack(pc, subPeer.id, pub.codec, streamID, trackID, false)
 	if err != nil {
 		return false
 	}
 	slot.boundPubKey = pub.key
+	slot.boundPub = pub
+	slot.outboundSSRC = pub.outboundSSRC
+	slot.codecMime = pub.codec.MimeType
 
 	subPeer.mu.Lock()
 	if subPeer.closed {
+		subPeer.mu.Unlock()
+		_ = pc.RemoveTrack(slot.sender)
+		return false
+	}
+	if _, already := subPeer.subs[pub.key]; already {
+		subPeer.mu.Unlock()
+		_ = pc.RemoveTrack(slot.sender)
+		return true
+	}
+	if !pub.addSubscriber(subPeer.id, slot) {
 		subPeer.mu.Unlock()
 		_ = pc.RemoveTrack(slot.sender)
 		return false
@@ -2059,8 +3856,6 @@ func (e *Engine) attachPublishedTrackToPeer(r *room, subPeer *peer, pub *publish
 	subPeer.needsRenegotiation = true
 	userID := subPeer.userID
 	subPeer.mu.Unlock()
-
-	pub.addSubscriber(subPeer.id, slot)
 
 	e.emitEvent(PeerEvent{
 		Type:   "renegotiation_needed",
@@ -2074,7 +3869,7 @@ func (e *Engine) attachPublishedTrackToPeer(r *room, subPeer *peer, pub *publish
 func (e *Engine) createAndAddTrack(pc *webrtc.PeerConnection, subscriberID string, codec webrtc.RTPCodecCapability, streamID, trackID string, isStandby bool) (*subSlot, error) {
 	safeStreamID := sanitizeTrackToken(streamID, "sfu-stream")
 	safeTrackID := sanitizeTrackToken(trackID, "sfu-track")
-	localTrack, err := webrtc.NewTrackLocalStaticRTP(codec, safeTrackID, safeStreamID)
+	localTrack, err := newSDPRTPTrack(codec, safeTrackID, safeStreamID)
 	if err != nil {
 		return nil, err
 	}
@@ -2099,9 +3894,36 @@ func (e *Engine) createAndAddTrack(pc *webrtc.PeerConnection, subscriberID strin
 	}
 	return &subSlot{
 		subscriberID: subscriberID,
-		track:        localTrack,
+		staticTrack:  localTrack,
 		sender:       sender,
 		kind:         kind,
+		isStandby:    isStandby,
+	}, nil
+}
+
+func (e *Engine) createAndAddTelegramTrack(pc *webrtc.PeerConnection, subscriberID string, codec webrtc.RTPCodecCapability, streamID, trackID string, isStandby bool) (*subSlot, error) {
+	safeStreamID := sanitizeTrackToken(streamID, "tg-stream")
+	safeTrackID := sanitizeTrackToken(trackID, "tg-track")
+	localTrack := newTGDynamicSSRCTrack(codec, safeTrackID, safeStreamID)
+	sender, err := pc.AddTrack(localTrack)
+	if err != nil {
+		return nil, err
+	}
+
+	e.spawnTracked(func() {
+		buf := make([]byte, 1500)
+		for {
+			if _, _, err := sender.Read(buf); err != nil {
+				return
+			}
+		}
+	})
+
+	return &subSlot{
+		subscriberID: subscriberID,
+		tgTrack:      localTrack,
+		sender:       sender,
+		kind:         localTrack.Kind(),
 		isStandby:    isStandby,
 	}, nil
 }
@@ -2111,7 +3933,9 @@ func (e *Engine) readTrackLoop(r *room, publisher *peer, pub *publishedTrack, au
 		// Remove ended track from publisher and subscribers cleanly.
 		r.mu.Lock()
 		publisher.mu.Lock()
-		delete(publisher.published, pub.key)
+		if publisher.published[pub.key] == pub {
+			delete(publisher.published, pub.key)
+		}
 		publisher.mu.Unlock()
 		removals := e.detachPublishedTracksLocked(r, []*publishedTrack{pub})
 		r.mu.Unlock()
@@ -2130,6 +3954,9 @@ func (e *Engine) readTrackLoop(r *room, publisher *peer, pub *publishedTrack, au
 		}
 
 		if pub.kind == webrtc.RTPCodecTypeAudio {
+			if pub.isPresentation && publisher.disallowPresentation.Load() {
+				continue
+			}
 			// Server-side audio mute enforcement: drop audio packets at SFU level while keeping socket drained.
 			if publisher.muted.Load() {
 				if publisher.speaking.Swap(false) {
@@ -2146,8 +3973,11 @@ func (e *Engine) readTrackLoop(r *room, publisher *peer, pub *publishedTrack, au
 
 			publisher.audioPackets.Add(1)
 			publisher.lastActiveUnix.Store(time.Now().Unix())
-			e.updateAudioSpeakerState(r, publisher, pkt, audioLevelExtID)
+			e.updateAudioSpeakerState(r, publisher, pub, pkt, audioLevelExtID)
 		} else {
+			if (!pub.isPresentation && publisher.disallowVideo.Load()) || (pub.isPresentation && publisher.disallowPresentation.Load()) {
+				continue
+			}
 			publisher.videoPackets.Add(1)
 			publisher.lastActiveUnix.Store(time.Now().Unix())
 		}
@@ -2156,7 +3986,7 @@ func (e *Engine) readTrackLoop(r *room, publisher *peer, pub *publishedTrack, au
 	}
 }
 
-func (e *Engine) updateAudioSpeakerState(r *room, publisher *peer, pkt *rtp.Packet, audioLevelExtID uint8) {
+func (e *Engine) updateAudioSpeakerState(r *room, publisher *peer, pub *publishedTrack, pkt *rtp.Packet, audioLevelExtID uint8) {
 	isVoice := false
 	parsedExt := false
 
@@ -2185,13 +4015,31 @@ func (e *Engine) updateAudioSpeakerState(r *room, publisher *peer, pkt *rtp.Pack
 			UserID:   publisher.userID,
 			Speaking: isVoice,
 		})
+		// If this speaker just became active and had been evicted from a crowded Telegram peer's slots, re-attach.
+		if isVoice && pub != nil {
+			r.mu.RLock()
+			var tgPeers []*peer
+			for id, other := range r.peers {
+				if id != publisher.id && other.mode == PeerModeTelegram {
+					tgPeers = append(tgPeers, other)
+				}
+			}
+			r.mu.RUnlock()
+			for _, other := range tgPeers {
+				e.attachPublishedTrackToPeer(r, other, pub)
+			}
+		}
 	}
 }
 
-func (p *publishedTrack) addSubscriber(peerID string, slot *subSlot) {
+func (p *publishedTrack) addSubscriber(peerID string, slot *subSlot) bool {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
 	p.subscribers[peerID] = slot
-	p.mu.Unlock()
+	return true
 }
 
 func (p *publishedTrack) removeSubscriber(peerID string) {
@@ -2213,7 +4061,7 @@ func (p *publishedTrack) fanOut(pkt *rtp.Packet) {
 	p.mu.RUnlock()
 
 	for _, slot := range slots {
-		slot.writeRTP(p.key, pkt)
+		slot.writeRTP(p, pkt)
 	}
 }
 
@@ -2236,6 +4084,39 @@ func appendUniqueSSRC(list []uint32, ssrc uint32) []uint32 {
 		}
 	}
 	return append(list, ssrc)
+}
+
+// formatWebTrackStreamID formats deterministic Web A stream IDs matching groupCallMesh.ts:
+//   - audio:        fdb-u-<uid>-aud
+//   - camera video: fdb-u-<uid>-cam
+//   - screen share: fdb-u-<uid>-scr
+func formatWebTrackStreamID(uid string, kind webrtc.RTPCodecType, isPresentation bool) string {
+	suffix := "aud"
+	if kind == webrtc.RTPCodecTypeVideo {
+		if isPresentation {
+			suffix = "scr"
+		} else {
+			suffix = "cam"
+		}
+	}
+	cleanUID := sanitizeTrackToken(uid, "peer")
+	maxUIDLen := 64 - len("fdb-u-") - 1 - len(suffix)
+	if len(cleanUID) > maxUIDLen {
+		cleanUID = cleanUID[:maxUIDLen]
+	}
+	return fmt.Sprintf("fdb-u-%s-%s", cleanUID, suffix)
+}
+
+func formatWebTrackID(uid string, kind webrtc.RTPCodecType, isPresentation bool, ssrc uint32) string {
+	base := formatWebTrackStreamID(uid, kind, isPresentation)
+	if ssrc == 0 {
+		return base
+	}
+	prefix := fmt.Sprintf("t%x-", ssrc)
+	if len(prefix)+len(base) <= 64 {
+		return prefix + base
+	}
+	return base
 }
 
 func sanitizeTrackToken(raw, fallback string) string {

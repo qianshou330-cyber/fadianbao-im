@@ -145,6 +145,8 @@ func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
 	isAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
 	showPresence := isAdmin || settings.Features.AllowOnlinePresence
 	allowOriginal, hideRecalled := antiRecallVisibility(settings, claims.Role)
+	allowDrafts := s.checkFeature(r.Context(), claims, "allow_cloud_drafts")
+	lastMsgs := make([]*models.AuditMessage, 0, len(dialogs))
 
 	for i := range dialogs {
 		if dialogs[i].Group != nil {
@@ -176,13 +178,28 @@ func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if dialogs[i].LastMessage != nil {
-				s.hydrateAuditMessageMedia(r.Context(), dialogs[i].LastMessage)
+				s.hydrateAuditMessageMediaOnly(r.Context(), dialogs[i].LastMessage)
+				lastMsgs = append(lastMsgs, dialogs[i].LastMessage)
 			}
+		}
+		auditKey := auditChannelKey(claims.UID, dialogs[i].ChannelID, dialogs[i].ChannelType)
+		if viewer != nil && viewer.Username != "" {
+			if mentions, mErr := s.store.ListUnreadMentions(r.Context(), claims.UID, viewer.Username, auditKey, dialogs[i].ChannelType, 100); mErr == nil {
+				dialogs[i].UnreadMentionsCount = len(mentions)
+			}
+		}
+		if reacts, rErr := s.store.ListUnreadReactions(r.Context(), claims.UID, auditKey, dialogs[i].ChannelType, 100); rErr == nil {
+			dialogs[i].UnreadReactionsCount = len(reacts)
+		}
+		if !allowDrafts {
+			dialogs[i].DraftText = ""
+			dialogs[i].DraftReplyTo = ""
 		}
 		if settings.Features.GlobalProtectContent && !(settings.AdminBypassFlags && isAdmin) {
 			dialogs[i].ProtectContent = true
 		}
 	}
+	s.backfillAuditMessagePtrsReactions(r.Context(), lastMsgs)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"dialogs":     dialogs,
@@ -861,6 +878,10 @@ func (s *Server) handleClearAllChannelPins(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
+	if !s.checkFeature(r.Context(), claims, "allow_cloud_drafts") {
+		writeJSON(w, http.StatusOK, map[string]any{"drafts": []models.UserDraft{}})
+		return
+	}
 	drafts, err := s.store.ListDrafts(r.Context(), claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -870,6 +891,9 @@ func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_cloud_drafts") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		ChannelID    string `json:"channel_id"`
@@ -1062,23 +1086,147 @@ func (s *Server) handleRescheduleMessage(w http.ResponseWriter, r *http.Request)
 	if !s.requireFeature(w, r, "allow_scheduled_messages") {
 		return
 	}
-	claims := getClaims(r.Context())
-	id := chi.URLParam(r, "id")
-	var req struct {
-		SendAt string `json:"send_at"`
+	if s.rejectIfMuted(w, r) {
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	claims := getClaims(r.Context())
+	id := strings.TrimSpace(chi.URLParam(r, "id"))
+	var req struct {
+		SendAt  string         `json:"send_at"`
+		Payload map[string]any `json:"payload"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	ts, err := time.Parse(time.RFC3339, req.SendAt)
+	if req.Payload != nil {
+		if !s.requireFeature(w, r, "allow_message_edit") {
+			return
+		}
+	}
+	sm, err := s.lookupScheduledForEdit(r.Context(), id, id)
+	if err != nil || sm == nil {
+		writeErr(w, http.StatusNotFound, "定时消息不存在")
+		return
+	}
+	if sm.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅可编辑自己的定时消息")
+		return
+	}
+	if sm.Status != "pending" {
+		writeErr(w, http.StatusBadRequest, "仅待发送的定时消息可修改")
+		return
+	}
+	if req.Payload != nil {
+		var newSendAt *time.Time
+		if strings.TrimSpace(req.SendAt) != "" {
+			ts, pErr := time.Parse(time.RFC3339, strings.TrimSpace(req.SendAt))
+			if pErr != nil {
+				writeErr(w, http.StatusBadRequest, "invalid send_at")
+				return
+			}
+			newSendAt = &ts
+		}
+		var existing map[string]any
+		_ = json.Unmarshal([]byte(sm.PayloadJSON), &existing)
+		if existing == nil {
+			existing = map[string]any{"type": models.MsgTypeText}
+		}
+		normalizeMessageTextPayload(req.Payload)
+		effMsgType := intFromAny(existing["type"])
+		if effMsgType == 0 {
+			effMsgType = models.MsgTypeText
+		}
+		isGIF := false
+		fid, _ := req.Payload["file_id"].(string)
+		rawURL, _ := req.Payload["url"].(string)
+		if strings.TrimSpace(fid) != "" || strings.TrimSpace(rawURL) != "" {
+			mt := intFromAny(req.Payload["type"])
+			if mt == 0 {
+				mt = intFromAny(req.Payload["msg_type"])
+			}
+			var hasSpoilerPtr *bool
+			if hs, okHS := req.Payload["has_spoiler"].(bool); okHS {
+				hasSpoilerPtr = &hs
+			}
+			patch := restEditMediaPatch{
+				FileID:       fid,
+				URL:          rawURL,
+				MimeType:     firstStringField(req.Payload, "mime_type"),
+				FileName:     firstStringField(req.Payload, "file_name"),
+				SizeBytes:    int64(intFromAny(req.Payload["size_bytes"])),
+				Width:        intFromAny(req.Payload["width"]),
+				Height:       intFromAny(req.Payload["height"]),
+				MsgType:      mt,
+				Kind:         firstStringField(req.Payload, "kind"),
+				IsGIF:        req.Payload["is_gif"] == true,
+				IsAnimated:   req.Payload["is_animated"] == true,
+				NoSound:      req.Payload["no_sound"] == true,
+				ThumbURL:     firstStringField(req.Payload, "thumb_url"),
+				PreviewURL:   firstStringField(req.Payload, "preview_url"),
+				DisplayURL:   firstStringField(req.Payload, "display_url"),
+				PosterURL:    firstStringField(req.Payload, "poster_url"),
+				ThumbDataURI: firstStringField(req.Payload, "thumb_data_uri"),
+				HasSpoiler:   hasSpoilerPtr,
+			}
+			var ok bool
+			effMsgType, isGIF, ok = s.validateAndApplyReplacementMedia(w, r, claims, existing, patch)
+			if !ok {
+				return
+			}
+		}
+		if txt, hasTxt := req.Payload["text"].(string); hasTxt {
+			existing["text"] = txt
+		}
+		if ents, hasEnts := req.Payload["entities"]; hasEnts {
+			if entsSlice, okSlice := ents.([]any); okSlice && len(entsSlice) > 0 {
+				existing["entities"] = entsSlice
+			} else {
+				delete(existing, "entities")
+			}
+		}
+		if code, errMsg := s.authorizePayloadMediaRefsForScheduled(r.Context(), claims, existing, sm.ID); code != 0 {
+			writeErr(w, code, errMsg)
+			return
+		}
+		if code, detail := ValidatePayloadAntiBomb(existing, effMsgType); code != "" {
+			writeValidationErr(w, code, detail)
+			return
+		}
+		if sm.ChannelType == models.ChannelTypeGroup {
+			if g, gErr := s.store.GetGroup(r.Context(), sm.ChannelID); gErr == nil && g != nil {
+				if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, g, effMsgType, isGIF, false); code != 0 {
+					writeErr(w, code, errMsg)
+					return
+				}
+			}
+		}
+		newBytes, _ := json.Marshal(existing)
+		updated, uErr := s.store.UpdateScheduledMessage(r.Context(), sm.ID, sm.OwnerUID, string(newBytes), newSendAt)
+		if uErr != nil {
+			if errors.Is(uErr, store.ErrNotFound) {
+				writeErr(w, http.StatusBadRequest, "仅待发送的定时消息可修改")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, uErr.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"scheduled": updated})
+		return
+	}
+
+	ts, err := time.Parse(time.RFC3339, strings.TrimSpace(req.SendAt))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid send_at")
 		return
 	}
-	updated, err := s.store.UpdateScheduledMessageTime(r.Context(), claims.UID, id, ts)
+	updated, err := s.store.UpdateScheduledMessage(r.Context(), sm.ID, sm.OwnerUID, "", &ts)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "定时消息不存在")
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusBadRequest, "仅待发送的定时消息可修改")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"scheduled": updated})

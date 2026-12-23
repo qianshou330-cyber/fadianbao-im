@@ -140,6 +140,9 @@ func TestRound26SFUUnifiedMTProtoAndWebGroupCallE2E(t *testing.T) {
 	if connUpd == nil || !strings.Contains(connUpd.Params.Data, `"transport"`) || !strings.Contains(connUpd.Params.Data, `"candidates"`) {
 		t.Fatalf("expected valid tgcalls UpdateGroupCallConnection JSON, got %#v", connUpd)
 	}
+	if !strings.Contains(connUpd.Params.Data, `"endpoint":"v_`+u1.UID+`"`) {
+		t.Fatalf("expected video.endpoint=v_%s in join connection JSON, got %s", u1.UID, connUpd.Params.Data)
+	}
 
 	// 7. Web A client B joins the EXACT SAME SFU room via REST POST /api/v1/groups/{id}/call/sfu-join
 	pcB, err := webrtc.NewPeerConnection(webrtc.Configuration{})
@@ -185,6 +188,10 @@ func TestRound26SFUUnifiedMTProtoAndWebGroupCallE2E(t *testing.T) {
 	if sfuJoinResp["sfu_enabled"] != true || !strings.Contains(sfuJoinResp["sdp_answer"].(string), "v=0") {
 		t.Fatalf("unexpected Web A sfu-join response: %#v", sfuJoinResp)
 	}
+	streamIDs, _ := sfuJoinResp["stream_ids"].(map[string]any)
+	if streamIDs["audio"] != "fdb-u-"+u2.UID+"-aud" || streamIDs["video"] != "fdb-u-"+u2.UID+"-cam" || streamIDs["presentation"] != "fdb-u-"+u2.UID+"-scr" {
+		t.Fatalf("expected deterministic Web A stream_ids for %s, got %#v", u2.UID, streamIDs)
+	}
 
 	// 8. Native MTProto PhoneGetGroupParticipants sees BOTH native Peer A and Web A Peer B!
 	partsObj, err := callRPC(t, gw, sess1, &tg.PhoneGetGroupParticipantsRequest{
@@ -228,8 +235,9 @@ func TestRound26SFUUnifiedMTProtoAndWebGroupCallE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PhoneJoinGroupCallPresentation: %v", err)
 	}
-	if !strings.Contains(presObj.(*tg.Updates).Updates[0].(*tg.UpdateGroupCallConnection).Params.Data, `"transport"`) {
-		t.Fatalf("expected presentation transport JSON")
+	presData := presObj.(*tg.Updates).Updates[0].(*tg.UpdateGroupCallConnection).Params.Data
+	if !strings.Contains(presData, `"transport"`) || !strings.Contains(presData, `"endpoint":"p_`+u1.UID+`"`) {
+		t.Fatalf("expected presentation transport JSON with endpoint p_%s, got %s", u1.UID, presData)
 	}
 	if _, err := callRPC(t, gw, sess1, &tg.PhoneLeaveGroupCallPresentationRequest{Call: inCall}); err != nil {
 		t.Fatalf("PhoneLeaveGroupCallPresentation: %v", err)

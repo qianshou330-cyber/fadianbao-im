@@ -28,6 +28,7 @@ import { getServerTime } from '../../../util/serverTime';
 import { runSettingsAction } from '../../../util/settingsActions';
 import { resolveSettingsLink } from '../../../util/settingsLinks';
 import { getChatThemeEntry, RESET_WALLPAPER_SETTINGS } from '../../../util/wallpaper';
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { callApi } from '../../../api/gramjs';
 import { buildApiInputPrivacyRules } from '../../helpers';
 import { addActionHandler, getGlobal, getPromiseActions, setGlobal } from '../../index';
@@ -267,6 +268,7 @@ addActionHandler('loadChatThemes', async (global): Promise<void> => {
 const CHAT_THEME_KEYS: ThemeKey[] = ['light', 'dark'];
 
 addActionHandler('applyChatTheme', (global, actions, { emoticon, tabId = getCurrentTabId() }): ActionReturnType => {
+  if (emoticon && !fdbFeatureFlags.isAllowed('allow_chat_themes')) return global;
   const chatTheme = global.settings.chatThemes?.find((theme) => theme.emoticon === emoticon);
   if (emoticon && !chatTheme) return global;
 

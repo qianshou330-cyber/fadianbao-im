@@ -1,10 +1,13 @@
 import {
   memo, useEffect,
-  useMemo,
+  useMemo, useState,
 } from '../../../lib/teact/teact';
-import { getActions } from '../../../global';
+import { getActions, getGlobal } from '../../../global';
 
-import type { ApiAttachMenuPeerType, ApiFormattedText, ApiMessage } from '../../../api/types';
+import type {
+  ApiAttachMenuPeerType, ApiContact, ApiFormattedText, ApiLocation, ApiMessage,
+} from '../../../api/types';
+import { MAIN_THREAD_ID } from '../../../api/types';
 import type { GlobalState } from '../../../global/types';
 import type { MessageListType, ThemeKey, ThreadId } from '../../../types';
 
@@ -33,9 +36,12 @@ import useLastCallback from '../../../hooks/useLastCallback';
 import useMouseInside from '../../../hooks/useMouseInside';
 
 import Icon from '../../common/icons/Icon';
+import Button from '../../ui/Button';
+import InputText from '../../ui/InputText';
 import Menu from '../../ui/Menu';
 import MenuItem from '../../ui/MenuItem';
 import MenuSeparator from '../../ui/MenuSeparator';
+import Modal from '../../ui/Modal';
 import ResponsiveHoverButton from '../../ui/ResponsiveHoverButton';
 import AttachBotItem from './AttachBotItem';
 import FormattedDateModal from './FormattedDateModal';
@@ -114,17 +120,33 @@ const AttachMenu = ({
     openMusicPicker,
     updateAttachmentSettings,
     openWalletTransferLink,
+    sendMessage,
+    showNotification,
   } = getActions();
   const oldWalletBotId = useSelector(selectOldWalletBotId);
   const [isAttachMenuOpen, openAttachMenu, closeAttachMenu] = useFlag();
   const [handleMouseEnter, handleMouseLeave, markMouseInside] = useMouseInside(isAttachMenuOpen, closeAttachMenu);
   const [isDateModalOpen, openDateModal, closeDateModal] = useFlag();
+  const [isLocationModalOpen, openLocationModal, closeLocationModal] = useFlag();
+  const [isContactModalOpen, openContactModal, closeContactModal] = useFlag();
+
+  const [locLat, setLocLat] = useState('');
+  const [locLong, setLocLong] = useState('');
+  const [locTitle, setLocTitle] = useState('');
+  const [locAddress, setLocAddress] = useState('');
+  const [isLocating, setIsLocating] = useState(false);
+
+  const [contactFirstName, setContactFirstName] = useState('');
+  const [contactLastName, setContactLastName] = useState('');
+  const [contactPhone, setContactPhone] = useState('');
 
   const { isAllowed } = useFdbFeatureFlags();
   const effectivePhotos = canSendPhotos && isAllowed('allow_send_image');
   const effectiveVideos = canSendVideos && isAllowed('allow_send_video');
   const effectiveDocuments = canSendDocuments && isAllowed('allow_send_file');
   const effectivePolls = canAttachPolls && isAllowed('allow_create_poll');
+  const allowLocationShare = isAllowed('allow_location_share');
+  const allowContactShare = isAllowed('allow_contact_share');
   const canSendVideoAndPhoto = effectivePhotos && effectiveVideos;
   const canSendVideoOrPhoto = effectivePhotos || effectiveVideos;
 
@@ -231,7 +253,125 @@ const AttachMenu = ({
     openWalletTransferLink({ userId: chatId, shouldCloseAfterSend: true });
   });
 
-  if (!isButtonVisible && !isDateModalOpen) {
+  const handleRequestBrowserLocation = useLastCallback(() => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      showNotification({ message: '当前浏览器不支持定位，请手动输入经纬度' });
+      return;
+    }
+    setIsLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLocLat(pos.coords.latitude.toFixed(6));
+        setLocLong(pos.coords.longitude.toFixed(6));
+        setIsLocating(false);
+      },
+      () => {
+        setIsLocating(false);
+        showNotification({ message: '未能获取当前位置，请检查定位权限或手动输入坐标' });
+      },
+      { enableHighAccuracy: true, timeout: 8000 },
+    );
+  });
+
+  const handleLocationMenuClick = useLastCallback(() => {
+    closeAttachMenu();
+    if (!allowLocationShare) return;
+    openLocationModal();
+  });
+
+  const handleSubmitLocation = useLastCallback(() => {
+    if (!allowLocationShare) {
+      closeLocationModal();
+      return;
+    }
+    const lat = Number(locLat.trim());
+    const long = Number(locLong.trim());
+    if (!Number.isFinite(lat) || !Number.isFinite(long) || lat < -90 || lat > 90 || long < -180 || long > 180) {
+      showNotification({ message: '请输入有效的纬度（-90~90）与经度（-180~180）' });
+      return;
+    }
+    const title = locTitle.trim();
+    const address = locAddress.trim();
+    const location: ApiLocation = (title || address)
+      ? {
+        mediaType: 'venue',
+        geo: { lat, long, accessHash: '0' },
+        title: title || address,
+        address: address || title,
+        provider: '',
+        venueId: '',
+        venueType: '',
+      }
+      : {
+        mediaType: 'geo',
+        geo: { lat, long, accessHash: '0' },
+      };
+    sendMessage({
+      messageList: {
+        chatId,
+        threadId: threadId ?? MAIN_THREAD_ID,
+        type: messageListType,
+      },
+      location,
+    });
+    setLocTitle('');
+    setLocAddress('');
+    closeLocationModal();
+  });
+
+  const handleContactMenuClick = useLastCallback(() => {
+    closeAttachMenu();
+    if (!allowContactShare) return;
+    openContactModal();
+  });
+
+  const handleSendContactCard = useLastCallback((contact: ApiContact) => {
+    if (!allowContactShare) {
+      closeContactModal();
+      return;
+    }
+    sendMessage({
+      messageList: {
+        chatId,
+        threadId: threadId ?? MAIN_THREAD_ID,
+        type: messageListType,
+      },
+      contact,
+    });
+    setContactFirstName('');
+    setContactLastName('');
+    setContactPhone('');
+    closeContactModal();
+  });
+
+  const handleSubmitManualContact = useLastCallback(() => {
+    const firstName = contactFirstName.trim();
+    const lastName = contactLastName.trim();
+    const phoneNumber = contactPhone.trim();
+    if (!firstName && !phoneNumber) {
+      showNotification({ message: '请至少填写联系人姓名或电话号码' });
+      return;
+    }
+    handleSendContactCard({
+      mediaType: 'contact',
+      firstName: firstName || phoneNumber,
+      lastName,
+      phoneNumber,
+      userId: '0',
+    });
+  });
+
+  const quickContacts = useMemo(() => {
+    if (!isContactModalOpen) return [];
+    const global = getGlobal();
+    const ids = global.contactList?.userIds || [];
+    return ids
+      .map((id) => global.users.byId[id])
+      .filter((u): u is NonNullable<typeof u> => Boolean(u && !u.isSelf && (u.firstName || u.phoneNumber)))
+      .slice(0, 30);
+  }, [isContactModalOpen]);
+
+  if (!isButtonVisible && !isDateModalOpen && !isLocationModalOpen && !isContactModalOpen) {
     return undefined;
   }
 
@@ -309,12 +449,27 @@ const AttachMenu = ({
                       {lang(!effectiveDocuments && canSendAudios ? 'InputAttachPopoverMusic' : 'AttachDocument')}
                     </MenuItem>
                   )}
+                {canSendAudios && isAllowed('allow_send_file') && !editingMessage && !isPhotoOrVideo && (
+                  <MenuItem icon="music-note" onClick={handleMusicSelect} testId="attach-music">
+                    {lang('AttachMusic')}
+                  </MenuItem>
+                )}
                 {effectiveDocuments && shouldCollectDebugLogs && (
                   <MenuItem icon="bug" onClick={handleSendLogs}>
                     {lang('DebugSendLogs')}
                   </MenuItem>
                 )}
               </>
+            )}
+            {canAttachMedia && !editingMessage && allowLocationShare && (
+              <MenuItem icon="location" onClick={handleLocationMenuClick} testId="attach-location">
+                {lang('AttachLocation')}
+              </MenuItem>
+            )}
+            {canAttachMedia && !editingMessage && allowContactShare && (
+              <MenuItem icon="user" onClick={handleContactMenuClick} testId="attach-contact">
+                {lang('AttachContact')}
+              </MenuItem>
             )}
             {effectivePolls && !editingMessage && (
               <MenuItem icon="poll" onClick={handlePollCreate}>{lang('Poll')}</MenuItem>
@@ -352,6 +507,99 @@ const AttachMenu = ({
         onClose={closeDateModal}
         onSubmit={onDateInsert}
       />
+      <Modal
+        isOpen={isLocationModalOpen}
+        onClose={closeLocationModal}
+        title={lang('AttachLocation')}
+        hasCloseButton
+      >
+        <div className="modal-content">
+          <Button
+            size="smaller"
+            color="secondary"
+            isLoading={isLocating}
+            onClick={handleRequestBrowserLocation}
+            className="mb-3"
+          >
+            获取当前位置
+          </Button>
+          <InputText
+            label="纬度 (Latitude)"
+            value={locLat}
+            onChange={(e) => setLocLat(e.currentTarget.value)}
+            placeholder="例如 31.2304"
+          />
+          <InputText
+            label="经度 (Longitude)"
+            value={locLong}
+            onChange={(e) => setLocLong(e.currentTarget.value)}
+            placeholder="例如 121.4737"
+          />
+          <InputText
+            label="地点名称（可选）"
+            value={locTitle}
+            onChange={(e) => setLocTitle(e.currentTarget.value)}
+          />
+          <InputText
+            label="详细地址（可选）"
+            value={locAddress}
+            onChange={(e) => setLocAddress(e.currentTarget.value)}
+          />
+          <div className="dialog-buttons mt-3">
+            <Button isText onClick={closeLocationModal}>{lang('Cancel')}</Button>
+            <Button isText onClick={handleSubmitLocation}>{lang('Send')}</Button>
+          </div>
+        </div>
+      </Modal>
+      <Modal
+        isOpen={isContactModalOpen}
+        onClose={closeContactModal}
+        title={lang('AttachContact')}
+        hasCloseButton
+      >
+        <div className="modal-content">
+          {quickContacts.length > 0 && (
+            <div className="mb-3" style="max-height: 180px; overflow-y: auto;">
+              {quickContacts.map((u) => (
+                <Button
+                  key={u.id}
+                  size="smaller"
+                  color="translucent"
+                  className="mb-1"
+                  onClick={() => handleSendContactCard({
+                    mediaType: 'contact',
+                    firstName: u.firstName || u.phoneNumber || '联系人',
+                    lastName: u.lastName || '',
+                    phoneNumber: u.phoneNumber || '',
+                    userId: u.id,
+                  })}
+                >
+                  {[u.firstName, u.lastName].filter(Boolean).join(' ')}{u.phoneNumber ? ` (${u.phoneNumber})` : ''}
+                </Button>
+              ))}
+            </div>
+          )}
+          <InputText
+            label="姓名"
+            value={contactFirstName}
+            onChange={(e) => setContactFirstName(e.currentTarget.value)}
+          />
+          <InputText
+            label="备注/姓氏（可选）"
+            value={contactLastName}
+            onChange={(e) => setContactLastName(e.currentTarget.value)}
+          />
+          <InputText
+            label="电话号码"
+            value={contactPhone}
+            onChange={(e) => setContactPhone(e.currentTarget.value)}
+          />
+          <div className="dialog-buttons mt-3">
+            <Button isText onClick={closeContactModal}>{lang('Cancel')}</Button>
+            <Button isText onClick={handleSubmitManualContact}>{lang('Send')}</Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 };

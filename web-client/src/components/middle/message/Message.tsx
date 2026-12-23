@@ -652,8 +652,13 @@ const Message = ({
 
   const withVoiceTranscription = Boolean(!isTranscriptionHidden && (isTranscriptionError || transcribedText));
 
+  const allowChannelComments = fdbFlags.isAllowed('allow_channel_comments');
+  const effectiveRepliesThreadInfo = repliesThreadInfo?.isCommentsInfo && !allowChannelComments
+    ? undefined
+    : repliesThreadInfo;
+
   const hasStoryReply = Boolean(storyReplyInfo);
-  const hasThread = Boolean(repliesThreadInfo) && messageListType === 'thread';
+  const hasThread = Boolean(effectiveRepliesThreadInfo) && messageListType === 'thread';
   const isUnsupported = isMessageUnsupported(message);
   const isCustomShape = !withVoiceTranscription && getMessageCustomShape(message);
   const hasAnimatedEmoji = isCustomShape && (animatedEmoji || animatedCustomEmoji);
@@ -969,8 +974,10 @@ const Message = ({
 
   const phoneCall = action?.type === 'phoneCall' ? action : undefined;
 
-  const commentsThreadInfo = repliesThreadInfo?.isCommentsInfo ? repliesThreadInfo : undefined;
-  const isLocalWithCommentButton = hasLinkedChat && isChannel && isLocal;
+  const commentsThreadInfo = effectiveRepliesThreadInfo?.isCommentsInfo
+    ? effectiveRepliesThreadInfo
+    : undefined;
+  const isLocalWithCommentButton = allowChannelComments && hasLinkedChat && isChannel && isLocal;
 
   const isMediaWithCommentButton = (commentsThreadInfo || isLocalWithCommentButton)
     && !isInDocumentGroupNotLast
@@ -1011,8 +1018,8 @@ const Message = ({
     asForwarded,
     hasThread: hasThread && !noComments,
     forceSenderName,
-    hasCommentCounter: hasThread && repliesThreadInfo.messagesCount !== undefined
-      && repliesThreadInfo.messagesCount > 0,
+    hasCommentCounter: hasThread && effectiveRepliesThreadInfo?.messagesCount !== undefined
+      && effectiveRepliesThreadInfo.messagesCount > 0,
     hasBottomCommentButton: withCommentButton && !isCustomShape,
     hasActionButton: canForward || canFocus || (withCommentButton && isCustomShape),
     hasReactions,
@@ -1525,6 +1532,7 @@ const Message = ({
             isSelected={isSelected}
             onMediaClick={handleDocumentClick}
             onCancelUpload={handleCancelUpload}
+            noDownload={!effectiveCanDownloadMedia}
             isDownloading={isDownloading}
             shouldWarnAboutFiles={shouldWarnAboutFiles}
           />
@@ -1805,7 +1813,7 @@ const Message = ({
     return (
       <span className="forward-title-container">
         {asForwarded && (
-          <Icon name={forwardInfo?.hiddenUserName ? 'forward' : 'share-filled'} />
+          <Icon name={(!senderPeer && forwardInfo?.hiddenUserName) ? 'forward' : 'share-filled'} />
         )}
         {asForwarded && (
           <span className="forward-title">
@@ -1909,7 +1917,7 @@ const Message = ({
           <span
             className={buildClassName(
               'message-title-name-container',
-              forwardInfo?.hiddenUserName ? 'sender-hidden' : 'interactive',
+              (!senderPeer && forwardInfo?.hiddenUserName) ? 'sender-hidden' : 'interactive',
             )}
             dir="ltr"
           >

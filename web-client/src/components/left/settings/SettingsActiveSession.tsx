@@ -39,13 +39,6 @@ const SettingsActiveSession = ({
 
   const renderingSession = useCurrentOrPrev(session, true);
 
-  const handleSecretChatsStateChange = useCallback(() => {
-    changeSessionSettings({
-      hash: session!.hash,
-      areSecretChatsEnabled: !session!.areSecretChatsEnabled,
-    });
-  }, [changeSessionSettings, session]);
-
   const handleCallsStateChange = useCallback(() => {
     changeSessionSettings({
       hash: session!.hash,
@@ -108,37 +101,35 @@ const SettingsActiveSession = ({
           </>
         )}
 
-        <dt>{lang('SessionPreviewLocation')}</dt>
-        <dd>{getSessionLocation(renderingSession)}</dd>
+        {(() => {
+          const location = getSessionLocation(renderingSession);
+          if (!location || location === renderingSession.ip) return undefined;
+          return (
+            <>
+              <dt>{lang('SessionPreviewLocation')}</dt>
+              <dd>{location}</dd>
+            </>
+          );
+        })()}
       </dl>
 
       <p className={styles.note}>{lang('SessionPreviewIpDesc')}</p>
 
-      <h4 className={styles.actionHeader}>{lang('AuthSessionsViewAcceptTitle')}</h4>
-
-      <Row
-        title={lang('SessionPreviewAcceptSecret')}
-        after={(
-          <Switch
-            id="accept_secrets"
-            checked={renderingSession.areSecretChatsEnabled}
-          />
-        )}
-        dividerInset={RowDividerInset.WideRegular}
-        onClick={handleSecretChatsStateChange}
-      />
       {areCallsAllowed && (
-        <Row
-          title={lang('SessionPreviewAcceptCalls')}
-          after={(
-            <Switch
-              id="accept_calls"
-              checked={renderingSession.areCallsEnabled}
-            />
-          )}
-          dividerInset={RowDividerInset.WideRegular}
-          onClick={handleCallsStateChange}
-        />
+        <>
+          <h4 className={styles.actionHeader}>{lang('AuthSessionsViewAcceptTitle')}</h4>
+          <Row
+            title={lang('SessionPreviewAcceptCalls')}
+            after={(
+              <Switch
+                id="accept_calls"
+                checked={renderingSession.areCallsEnabled}
+              />
+            )}
+            dividerInset={RowDividerInset.WideRegular}
+            onClick={handleCallsStateChange}
+          />
+        </>
       )}
       <div className="dialog-buttons mt-2">
         <Button

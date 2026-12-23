@@ -109,7 +109,7 @@ func mediaMapReferencesFileID(obj map[string]any, fileID string) bool {
 // auditMessageReferencesMediaFile verifies that a non-text AuditMessage references fileID
 // in an explicit structured media field (never in plain text/caption or MsgTypeText).
 func auditMessageReferencesMediaFile(msg *models.AuditMessage, fileID string) bool {
-	if msg == nil || fileID == "" || msg.MsgType == models.MsgTypeText {
+	if msg == nil || fileID == "" || (msg.MsgType == models.MsgTypeText && !strings.Contains(msg.PayloadJSON, `"edited_msg_type"`)) {
 		return false
 	}
 	if !strings.Contains(msg.PayloadJSON, fileID) {
@@ -118,6 +118,11 @@ func auditMessageReferencesMediaFile(msg *models.AuditMessage, fileID string) bo
 	var payload map[string]any
 	if err := json.Unmarshal([]byte(msg.PayloadJSON), &payload); err != nil || payload == nil {
 		return false
+	}
+	if msg.MsgType == models.MsgTypeText {
+		if emt, ok := payload["edited_msg_type"].(float64); !ok || int(emt) <= 0 || int(emt) == models.MsgTypeText {
+			return false
+		}
 	}
 	if mediaMapReferencesFileID(payload, fileID) {
 		return true
@@ -606,7 +611,7 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 	msgRows, mErr := s.pool.Query(ctx, `
 		SELECT m.msg_type, m.payload_json
 		FROM message_audit_logs m
-		WHERE m.msg_type <> $1
+		WHERE (m.msg_type <> $1 OR m.payload_json LIKE '%"edited_msg_type"%')
 		  AND (m.is_recalled = FALSE OR $6 = TRUE)
 		  AND (m.expires_at IS NULL OR m.expires_at > NOW())
 		  AND m.payload_json LIKE $2 ESCAPE '\'

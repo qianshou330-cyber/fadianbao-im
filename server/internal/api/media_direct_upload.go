@@ -999,7 +999,7 @@ func (s *Server) handleDirectUploadInit(w http.ResponseWriter, r *http.Request) 
 	}
 
 	kind := strings.TrimSpace(req.Kind)
-	if kind == "" {
+	if kind == "" || strings.EqualFold(kind, "webpage_thumb") {
 		kind = "file"
 	}
 	kindLower := strings.ToLower(kind)
@@ -1041,7 +1041,9 @@ func (s *Server) handleDirectUploadInit(w http.ResponseWriter, r *http.Request) 
 	// ZERO cross-user existence oracle!).
 	if shaHex != "" && kindLower != "voice" {
 		if existing, err := s.store.FindSyncedMediaByUploaderSHA256(r.Context(), claims.UID, shaHex, req.SizeBytes); err == nil && existing != nil {
-			if existing.UploaderUID == claims.UID && existing.OSSSynced && existing.SizeBytes == req.SizeBytes && strings.EqualFold(existing.Kind, kind) {
+			if burned, bErr := s.store.IsTTLMediaBurned(r.Context(), existing.FileID); bErr == nil && !burned &&
+				!s.isActiveTTLMediaFile(r.Context(), existing.FileID) &&
+				existing.UploaderUID == claims.UID && existing.OSSSynced && existing.SizeBytes == req.SizeBytes && strings.EqualFold(existing.Kind, kind) {
 				cloned := &models.MediaFile{
 					FileID:           "f_" + randomHex(8),
 					UploaderUID:      claims.UID,

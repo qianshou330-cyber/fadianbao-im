@@ -47,6 +47,10 @@
     "plural": false,
     "zh": "版本 {version}"
   },
+  "lng_accounts_limit1": {
+    "plural": true,
+    "zh": "已达到 **{count}** 个已连接账号的上限。"
+  },
   "lng_accounts_limit_title": {
     "plural": false,
     "zh": "已达上限"
@@ -1335,6 +1339,10 @@
     "plural": false,
     "zh": "您截取了屏幕截图"
   },
+  "lng_add_channel_to_filter_selector": {
+    "plural": false,
+    "zh": "您可以将频道添加到文件夹"
+  },
   "lng_add_contact": {
     "plural": false,
     "zh": "创建"
@@ -1342,6 +1350,30 @@
   "lng_add_contact_button": {
     "plural": false,
     "zh": "添加联系人"
+  },
+  "lng_add_group_to_filter_selector": {
+    "plural": false,
+    "zh": "您可以将群组添加到文件夹"
+  },
+  "lng_add_tag_about": {
+    "plural": false,
+    "zh": "为此消息添加表情标签以便快速搜索。"
+  },
+  "lng_add_tag_button": {
+    "plural": false,
+    "zh": "添加标签"
+  },
+  "lng_add_tag_phrase": {
+    "plural": false,
+    "zh": "到消息 {arrow}"
+  },
+  "lng_add_tag_phrase_long": {
+    "plural": false,
+    "zh": "到我的收藏 {arrow}"
+  },
+  "lng_add_tag_selector": {
+    "plural": true,
+    "zh": "您可以为消息添加标签"
   },
   "lng_admin_badge": {
     "plural": false,
@@ -2239,25 +2271,121 @@
     "plural": false,
     "zh": "{name}（{mention}）"
   },
+  "lng_age_verify_button": {
+    "plural": false,
+    "zh": "验证我的年龄"
+  },
   "lng_age_verify_here": {
     "plural": false,
     "zh": "此验证仅需使用手机摄像头完成一次，发电报不会存储您的自拍照片。"
+  },
+  "lng_age_verify_mobile": {
+    "plural": false,
+    "zh": "请在发电报 Android 或 iOS 官方客户端中打开此媒体以完成年龄验证。"
+  },
+  "lng_age_verify_sorry_text": {
+    "plural": false,
+    "zh": "抱歉，您无法查看 18+ 内容。"
+  },
+  "lng_age_verify_sorry_title": {
+    "plural": false,
+    "zh": "年龄验证未通过"
+  },
+  "lng_age_verify_title": {
+    "plural": false,
+    "zh": "年龄验证"
+  },
+  "lng_ai_compose_add_to_page": {
+    "plural": false,
+    "zh": "添加到页面"
+  },
+  "lng_ai_compose_after": {
+    "plural": false,
+    "zh": "修改后"
   },
   "lng_ai_compose_apply": {
     "plural": false,
     "zh": "应用"
   },
+  "lng_ai_compose_apply_empty": {
+    "plural": false,
+    "zh": "请先输入内容。"
+  },
+  "lng_ai_compose_apply_style": {
+    "plural": false,
+    "zh": "应用风格"
+  },
+  "lng_ai_compose_apply_unbound": {
+    "plural": false,
+    "zh": "此快捷键尚未绑定风格。请打开一个风格并开启“使用快捷键应用”。"
+  },
+  "lng_ai_compose_author": {
+    "plural": false,
+    "zh": "由 {user} 创作的风格"
+  },
+  "lng_ai_compose_before": {
+    "plural": false,
+    "zh": "修改前"
+  },
+  "lng_ai_compose_bind_set_hotkey_short": {
+    "plural": false,
+    "zh": "设置应用快捷键…"
+  },
+  "lng_ai_compose_bind_use_hotkey": {
+    "plural": false,
+    "zh": "使用 {keys} 应用"
+  },
+  "lng_ai_compose_create_placeholder": {
+    "plural": false,
+    "zh": "告诉我们您想生成什么内容..."
+  },
+  "lng_ai_compose_create_title": {
+    "plural": false,
+    "zh": "使用 AI 生成"
+  },
+  "lng_ai_compose_create_tone_title": {
+    "plural": false,
+    "zh": "新建风格"
+  },
+  "lng_ai_compose_edit_tone_title": {
+    "plural": false,
+    "zh": "编辑风格"
+  },
   "lng_ai_compose_emojify": {
     "plural": false,
     "zh": "添加表情"
+  },
+  "lng_ai_compose_error": {
+    "plural": false,
+    "zh": "AI 请求失败。"
+  },
+  "lng_ai_compose_error_too_long": {
+    "plural": false,
+    "zh": "抱歉，这段文本过长。"
   },
   "lng_ai_compose_flood_link": {
     "plural": false,
     "zh": "发电报高级功能"
   },
+  "lng_ai_compose_flood_text": {
+    "plural": false,
+    "zh": "通过 {link} 可获取每日 **50 倍** AI 文本处理次数。"
+  },
+  "lng_ai_compose_generate": {
+    "plural": false,
+    "zh": "生成"
+  },
+  "lng_ai_compose_in_language": {
+    "plural": false,
+    "zh": "使用{language}"
+  },
   "lng_ai_compose_increase_limit": {
     "plural": false,
     "zh": "提升上限"
+  },
+  "lng_ai_compose_name_style": {
+    "plural": false,
+    "zh": "{name}（{style}）"
   },
   "lng_ai_compose_original": {
     "plural": false,
@@ -2266,6 +2394,22 @@
   "lng_ai_compose_result": {
     "plural": false,
     "zh": "结果"
+  },
+  "lng_ai_compose_select_style": {
+    "plural": false,
+    "zh": "选择风格"
+  },
+  "lng_ai_compose_style_neutral": {
+    "plural": false,
+    "zh": "中性"
+  },
+  "lng_ai_compose_style_prompt_placeholder": {
+    "plural": false,
+    "zh": "输入提示词..."
+  },
+  "lng_ai_compose_style_tooltip": {
+    "plural": false,
+    "zh": "选择风格"
   },
   "lng_ai_compose_tab_fix": {
     "plural": false,
@@ -2283,21 +2427,137 @@
     "plural": false,
     "zh": "AI 编辑器"
   },
+  "lng_ai_compose_to_language": {
+    "plural": false,
+    "zh": "翻译为{language}"
+  },
+  "lng_ai_compose_tone_added": {
+    "plural": false,
+    "zh": "已添加风格"
+  },
+  "lng_ai_compose_tone_added_description": {
+    "plural": false,
+    "zh": "下次输入长消息时，点击“AI”→“{name}”即可使用。"
+  },
+  "lng_ai_compose_tone_author": {
+    "plural": false,
+    "zh": "附带我的账号链接"
+  },
   "lng_ai_compose_tone_create": {
     "plural": false,
     "zh": "创建"
+  },
+  "lng_ai_compose_tone_created": {
+    "plural": false,
+    "zh": "已创建“{title}”风格！"
+  },
+  "lng_ai_compose_tone_created_description": {
+    "plural": false,
+    "zh": "右键点击此风格即可编辑或分享链接。"
+  },
+  "lng_ai_compose_tone_delete": {
+    "plural": false,
+    "zh": "删除风格"
+  },
+  "lng_ai_compose_tone_delete_sure": {
+    "plural": false,
+    "zh": "确定要删除此风格吗？删除后将对所有已安装的用户一并移除。"
+  },
+  "lng_ai_compose_tone_deleted": {
+    "plural": false,
+    "zh": "风格已删除。"
+  },
+  "lng_ai_compose_tone_edit": {
+    "plural": false,
+    "zh": "编辑风格"
+  },
+  "lng_ai_compose_tone_icon_title": {
+    "plural": false,
+    "zh": "风格图标"
+  },
+  "lng_ai_compose_tone_invalid": {
+    "plural": false,
+    "zh": "此风格已被删除或链接无效。"
+  },
+  "lng_ai_compose_tone_name_placeholder": {
+    "plural": false,
+    "zh": "风格名称（例如“海盗风格”）"
+  },
+  "lng_ai_compose_tone_preview_about": {
+    "plural": false,
+    "zh": "添加此风格即可即时改写您的消息。"
+  },
+  "lng_ai_compose_tone_preview_add": {
+    "plural": false,
+    "zh": "添加风格"
+  },
+  "lng_ai_compose_tone_preview_add_example": {
+    "plural": false,
+    "zh": "换一个示例"
+  },
+  "lng_ai_compose_tone_preview_created_by": {
+    "plural": false,
+    "zh": "创建者：{user}"
+  },
+  "lng_ai_compose_tone_preview_used_by": {
+    "plural": true,
+    "zh": "已有 {count} 人使用。"
   },
   "lng_ai_compose_tone_prompt": {
     "plural": false,
     "zh": "提示词"
   },
+  "lng_ai_compose_tone_prompt_placeholder": {
+    "plural": false,
+    "zh": "风格说明（例如“使用豪放的航海语气、轻松的口语、生动的海洋意象、俏皮洒脱的节奏和富有冒险感的氛围来写作”）"
+  },
+  "lng_ai_compose_tone_remove": {
+    "plural": false,
+    "zh": "移除风格"
+  },
+  "lng_ai_compose_tone_remove_sure": {
+    "plural": false,
+    "zh": "确定要移除此风格吗？"
+  },
+  "lng_ai_compose_tone_removed": {
+    "plural": false,
+    "zh": "风格已移除。"
+  },
   "lng_ai_compose_tone_save": {
     "plural": false,
     "zh": "保存"
   },
+  "lng_ai_compose_tone_saved_limit_final": {
+    "plural": true,
+    "zh": "最多可保存 **{count}** 个风格。请先删除一个后再添加新风格。"
+  },
   "lng_ai_compose_tone_saved_limit_link": {
     "plural": false,
     "zh": "高级功能"
+  },
+  "lng_ai_compose_tone_share": {
+    "plural": false,
+    "zh": "分享风格"
+  },
+  "lng_ai_compose_tone_updated": {
+    "plural": false,
+    "zh": "已更新“{title}”风格！"
+  },
+  "lng_ai_compose_tone_warn_icon": {
+    "plural": false,
+    "zh": "请选择一个图标。"
+  },
+  "lng_ai_compose_tone_warn_name": {
+    "plural": false,
+    "zh": "请输入风格名称。"
+  },
+  "lng_ai_compose_tone_warn_prompt": {
+    "plural": false,
+    "zh": "请输入风格说明。"
+  },
+  "lng_ai_compose_tooltip": {
+    "plural": false,
+    "zh": "使用 AI 改写、翻译或校对您的文本。"
   },
   "lng_all_downloads": {
     "plural": false,
@@ -2327,6 +2587,22 @@
     "plural": false,
     "zh": "语音"
   },
+  "lng_allow_bot": {
+    "plural": false,
+    "zh": "允许"
+  },
+  "lng_allow_bot_pass": {
+    "plural": false,
+    "zh": "允许 {bot_name} 将您的发电报名称和 ID（不包含手机号码）传递给您通过此机器人打开的网页吗？"
+  },
+  "lng_allow_bot_webview_details": {
+    "plural": false,
+    "zh": "了解更多关于此机器人的信息 {emoji}"
+  },
+  "lng_animated_emoji_saved": {
+    "plural": false,
+    "zh": "可在**我的收藏**中免费试发这些表情进行体验。"
+  },
   "lng_animated_emoji_saved_open": {
     "plural": false,
     "zh": "打开"
@@ -2338,6 +2614,14 @@
   "lng_animated_emoji_text": {
     "plural": false,
     "zh": "订阅**发电报高级功能**即可解锁此表情。"
+  },
+  "lng_approximate": {
+    "plural": false,
+    "zh": "约"
+  },
+  "lng_approximate_about": {
+    "plural": false,
+    "zh": "视频预计发布日期。"
   },
   "lng_archive_hint_about": {
     "plural": false,
@@ -2415,9 +2699,41 @@
     "plural": false,
     "zh": "编辑"
   },
+  "lng_article_button_row_add": {
+    "plural": false,
+    "zh": "添加按钮"
+  },
+  "lng_article_button_row_align_center": {
+    "plural": false,
+    "zh": "居中对齐"
+  },
+  "lng_article_button_row_align_left": {
+    "plural": false,
+    "zh": "左对齐"
+  },
+  "lng_article_button_row_align_right": {
+    "plural": false,
+    "zh": "右对齐"
+  },
+  "lng_article_button_row_stretch": {
+    "plural": false,
+    "zh": "全宽显示"
+  },
   "lng_article_editor_title": {
     "plural": false,
     "zh": "文章"
+  },
+  "lng_article_editor_title_editing": {
+    "plural": false,
+    "zh": "正在编辑"
+  },
+  "lng_article_insert_bullet_list": {
+    "plural": false,
+    "zh": "无序列表"
+  },
+  "lng_article_insert_button": {
+    "plural": false,
+    "zh": "按钮"
   },
   "lng_article_insert_code": {
     "plural": false,
@@ -2443,6 +2759,42 @@
     "plural": false,
     "zh": "标题"
   },
+  "lng_article_insert_heading1": {
+    "plural": false,
+    "zh": "一级标题"
+  },
+  "lng_article_insert_heading2": {
+    "plural": false,
+    "zh": "二级标题"
+  },
+  "lng_article_insert_heading3": {
+    "plural": false,
+    "zh": "三级标题"
+  },
+  "lng_article_insert_heading4": {
+    "plural": false,
+    "zh": "四级标题"
+  },
+  "lng_article_insert_heading5": {
+    "plural": false,
+    "zh": "五级标题"
+  },
+  "lng_article_insert_heading6": {
+    "plural": false,
+    "zh": "六级标题"
+  },
+  "lng_article_insert_math": {
+    "plural": false,
+    "zh": "数学公式"
+  },
+  "lng_article_insert_media": {
+    "plural": false,
+    "zh": "插入媒体"
+  },
+  "lng_article_insert_ordered_list": {
+    "plural": false,
+    "zh": "有序列表"
+  },
   "lng_article_insert_pullquote": {
     "plural": false,
     "zh": "醒目引用"
@@ -2451,17 +2803,113 @@
     "plural": false,
     "zh": "表格"
   },
+  "lng_article_insert_task_list": {
+    "plural": false,
+    "zh": "任务列表"
+  },
   "lng_article_insert_text": {
     "plural": false,
     "zh": "文本"
+  },
+  "lng_article_insert_text_link": {
+    "plural": false,
+    "zh": "文本链接"
+  },
+  "lng_article_limit_blocks": {
+    "plural": false,
+    "zh": "文章内容块数量过多。"
+  },
+  "lng_article_limit_buttons": {
+    "plural": false,
+    "zh": "该行的按钮数量过多。"
+  },
+  "lng_article_limit_columns": {
+    "plural": false,
+    "zh": "文章表格列数过多。"
+  },
+  "lng_article_limit_depth": {
+    "plural": false,
+    "zh": "文章嵌套层级过深。"
+  },
+  "lng_article_limit_length": {
+    "plural": false,
+    "zh": "文章内容过长。"
+  },
+  "lng_article_limit_media": {
+    "plural": false,
+    "zh": "文章包含的媒体文件过多。"
+  },
+  "lng_article_list_change": {
+    "plural": false,
+    "zh": "更改列表样式"
+  },
+  "lng_article_list_insert": {
+    "plural": false,
+    "zh": "插入列表"
+  },
+  "lng_article_list_item_change": {
+    "plural": false,
+    "zh": "更改列表项"
+  },
+  "lng_article_list_lowercase_letters": {
+    "plural": false,
+    "zh": "小写字母"
+  },
+  "lng_article_list_lowercase_roman": {
+    "plural": false,
+    "zh": "小写罗马数字"
+  },
+  "lng_article_list_numbers": {
+    "plural": false,
+    "zh": "数字编号"
+  },
+  "lng_article_list_reversed": {
+    "plural": false,
+    "zh": "倒序排列"
+  },
+  "lng_article_list_uppercase_letters": {
+    "plural": false,
+    "zh": "大写字母"
+  },
+  "lng_article_list_uppercase_roman": {
+    "plural": false,
+    "zh": "大写罗马数字"
+  },
+  "lng_article_media_collage": {
+    "plural": false,
+    "zh": "拼图布局"
+  },
+  "lng_article_media_slideshow": {
+    "plural": false,
+    "zh": "幻灯片轮播"
+  },
+  "lng_article_media_ungroup": {
+    "plural": false,
+    "zh": "取消组合"
   },
   "lng_article_menu_item": {
     "plural": false,
     "zh": "文章"
   },
+  "lng_article_paste_attach_files": {
+    "plural": true,
+    "zh": "粘贴此内容将从您的电脑附加 {count} 个文件到消息中："
+  },
+  "lng_article_paste_truncated": {
+    "plural": false,
+    "zh": "粘贴的内容超出上限，已自动截断。"
+  },
   "lng_article_placeholder_author": {
     "plural": false,
     "zh": "添加作者"
+  },
+  "lng_article_placeholder_cell": {
+    "plural": false,
+    "zh": "单元格"
+  },
+  "lng_article_placeholder_quote": {
+    "plural": false,
+    "zh": "输入引用内容"
   },
   "lng_article_placeholder_title": {
     "plural": false,
@@ -2471,6 +2919,14 @@
     "plural": false,
     "zh": "发电报高级功能"
   },
+  "lng_article_premium_choice_plain": {
+    "plural": false,
+    "zh": "以纯文本发送"
+  },
+  "lng_article_premium_choice_plain_save": {
+    "plural": false,
+    "zh": "以纯文本保存"
+  },
   "lng_article_premium_choice_title": {
     "plural": false,
     "zh": "移除格式"
@@ -2479,21 +2935,153 @@
     "plural": false,
     "zh": "发电报高级功能"
   },
+  "lng_article_submit_empty": {
+    "plural": false,
+    "zh": "文章内容不能为空。"
+  },
+  "lng_article_table_add_cells": {
+    "plural": false,
+    "zh": "添加单元格"
+  },
+  "lng_article_table_add_column_left": {
+    "plural": false,
+    "zh": "在左侧插入列"
+  },
+  "lng_article_table_add_column_right": {
+    "plural": false,
+    "zh": "在右侧插入列"
+  },
+  "lng_article_table_add_row_above": {
+    "plural": false,
+    "zh": "在上方插入行"
+  },
+  "lng_article_table_add_row_below": {
+    "plural": false,
+    "zh": "在下方插入行"
+  },
+  "lng_article_table_align_bottom": {
+    "plural": false,
+    "zh": "底部对齐"
+  },
+  "lng_article_table_align_center": {
+    "plural": false,
+    "zh": "水平居中"
+  },
+  "lng_article_table_align_left": {
+    "plural": false,
+    "zh": "左对齐"
+  },
+  "lng_article_table_align_middle": {
+    "plural": false,
+    "zh": "垂直居中"
+  },
+  "lng_article_table_align_right": {
+    "plural": false,
+    "zh": "右对齐"
+  },
+  "lng_article_table_align_top": {
+    "plural": false,
+    "zh": "顶部对齐"
+  },
   "lng_article_table_alignment": {
     "plural": false,
     "zh": "对齐方式"
+  },
+  "lng_article_table_borderless": {
+    "plural": false,
+    "zh": "无边框表格"
+  },
+  "lng_article_table_change": {
+    "plural": false,
+    "zh": "修改表格"
   },
   "lng_article_table_compact": {
     "plural": false,
     "zh": "紧凑表格"
   },
+  "lng_article_table_delete_cells": {
+    "plural": false,
+    "zh": "删除单元格"
+  },
+  "lng_article_table_delete_column": {
+    "plural": false,
+    "zh": "删除此列"
+  },
+  "lng_article_table_delete_columns": {
+    "plural": false,
+    "zh": "删除所选列"
+  },
+  "lng_article_table_delete_row": {
+    "plural": false,
+    "zh": "删除此行"
+  },
+  "lng_article_table_delete_rows": {
+    "plural": false,
+    "zh": "删除所选行"
+  },
   "lng_article_table_delete_table": {
     "plural": false,
     "zh": "删除表格"
   },
+  "lng_article_table_header": {
+    "plural": false,
+    "zh": "表头"
+  },
+  "lng_article_table_header_cell": {
+    "plural": false,
+    "zh": "表头单元格"
+  },
+  "lng_article_table_header_cells": {
+    "plural": false,
+    "zh": "表头单元格"
+  },
   "lng_article_table_split_cell": {
     "plural": false,
     "zh": "拆分单元格"
+  },
+  "lng_article_table_striped": {
+    "plural": false,
+    "zh": "斑马纹表格"
+  },
+  "lng_article_table_truncated": {
+    "plural": false,
+    "zh": "粘贴的表格超出上限，已自动截断。"
+  },
+  "lng_article_table_unite_cells": {
+    "plural": false,
+    "zh": "合并单元格"
+  },
+  "lng_article_tooltip_emoji": {
+    "plural": false,
+    "zh": "表情面板"
+  },
+  "lng_article_tooltip_formula": {
+    "plural": false,
+    "zh": "插入公式"
+  },
+  "lng_article_tooltip_link": {
+    "plural": false,
+    "zh": "插入链接"
+  },
+  "lng_article_tooltip_list_style": {
+    "plural": false,
+    "zh": "列表样式"
+  },
+  "lng_article_tooltip_media": {
+    "plural": false,
+    "zh": "插入媒体"
+  },
+  "lng_article_tooltip_table_insert": {
+    "plural": false,
+    "zh": "插入表格"
+  },
+  "lng_article_tooltip_table_style": {
+    "plural": false,
+    "zh": "表格样式"
+  },
+  "lng_article_tooltip_text_style": {
+    "plural": false,
+    "zh": "文本样式"
   },
   "lng_attach": {
     "plural": false,
@@ -2538,6 +3126,86 @@
   "lng_audio_player_reverse": {
     "plural": false,
     "zh": "倒序排列"
+  },
+  "lng_audio_player_shuffle": {
+    "plural": false,
+    "zh": "随机播放"
+  },
+  "lng_audio_transcribe_long": {
+    "plural": false,
+    "zh": "此语音消息过长。"
+  },
+  "lng_audio_transcribe_trials_left": {
+    "plural": true,
+    "zh": "在 {date} 前您还剩余 {count} 次免费语音转写次数。"
+  },
+  "lng_away_about": {
+    "plural": false,
+    "zh": "在您离开时自动发送回复消息。"
+  },
+  "lng_away_create": {
+    "plural": false,
+    "zh": "创建离开消息"
+  },
+  "lng_away_custom_end": {
+    "plural": false,
+    "zh": "结束时间"
+  },
+  "lng_away_custom_start": {
+    "plural": false,
+    "zh": "开始时间"
+  },
+  "lng_away_empty_about": {
+    "plural": false,
+    "zh": "添加在您离开期间自动发送的回复消息。"
+  },
+  "lng_away_empty_title": {
+    "plural": false,
+    "zh": "新建离开消息"
+  },
+  "lng_away_enable": {
+    "plural": false,
+    "zh": "发送离开消息"
+  },
+  "lng_away_limit_reached": {
+    "plural": false,
+    "zh": "快捷回复数量已达上限。请先删除一条再添加离开消息。"
+  },
+  "lng_away_message_placeholder": {
+    "plural": false,
+    "zh": "添加离开消息"
+  },
+  "lng_away_offline_only": {
+    "plural": false,
+    "zh": "仅离线时发送"
+  },
+  "lng_away_offline_only_about": {
+    "plural": false,
+    "zh": "如果您近期在线，则不发送离开消息。"
+  },
+  "lng_away_recipients": {
+    "plural": false,
+    "zh": "接收对象"
+  },
+  "lng_away_schedule": {
+    "plural": false,
+    "zh": "发送时段"
+  },
+  "lng_away_schedule_always": {
+    "plural": false,
+    "zh": "始终发送"
+  },
+  "lng_away_schedule_custom": {
+    "plural": false,
+    "zh": "自定义时段"
+  },
+  "lng_away_schedule_outside": {
+    "plural": false,
+    "zh": "非营业时间"
+  },
+  "lng_away_title": {
+    "plural": false,
+    "zh": "离开消息"
   },
   "lng_background_apply1": {
     "plural": false,
@@ -2627,6 +3295,22 @@
     "plural": false,
     "zh": "选择壁纸"
   },
+  "lng_bad_code": {
+    "plural": false,
+    "zh": "您输入的验证码无效。"
+  },
+  "lng_bad_country_code": {
+    "plural": false,
+    "zh": "无效的国家/地区代码"
+  },
+  "lng_bad_name": {
+    "plural": false,
+    "zh": "请输入您的姓名。"
+  },
+  "lng_bad_phone": {
+    "plural": false,
+    "zh": "无效的手机号码，请重试。"
+  },
   "lng_bad_photo": {
     "plural": false,
     "zh": "抱歉，发电报无法处理此类型的图片。"
@@ -2634,6 +3318,18 @@
   "lng_bad_video": {
     "plural": false,
     "zh": "抱歉，发电报无法处理该类型的视频。"
+  },
+  "lng_badge_psa_default": {
+    "plural": false,
+    "zh": "系统公告"
+  },
+  "lng_ban_specific_user": {
+    "plural": false,
+    "zh": "封禁 {user}"
+  },
+  "lng_ban_user": {
+    "plural": false,
+    "zh": "封禁用户"
   },
   "lng_ban_users": {
     "plural": false,
@@ -3451,6 +4147,122 @@
     "plural": false,
     "zh": "拖拽链接可调整它们在机器人资料页中的显示顺序。"
   },
+  "lng_bot_verify_bot_about": {
+    "plural": false,
+    "zh": "您可以为每个机器人自定义认证说明。"
+  },
+  "lng_bot_verify_bot_remove": {
+    "plural": false,
+    "zh": "您已认证此机器人。是否要取消认证？"
+  },
+  "lng_bot_verify_bot_sent": {
+    "plural": false,
+    "zh": "已通知 {name}，对方接受后将获得您的认证标识和说明。"
+  },
+  "lng_bot_verify_bot_submit": {
+    "plural": false,
+    "zh": "认证机器人"
+  },
+  "lng_bot_verify_bot_text": {
+    "plural": false,
+    "zh": "确定要使用您的认证标识和说明来认证 {name} 吗？"
+  },
+  "lng_bot_verify_bot_title": {
+    "plural": false,
+    "zh": "认证机器人"
+  },
+  "lng_bot_verify_channel_about": {
+    "plural": false,
+    "zh": "您可以为每个频道自定义认证说明。"
+  },
+  "lng_bot_verify_channel_remove": {
+    "plural": false,
+    "zh": "您已认证此频道。是否要取消认证？"
+  },
+  "lng_bot_verify_channel_sent": {
+    "plural": false,
+    "zh": "已通知 {name}，对方接受后将获得您的认证标识和说明。"
+  },
+  "lng_bot_verify_channel_submit": {
+    "plural": false,
+    "zh": "认证频道"
+  },
+  "lng_bot_verify_channel_text": {
+    "plural": false,
+    "zh": "确定要使用您的认证标识和说明来认证 {name} 吗？"
+  },
+  "lng_bot_verify_channel_title": {
+    "plural": false,
+    "zh": "认证频道"
+  },
+  "lng_bot_verify_description_label": {
+    "plural": false,
+    "zh": "说明"
+  },
+  "lng_bot_verify_group_about": {
+    "plural": false,
+    "zh": "您可以为每个群组自定义认证说明。"
+  },
+  "lng_bot_verify_group_remove": {
+    "plural": false,
+    "zh": "您已认证此群组。是否要取消认证？"
+  },
+  "lng_bot_verify_group_sent": {
+    "plural": false,
+    "zh": "已通知 {name}，对方接受后将获得您的认证标识和说明。"
+  },
+  "lng_bot_verify_group_submit": {
+    "plural": false,
+    "zh": "认证群组"
+  },
+  "lng_bot_verify_group_text": {
+    "plural": false,
+    "zh": "确定要使用您的认证标识和说明来认证 {name} 吗？"
+  },
+  "lng_bot_verify_group_title": {
+    "plural": false,
+    "zh": "认证群组"
+  },
+  "lng_bot_verify_remove_done": {
+    "plural": false,
+    "zh": "您已移除此项认证。"
+  },
+  "lng_bot_verify_remove_submit": {
+    "plural": false,
+    "zh": "移除"
+  },
+  "lng_bot_verify_remove_title": {
+    "plural": false,
+    "zh": "取消认证"
+  },
+  "lng_bot_verify_title": {
+    "plural": false,
+    "zh": "选择要认证的聊天"
+  },
+  "lng_bot_verify_user_about": {
+    "plural": false,
+    "zh": "您可以为每个账号自定义认证说明。"
+  },
+  "lng_bot_verify_user_remove": {
+    "plural": false,
+    "zh": "您已认证此账号。是否要取消认证？"
+  },
+  "lng_bot_verify_user_sent": {
+    "plural": false,
+    "zh": "已通知 {name}，对方接受后将获得您的认证标识和说明。"
+  },
+  "lng_bot_verify_user_submit": {
+    "plural": false,
+    "zh": "认证用户"
+  },
+  "lng_bot_verify_user_text": {
+    "plural": false,
+    "zh": "确定要使用您的认证标识和说明来认证 {name} 吗？"
+  },
+  "lng_bot_verify_user_title": {
+    "plural": false,
+    "zh": "认证用户"
+  },
   "lng_bot_webview_crashed": {
     "plural": false,
     "zh": "WebView 已崩溃。"
@@ -3463,9 +4275,21 @@
     "plural": false,
     "zh": "{bot} 的快捷入口将被添加到附件菜单和主菜单中。"
   },
+  "lng_bots_create_limit_final": {
+    "plural": true,
+    "zh": "最多可创建 **{count}** 个机器人。请通过 {bot} 删除现有机器人后再试。"
+  },
   "lng_bots_create_limit_link": {
     "plural": false,
     "zh": "高级功能"
+  },
+  "lng_bots_password_confirm_check_about": {
+    "plural": false,
+    "zh": "仅在满足以下条件时才可执行此操作："
+  },
+  "lng_bots_password_confirm_description": {
+    "plural": false,
+    "zh": "请输入您的密码以确认此操作。"
   },
   "lng_bots_password_confirm_title": {
     "plural": false,
@@ -3498,6 +4322,122 @@
   "lng_box_yes": {
     "plural": false,
     "zh": "是"
+  },
+  "lng_broadcast_ph": {
+    "plural": false,
+    "zh": "发布广播消息..."
+  },
+  "lng_broadcast_silent": {
+    "plural": false,
+    "zh": "静音广播"
+  },
+  "lng_broadcast_silent_ph": {
+    "plural": false,
+    "zh": "发布静音广播..."
+  },
+  "lng_business_about": {
+    "plural": false,
+    "zh": "启用以下扩展功能，将您的账号打造为商务主页。"
+  },
+  "lng_business_about_away_messages": {
+    "plural": false,
+    "zh": "设置在您离开期间自动发送的回复消息。"
+  },
+  "lng_business_about_chat_intro": {
+    "plural": false,
+    "zh": "自定义他人在开始与您聊天前看到的欢迎内容。"
+  },
+  "lng_business_about_chat_links": {
+    "plural": false,
+    "zh": "创建可直接发起与您聊天的链接，并预设首条消息内容。"
+  },
+  "lng_business_about_chatbots": {
+    "plural": false,
+    "zh": "添加第三方聊天机器人以自动处理客户咨询与互动。"
+  },
+  "lng_business_about_greeting_messages": {
+    "plural": false,
+    "zh": "创建自动发送给新客户的问候消息。"
+  },
+  "lng_business_about_location": {
+    "plural": false,
+    "zh": "在您的账号主页上展示商家位置。"
+  },
+  "lng_business_about_opening_hours": {
+    "plural": false,
+    "zh": "向客户展示您的营业时间。"
+  },
+  "lng_business_about_quick_replies": {
+    "plural": false,
+    "zh": "设置包含富文本和媒体的快捷指令，快速回复消息。"
+  },
+  "lng_business_edit_messages": {
+    "plural": false,
+    "zh": "编辑消息"
+  },
+  "lng_business_limit_reached": {
+    "plural": true,
+    "zh": "已达到 {count} 条消息的上限。"
+  },
+  "lng_business_subtitle_away_messages": {
+    "plural": false,
+    "zh": "离开消息"
+  },
+  "lng_business_subtitle_chat_intro": {
+    "plural": false,
+    "zh": "自定义欢迎页"
+  },
+  "lng_business_subtitle_chat_links": {
+    "plural": false,
+    "zh": "聊天链接"
+  },
+  "lng_business_subtitle_chatbots": {
+    "plural": false,
+    "zh": "聊天机器人"
+  },
+  "lng_business_subtitle_greeting_messages": {
+    "plural": false,
+    "zh": "问候消息"
+  },
+  "lng_business_subtitle_location": {
+    "plural": false,
+    "zh": "位置"
+  },
+  "lng_business_subtitle_opening_hours": {
+    "plural": false,
+    "zh": "营业时间"
+  },
+  "lng_business_subtitle_quick_replies": {
+    "plural": false,
+    "zh": "快捷回复"
+  },
+  "lng_business_title": {
+    "plural": false,
+    "zh": "发电报商务功能"
+  },
+  "lng_business_unlocked": {
+    "plural": false,
+    "zh": "您现已解锁以下扩展商务功能。"
+  },
+  "lng_calendar": {
+    "plural": false,
+    "zh": "日历"
+  },
+  "lng_calendar_days": {
+    "plural": true,
+    "zh": "{count} 天"
+  },
+  "lng_calendar_end_tip": {
+    "plural": false,
+    "zh": "长按跳转到末尾。"
+  },
+  "lng_calendar_select_days": {
+    "plural": false,
+    "zh": "选择日期"
+  },
+  "lng_calendar_start_tip": {
+    "plural": false,
+    "zh": "长按跳转到开头。"
   },
   "lng_call_accept": {
     "plural": false,
@@ -3863,6 +4803,18 @@
     "plural": false,
     "zh": "文字移到媒体上方"
   },
+  "lng_change_phone_code_title": {
+    "plural": false,
+    "zh": "输入验证码"
+  },
+  "lng_change_phone_error": {
+    "plural": false,
+    "zh": "仅支持在发电报移动客户端上更换手机号码。请使用手机上的发电报官方应用更新您的号码。"
+  },
+  "lng_change_phone_new_submit": {
+    "plural": false,
+    "zh": "提交"
+  },
   "lng_channel_add_admin": {
     "plural": false,
     "zh": "添加管理员"
@@ -4195,29 +5147,113 @@
     "plural": false,
     "zh": "链接顺序"
   },
+  "lng_channels_leave": {
+    "plural": true,
+    "zh": "退出 {count} 个群组或频道"
+  },
+  "lng_channels_leave_done": {
+    "plural": false,
+    "zh": "您已退出所选的群组或频道。"
+  },
+  "lng_channels_leave_status": {
+    "plural": false,
+    "zh": "{type}，已不活跃 {time}"
+  },
+  "lng_channels_leave_title": {
+    "plural": false,
+    "zh": "最不活跃的群组与频道"
+  },
+  "lng_channels_limit1": {
+    "plural": true,
+    "zh": "您已加入 **{count}** 个群组和频道。"
+  },
+  "lng_channels_limit2_final": {
+    "plural": false,
+    "zh": "请先退出部分群组或频道，再加入新的。"
+  },
+  "lng_channels_limit_title": {
+    "plural": false,
+    "zh": "加入的群组与频道过多"
+  },
+  "lng_channels_none_about": {
+    "plural": false,
+    "zh": "您当前尚未订阅任何频道。"
+  },
   "lng_channels_recommended": {
     "plural": false,
     "zh": "相似频道"
+  },
+  "lng_channels_too_much_located_other": {
+    "plural": false,
+    "zh": "抱歉，对方拥有的位置群组数量已达上限。请对方先删除或转让一个现有群组。"
+  },
+  "lng_channels_too_much_public_other": {
+    "plural": false,
+    "zh": "抱歉，对方拥有的公开群组或频道数量已达上限。请对方先将其中一个设为私密。"
+  },
+  "lng_channels_too_much_public_revoke": {
+    "plural": false,
+    "zh": "撤销链接"
+  },
+  "lng_channels_too_much_public_revoke_confirm_channel": {
+    "plural": false,
+    "zh": "确定要撤销链接 {link} 吗？\n\n频道“{group}”将变为私密频道。"
+  },
+  "lng_channels_too_much_public_revoke_confirm_group": {
+    "plural": false,
+    "zh": "确定要撤销链接 {link} 吗？\n\n群组“{group}”将变为私密群组。"
+  },
+  "lng_channels_your_less": {
+    "plural": false,
+    "zh": "收起"
   },
   "lng_channels_your_more": {
     "plural": false,
     "zh": "显示更多"
   },
+  "lng_channels_your_title": {
+    "plural": false,
+    "zh": "您加入的频道"
+  },
   "lng_chart_title_group_action": {
     "plural": false,
     "zh": "成员互动"
+  },
+  "lng_chart_title_group_day": {
+    "plural": false,
+    "zh": "按小时统计浏览量"
   },
   "lng_chart_title_group_join": {
     "plural": false,
     "zh": "群成员"
   },
+  "lng_chart_title_group_join_by_source": {
+    "plural": false,
+    "zh": "按来源统计新成员"
+  },
+  "lng_chart_title_group_language": {
+    "plural": false,
+    "zh": "成员主要语言"
+  },
   "lng_chart_title_group_message_content": {
     "plural": false,
     "zh": "消息"
   },
+  "lng_chart_title_group_week": {
+    "plural": false,
+    "zh": "每周活跃高峰"
+  },
+  "lng_chart_title_instant_view_interaction": {
+    "plural": false,
+    "zh": "即时预览互动"
+  },
   "lng_chart_title_join": {
     "plural": false,
     "zh": "关注人数"
+  },
+  "lng_chart_title_join_by_source": {
+    "plural": false,
+    "zh": "按来源统计新订阅者"
   },
   "lng_chart_title_language": {
     "plural": false,
@@ -4238,6 +5274,14 @@
   "lng_chart_title_reactions_by_emotion": {
     "plural": false,
     "zh": "表情回应"
+  },
+  "lng_chart_title_story_interactions": {
+    "plural": false,
+    "zh": "动态互动"
+  },
+  "lng_chart_title_story_reactions_by_emotion": {
+    "plural": false,
+    "zh": "动态回应"
   },
   "lng_chart_title_view_count_by_hour": {
     "plural": false,
@@ -4431,9 +5475,81 @@
     "plural": false,
     "zh": "结束"
   },
+  "lng_chatbot_button_resume": {
+    "plural": false,
+    "zh": "启用"
+  },
+  "lng_chatbot_menu_manage": {
+    "plural": false,
+    "zh": "管理机器人"
+  },
+  "lng_chatbot_menu_remove": {
+    "plural": false,
+    "zh": "从此聊天中移除机器人"
+  },
+  "lng_chatbot_menu_revoke": {
+    "plural": false,
+    "zh": "撤销此聊天的访问权限"
+  },
+  "lng_chatbot_status_can_reply": {
+    "plural": false,
+    "zh": "机器人正在管理此聊天"
+  },
+  "lng_chatbot_status_paused": {
+    "plural": false,
+    "zh": "机器人已暂停"
+  },
+  "lng_chatbot_status_views": {
+    "plural": false,
+    "zh": "机器人可访问此聊天"
+  },
+  "lng_chatbots_access_title": {
+    "plural": false,
+    "zh": "机器人可访问的聊天"
+  },
   "lng_chatbots_add": {
     "plural": false,
     "zh": "添加"
+  },
+  "lng_chatbots_added_success": {
+    "plural": false,
+    "zh": "{bot} 现已开始管理您的账号。"
+  },
+  "lng_chatbots_all_except": {
+    "plural": false,
+    "zh": "除以下外的所有私聊..."
+  },
+  "lng_chatbots_delete_received": {
+    "plural": false,
+    "zh": "删除收到的消息"
+  },
+  "lng_chatbots_delete_sent": {
+    "plural": false,
+    "zh": "删除已发送的消息"
+  },
+  "lng_chatbots_edit_bio": {
+    "plural": false,
+    "zh": "编辑个人简介"
+  },
+  "lng_chatbots_edit_name": {
+    "plural": false,
+    "zh": "编辑名称"
+  },
+  "lng_chatbots_edit_username": {
+    "plural": false,
+    "zh": "编辑用户名"
+  },
+  "lng_chatbots_edit_userpic": {
+    "plural": false,
+    "zh": "编辑头像"
+  },
+  "lng_chatbots_exclude_about": {
+    "plural": false,
+    "zh": "选择不允许机器人访问的聊天或聊天分类。"
+  },
+  "lng_chatbots_exclude_button": {
+    "plural": false,
+    "zh": "排除聊天"
   },
   "lng_chatbots_excluded_title": {
     "plural": false,
@@ -4447,9 +5563,93 @@
     "plural": false,
     "zh": "包含的聊天"
   },
+  "lng_chatbots_leave_without_added_text": {
+    "plural": false,
+    "zh": "您尚未添加用于管理账号的机器人，确定要离开吗？"
+  },
+  "lng_chatbots_leave_without_added_title": {
+    "plural": false,
+    "zh": "未添加机器人"
+  },
+  "lng_chatbots_manage_messages": {
+    "plural": false,
+    "zh": "管理消息"
+  },
+  "lng_chatbots_manage_profile": {
+    "plural": false,
+    "zh": "管理个人资料"
+  },
+  "lng_chatbots_manage_stories": {
+    "plural": false,
+    "zh": "管理动态"
+  },
+  "lng_chatbots_mark_as_read": {
+    "plural": false,
+    "zh": "将消息标记为已读"
+  },
+  "lng_chatbots_not_found": {
+    "plural": false,
+    "zh": "未找到该聊天机器人。"
+  },
+  "lng_chatbots_not_supported": {
+    "plural": false,
+    "zh": "此机器人暂不支持发电报商务功能。"
+  },
+  "lng_chatbots_permissions_title": {
+    "plural": false,
+    "zh": "机器人权限"
+  },
+  "lng_chatbots_placeholder": {
+    "plural": false,
+    "zh": "输入机器人链接或用户名"
+  },
+  "lng_chatbots_read": {
+    "plural": false,
+    "zh": "读取消息"
+  },
+  "lng_chatbots_remove_bot": {
+    "plural": false,
+    "zh": "移除机器人"
+  },
+  "lng_chatbots_reply": {
+    "plural": false,
+    "zh": "回复消息"
+  },
+  "lng_chatbots_selected": {
+    "plural": false,
+    "zh": "仅限指定聊天"
+  },
   "lng_chatbots_warning_title": {
     "plural": false,
     "zh": "警告"
+  },
+  "lng_chatbots_warning_username_text": {
+    "plural": false,
+    "zh": "机器人 {bot} 将能够为您**设置和移除用户名**，这可能导致您丢失当前的用户名。"
+  },
+  "lng_choose_audio": {
+    "plural": false,
+    "zh": "选择音频文件"
+  },
+  "lng_choose_cover": {
+    "plural": false,
+    "zh": "选择视频封面"
+  },
+  "lng_choose_cover_bad": {
+    "plural": false,
+    "zh": "无法将此文件用作封面说明。"
+  },
+  "lng_choose_file": {
+    "plural": false,
+    "zh": "选择文件"
+  },
+  "lng_choose_files": {
+    "plural": false,
+    "zh": "选择文件"
+  },
+  "lng_choose_image": {
+    "plural": false,
+    "zh": "选择图片"
   },
   "lng_clear_payment_info_clear": {
     "plural": false,
@@ -4651,49 +5851,421 @@
     "plural": false,
     "zh": "验证码"
   },
+  "lng_collectible_learn_more": {
+    "plural": false,
+    "zh": "了解更多"
+  },
+  "lng_commented": {
+    "plural": false,
+    "zh": "评论了"
+  },
+  "lng_comments_header": {
+    "plural": true,
+    "zh": "{count} 条评论"
+  },
+  "lng_comments_header_none": {
+    "plural": false,
+    "zh": "评论"
+  },
+  "lng_comments_open_count": {
+    "plural": true,
+    "zh": "{count} 条评论"
+  },
   "lng_comments_open_none": {
     "plural": false,
     "zh": "发表评论…"
+  },
+  "lng_community_add_about": {
+    "plural": false,
+    "zh": "将您的群组加入包含多个关联聊天的社区。"
+  },
+  "lng_community_add_about_bot": {
+    "plural": false,
+    "zh": "将您的机器人加入包含多个关联聊天的社区。"
+  },
+  "lng_community_add_about_channel": {
+    "plural": false,
+    "zh": "将您的频道加入包含多个关联聊天的社区。"
+  },
+  "lng_community_add_button": {
+    "plural": false,
+    "zh": "将群组添加到社区"
+  },
+  "lng_community_add_button_bot": {
+    "plural": false,
+    "zh": "将机器人添加到社区"
+  },
+  "lng_community_add_button_channel": {
+    "plural": false,
+    "zh": "将频道添加到社区"
+  },
+  "lng_community_add_chat": {
+    "plural": false,
+    "zh": "添加聊天到社区"
+  },
+  "lng_community_add_chat_title": {
+    "plural": false,
+    "zh": "添加聊天到社区"
+  },
+  "lng_community_add_confirm": {
+    "plural": false,
+    "zh": "如果此群组获得社区管理员批准，其成员将能够加入或申请加入社区中的其他聊天。"
   },
   "lng_community_add_confirm_add": {
     "plural": false,
     "zh": "添加"
   },
+  "lng_community_add_confirm_bot": {
+    "plural": false,
+    "zh": "如果此机器人获得社区管理员批准，社区成员将能够查看并使用它。"
+  },
+  "lng_community_add_confirm_channel": {
+    "plural": false,
+    "zh": "如果此频道获得社区管理员批准，其订阅者将能够加入或申请加入社区中的其他聊天。"
+  },
+  "lng_community_add_done": {
+    "plural": false,
+    "zh": "群组已添加到社区。"
+  },
+  "lng_community_add_done_bot": {
+    "plural": false,
+    "zh": "机器人已添加到社区。"
+  },
+  "lng_community_add_done_channel": {
+    "plural": false,
+    "zh": "频道已添加到社区。"
+  },
+  "lng_community_add_to": {
+    "plural": false,
+    "zh": "添加到社区"
+  },
+  "lng_community_admin_about": {
+    "plural": false,
+    "zh": "您现在可以编辑 {community} 的资料并使用其他管理工具。"
+  },
   "lng_community_admin_continue": {
     "plural": false,
     "zh": "继续"
+  },
+  "lng_community_admin_decline": {
+    "plural": false,
+    "zh": "不用了，谢谢"
+  },
+  "lng_community_admin_dismiss_text": {
+    "plural": false,
+    "zh": "您将失去社区管理工具的访问权限，但仍会保留在自己聊天中的管理员权限。"
+  },
+  "lng_community_admin_dismiss_title": {
+    "plural": false,
+    "zh": "辞去社区管理员职务"
+  },
+  "lng_community_admin_promote": {
+    "plural": false,
+    "zh": "设为管理员"
+  },
+  "lng_community_admin_promote_sure": {
+    "plural": false,
+    "zh": "{user} 将能够编辑社区资料并使用其他管理工具。"
+  },
+  "lng_community_admin_promote_title": {
+    "plural": false,
+    "zh": "设为社区管理员"
+  },
+  "lng_community_admin_title": {
+    "plural": false,
+    "zh": "您已成为社区管理员"
+  },
+  "lng_community_ban_about": {
+    "plural": true,
+    "zh": "该用户将被移出 {count} 个聊天。"
+  },
+  "lng_community_ban_button": {
+    "plural": false,
+    "zh": "封禁"
+  },
+  "lng_community_ban_done": {
+    "plural": false,
+    "zh": "已将 {user} 从社区中封禁。"
+  },
+  "lng_community_ban_toggle": {
+    "plural": false,
+    "zh": "在社区中封禁"
+  },
+  "lng_community_ban_warning": {
+    "plural": true,
+    "zh": "封禁 {user} 同时会将其名下的 {count} 个聊天移出社区。"
   },
   "lng_community_ban_warning_title": {
     "plural": false,
     "zh": "警告"
   },
+  "lng_community_bot_peers_limit": {
+    "plural": true,
+    "zh": "已达到 {count} 个机器人的上限。"
+  },
   "lng_community_chat_loading": {
     "plural": false,
     "zh": "加载中…"
+  },
+  "lng_community_chat_remove_bot": {
+    "plural": false,
+    "zh": "移除机器人"
   },
   "lng_community_chat_remove_channel": {
     "plural": false,
     "zh": "移除频道"
   },
+  "lng_community_chat_remove_group": {
+    "plural": false,
+    "zh": "移除群组"
+  },
+  "lng_community_chat_view_bot": {
+    "plural": false,
+    "zh": "查看机器人"
+  },
+  "lng_community_chat_view_channel": {
+    "plural": false,
+    "zh": "查看频道"
+  },
+  "lng_community_chat_view_group": {
+    "plural": false,
+    "zh": "查看群组"
+  },
+  "lng_community_chats": {
+    "plural": true,
+    "zh": "{count} 个聊天"
+  },
+  "lng_community_chats_joined": {
+    "plural": false,
+    "zh": "您已加入的聊天"
+  },
+  "lng_community_chats_requestable": {
+    "plural": false,
+    "zh": "隐藏的聊天"
+  },
+  "lng_community_chats_viewable": {
+    "plural": false,
+    "zh": "您可查看的聊天"
+  },
+  "lng_community_create": {
+    "plural": false,
+    "zh": "创建社区"
+  },
+  "lng_community_create_chat": {
+    "plural": false,
+    "zh": "新建聊天"
+  },
+  "lng_community_create_name": {
+    "plural": false,
+    "zh": "社区名称"
+  },
+  "lng_community_create_title": {
+    "plural": false,
+    "zh": "新建社区"
+  },
+  "lng_community_created": {
+    "plural": false,
+    "zh": "社区已创建。"
+  },
+  "lng_community_delete": {
+    "plural": false,
+    "zh": "删除社区"
+  },
+  "lng_community_delete_sure": {
+    "plural": false,
+    "zh": "确定要删除此社区吗？这将解除社区内所有聊天的关联。"
+  },
+  "lng_community_existing": {
+    "plural": false,
+    "zh": "添加到现有社区"
+  },
+  "lng_community_hidden_chat_about": {
+    "plural": false,
+    "zh": "仅受邀成员和社区管理员可以看到此聊天。"
+  },
+  "lng_community_hidden_chat_title": {
+    "plural": false,
+    "zh": "隐藏聊天"
+  },
+  "lng_community_hidden_not_accessible": {
+    "plural": false,
+    "zh": "在管理员邀请您之前，您无法加入或查看此群组。"
+  },
+  "lng_community_hidden_not_accessible_bot": {
+    "plural": false,
+    "zh": "在管理员邀请您之前，您无法使用此机器人。"
+  },
+  "lng_community_hidden_not_accessible_channel": {
+    "plural": false,
+    "zh": "在管理员邀请您之前，您无法加入或查看此频道。"
+  },
+  "lng_community_hidden_status": {
+    "plural": false,
+    "zh": "已隐藏"
+  },
+  "lng_community_join_sure": {
+    "plural": false,
+    "zh": "确定要加入 {group} 吗？"
+  },
+  "lng_community_manage_all_members": {
+    "plural": false,
+    "zh": "所有成员"
+  },
+  "lng_community_manage_all_members_about": {
+    "plural": false,
+    "zh": "允许成员将自己的群组和频道添加到社区。"
+  },
+  "lng_community_manage_only_admins": {
+    "plural": false,
+    "zh": "仅管理员"
+  },
+  "lng_community_manage_only_admins_about": {
+    "plural": false,
+    "zh": "社区成员建议添加的聊天需要管理员审批。"
+  },
+  "lng_community_manage_who_add": {
+    "plural": false,
+    "zh": "谁可以添加聊天"
+  },
+  "lng_community_peers_limit": {
+    "plural": true,
+    "zh": "已达到 {count} 个聊天的上限。"
+  },
+  "lng_community_profile_status": {
+    "plural": true,
+    "zh": "包含 {count} 个聊天的社区"
+  },
+  "lng_community_remove_button": {
+    "plural": false,
+    "zh": "从社区中移除群组"
+  },
+  "lng_community_remove_button_bot": {
+    "plural": false,
+    "zh": "从社区中移除机器人"
+  },
+  "lng_community_remove_button_channel": {
+    "plural": false,
+    "zh": "从社区中移除频道"
+  },
+  "lng_community_remove_done": {
+    "plural": false,
+    "zh": "已从社区中移除。"
+  },
+  "lng_community_remove_sure": {
+    "plural": false,
+    "zh": "确定要将 {group} 从社区中移除吗？"
+  },
+  "lng_community_removed_list_about": {
+    "plural": false,
+    "zh": "被移出社区的用户将显示在这里。"
+  },
   "lng_community_request_add": {
     "plural": false,
     "zh": "添加"
+  },
+  "lng_community_request_added_toast": {
+    "plural": true,
+    "zh": "已将 {count} 个聊天添加到社区。"
+  },
+  "lng_community_request_added_toast_undo": {
+    "plural": false,
+    "zh": "您已批准将 {chat} 添加到社区的请求。"
   },
   "lng_community_request_decline": {
     "plural": false,
     "zh": "拒绝"
   },
+  "lng_community_request_declined_toast": {
+    "plural": true,
+    "zh": "已拒绝 {count} 个添加聊天的请求。"
+  },
+  "lng_community_request_declined_toast_undo": {
+    "plural": false,
+    "zh": "您已拒绝将 {chat} 添加到社区的请求。"
+  },
+  "lng_community_request_invite_only": {
+    "plural": false,
+    "zh": "此群组仅限受邀加入，仅其成员可见。"
+  },
+  "lng_community_request_invite_only_bot": {
+    "plural": false,
+    "zh": "此机器人仅限受邀使用，仅受邀成员可用。"
+  },
+  "lng_community_request_invite_only_channel": {
+    "plural": false,
+    "zh": "此频道仅限受邀加入，仅其订阅者可见。"
+  },
+  "lng_community_request_message_owner": {
+    "plural": false,
+    "zh": "联系群主"
+  },
+  "lng_community_request_message_owner_bot": {
+    "plural": false,
+    "zh": "联系机器人所有者"
+  },
+  "lng_community_request_message_owner_channel": {
+    "plural": false,
+    "zh": "联系频道所有者"
+  },
+  "lng_community_request_only_members": {
+    "plural": false,
+    "zh": "仅对其成员可见"
+  },
+  "lng_community_request_sent": {
+    "plural": false,
+    "zh": "您的请求已发送给社区管理员。"
+  },
+  "lng_community_request_suggested_bot": {
+    "plural": false,
+    "zh": "{user} 建议添加此机器人"
+  },
+  "lng_community_request_suggested_channel": {
+    "plural": false,
+    "zh": "{user} 建议添加此频道"
+  },
+  "lng_community_request_suggested_group": {
+    "plural": false,
+    "zh": "{user} 建议添加此群组"
+  },
+  "lng_community_requests_about": {
+    "plural": false,
+    "zh": "聊天需经管理员批准后才能添加到社区。{link}"
+  },
+  "lng_community_requests_about_link": {
+    "plural": false,
+    "zh": "更改设置。"
+  },
   "lng_community_requests_add_all": {
     "plural": false,
     "zh": "全部批准"
+  },
+  "lng_community_requests_add_all_sure": {
+    "plural": true,
+    "zh": "确定要将 {count} 个聊天添加到社区吗？"
+  },
+  "lng_community_requests_add_all_title": {
+    "plural": false,
+    "zh": "添加全部聊天"
+  },
+  "lng_community_requests_count": {
+    "plural": true,
+    "zh": "有 {count} 个建议添加到此社区的聊天"
   },
   "lng_community_requests_decline_all": {
     "plural": false,
     "zh": "全部拒绝"
   },
+  "lng_community_requests_decline_all_sure": {
+    "plural": true,
+    "zh": "确定要拒绝全部 {count} 个加入社区的请求吗？"
+  },
   "lng_community_requests_decline_all_title": {
     "plural": false,
     "zh": "全部拒绝"
+  },
+  "lng_community_requests_title": {
+    "plural": false,
+    "zh": "待处理请求"
   },
   "lng_community_show_as_one": {
     "plural": false,
@@ -4711,6 +6283,158 @@
     "plural": false,
     "zh": "社区"
   },
+  "lng_community_ungroup": {
+    "plural": false,
+    "zh": "取消分组"
+  },
+  "lng_community_ungroup_text": {
+    "plural": false,
+    "zh": "此社区中的聊天将单独显示在您的聊天列表中。"
+  },
+  "lng_community_ungroup_title": {
+    "plural": false,
+    "zh": "取消聊天分组"
+  },
+  "lng_community_view": {
+    "plural": false,
+    "zh": "查看"
+  },
+  "lng_community_visibility_hidden": {
+    "plural": false,
+    "zh": "隐藏"
+  },
+  "lng_community_visibility_hidden_about": {
+    "plural": false,
+    "zh": "仅受邀成员和社区管理员可以看到此聊天。"
+  },
+  "lng_community_visibility_note": {
+    "plural": false,
+    "zh": "设置后将无法更改。"
+  },
+  "lng_community_visibility_title": {
+    "plural": false,
+    "zh": "聊天可见性"
+  },
+  "lng_community_visibility_visible": {
+    "plural": false,
+    "zh": "公开可见"
+  },
+  "lng_community_visibility_visible_about": {
+    "plural": false,
+    "zh": "社区中的任何人都可以看到此聊天。"
+  },
+  "lng_confcall_already_joined_many": {
+    "plural": true,
+    "zh": "{user}、{other} 以及另外 **{count}** 人已加入此通话。"
+  },
+  "lng_confcall_already_joined_one": {
+    "plural": false,
+    "zh": "{user} 已加入此通话。"
+  },
+  "lng_confcall_already_joined_three": {
+    "plural": false,
+    "zh": "{user}、{other} 和 {third} 已加入此通话。"
+  },
+  "lng_confcall_already_joined_two": {
+    "plural": false,
+    "zh": "{user} 和 {other} 已加入此通话。"
+  },
+  "lng_confcall_create_call": {
+    "plural": false,
+    "zh": "发起新通话"
+  },
+  "lng_confcall_create_call_description": {
+    "plural": true,
+    "zh": "一次通话最多可添加 {count} 位参与者。"
+  },
+  "lng_confcall_create_title": {
+    "plural": false,
+    "zh": "新建通话"
+  },
+  "lng_confcall_e2e_about": {
+    "plural": false,
+    "zh": "这四个表情符号代表此通话的加密密钥。所有参与者看到的表情必须完全一致，有人加入或离开时会随之更新。"
+  },
+  "lng_confcall_e2e_badge": {
+    "plural": false,
+    "zh": "端到端加密"
+  },
+  "lng_confcall_e2e_badge_small": {
+    "plural": false,
+    "zh": "端到端加密"
+  },
+  "lng_confcall_inactive_about": {
+    "plural": false,
+    "zh": "此通话已结束。\n您可以发起新的通话。"
+  },
+  "lng_confcall_inactive_title": {
+    "plural": false,
+    "zh": "发起群组通话"
+  },
+  "lng_confcall_invite_already_many": {
+    "plural": true,
+    "zh": "已有 **{count} 人**在通话中。"
+  },
+  "lng_confcall_invite_already_user": {
+    "plural": false,
+    "zh": "{user} 已在通话中。"
+  },
+  "lng_confcall_invite_done_many": {
+    "plural": true,
+    "zh": "正在邀请 **{count} 人**加入通话。"
+  },
+  "lng_confcall_invite_done_user": {
+    "plural": false,
+    "zh": "正在邀请 {user} 加入通话。"
+  },
+  "lng_confcall_invite_fail_many": {
+    "plural": true,
+    "zh": "无法邀请 **{count} 人**加入通话。"
+  },
+  "lng_confcall_invite_fail_user": {
+    "plural": false,
+    "zh": "无法邀请 {user} 加入通话。"
+  },
+  "lng_confcall_invite_kicked_many": {
+    "plural": true,
+    "zh": "已将 **{count} 人**移出通话。"
+  },
+  "lng_confcall_invite_kicked_user": {
+    "plural": false,
+    "zh": "已禁止 {user} 加入此通话。"
+  },
+  "lng_confcall_join_button": {
+    "plural": false,
+    "zh": "加入群组通话"
+  },
+  "lng_confcall_join_text": {
+    "plural": false,
+    "zh": "您受邀加入一个发电报通话。"
+  },
+  "lng_confcall_join_text_inviter": {
+    "plural": false,
+    "zh": "{user} 邀请您加入发电报通话。"
+  },
+  "lng_confcall_join_title": {
+    "plural": false,
+    "zh": "群组通话"
+  },
+  "lng_confcall_link_about": {
+    "plural": false,
+    "zh": "发电报中的任何人都可以通过下方链接加入您的通话。"
+  },
+  "lng_confcall_link_inactive": {
+    "plural": false,
+    "zh": "此链接已失效。"
+  },
+  "lng_confcall_link_join": {
+    "plural": false,
+    "zh": "抢先加入通话，随后即可在通话中邀请他人。{link}"
+  },
+  "lng_confcall_link_join_link": {
+    "plural": false,
+    "zh": "打开通话 {arrow}"
+  },
   "lng_confcall_link_or": {
     "plural": false,
     "zh": "或"
@@ -4718,6 +6442,30 @@
   "lng_confcall_link_revoke": {
     "plural": false,
     "zh": "撤销链接"
+  },
+  "lng_confcall_link_revoked_text": {
+    "plural": false,
+    "zh": "已生成新的通话链接。"
+  },
+  "lng_confcall_link_revoked_title": {
+    "plural": false,
+    "zh": "链接已撤销"
+  },
+  "lng_confcall_link_title": {
+    "plural": false,
+    "zh": "通话链接"
+  },
+  "lng_confcall_not_accessible": {
+    "plural": false,
+    "zh": "此通话已无法访问。"
+  },
+  "lng_confcall_participants_limit": {
+    "plural": false,
+    "zh": "此通话已达到参与人数上限。"
+  },
+  "lng_confcall_sure_remove": {
+    "plural": false,
+    "zh": "确定要将 {user} 移出通话吗？"
   },
   "lng_confirm_contact_data": {
     "plural": false,
@@ -4807,33 +6555,113 @@
     "plural": false,
     "zh": "备注仅对您自己可见。"
   },
+  "lng_contact_details_address": {
+    "plural": false,
+    "zh": "地址"
+  },
   "lng_contact_details_birthday": {
     "plural": false,
     "zh": "生日"
+  },
+  "lng_contact_details_button": {
+    "plural": false,
+    "zh": "查看联系人"
   },
   "lng_contact_details_email": {
     "plural": false,
     "zh": "电子邮箱"
   },
+  "lng_contact_details_jobtitle": {
+    "plural": false,
+    "zh": "职位"
+  },
+  "lng_contact_details_messenger": {
+    "plural": false,
+    "zh": "即时通讯"
+  },
+  "lng_contact_details_nickname": {
+    "plural": false,
+    "zh": "昵称"
+  },
   "lng_contact_details_note": {
     "plural": false,
     "zh": "备注"
+  },
+  "lng_contact_details_organization": {
+    "plural": false,
+    "zh": "组织机构"
   },
   "lng_contact_details_phone": {
     "plural": false,
     "zh": "手机号"
   },
+  "lng_contact_details_phone_home": {
+    "plural": false,
+    "zh": "家庭电话"
+  },
+  "lng_contact_details_phone_main": {
+    "plural": false,
+    "zh": "主要电话"
+  },
+  "lng_contact_details_phone_mobile": {
+    "plural": false,
+    "zh": "手机号码"
+  },
+  "lng_contact_details_phone_other": {
+    "plural": false,
+    "zh": "其他电话"
+  },
+  "lng_contact_details_phone_work": {
+    "plural": false,
+    "zh": "工作电话"
+  },
+  "lng_contact_details_role": {
+    "plural": false,
+    "zh": "职务"
+  },
+  "lng_contact_details_social": {
+    "plural": false,
+    "zh": "社交主页"
+  },
+  "lng_contact_details_title": {
+    "plural": false,
+    "zh": "联系人详情"
+  },
   "lng_contact_details_url": {
     "plural": false,
     "zh": "链接地址"
+  },
+  "lng_contact_link_invalid": {
+    "plural": false,
+    "zh": "此链接无效或已过期。"
   },
   "lng_contact_mobile_hidden": {
     "plural": false,
     "zh": "手机号已隐藏"
   },
+  "lng_contact_not_joined": {
+    "plural": false,
+    "zh": "很遗憾，{name} 尚未加入发电报，但您可以向对方发送邀请。\n\n当您的联系人加入发电报时，我们会立即通知您。"
+  },
+  "lng_contact_notes_limit_reached": {
+    "plural": true,
+    "zh": "联系人备注已超出字数上限，请删减 {count} 个字符。"
+  },
   "lng_contact_phone": {
     "plural": false,
     "zh": "手机号码"
+  },
+  "lng_contact_phone_after": {
+    "plural": false,
+    "zh": "{user} 将您添加为联系人后，即可看到您的手机号码。"
+  },
+  "lng_contact_phone_will_be_shared": {
+    "plural": false,
+    "zh": "您可以向 {user} 公开您的手机号码。"
+  },
+  "lng_contact_photo_replace_info": {
+    "plural": false,
+    "zh": "您可以为 {user} 设置一个仅自己可见的自定义头像。"
   },
   "lng_contact_send_message": {
     "plural": false,
@@ -5611,6 +7439,10 @@
     "plural": false,
     "zh": "继续"
   },
+  "lng_country_code": {
+    "plural": false,
+    "zh": "国家/地区代码"
+  },
   "lng_country_none": {
     "plural": false,
     "zh": "未找到该国家或地区"
@@ -5619,9 +7451,53 @@
     "plural": false,
     "zh": "搜索"
   },
+  "lng_country_select": {
+    "plural": false,
+    "zh": "选择国家或地区"
+  },
   "lng_create_bot_button": {
     "plural": false,
     "zh": "创建"
+  },
+  "lng_create_bot_name_placeholder": {
+    "plural": false,
+    "zh": "机器人名称"
+  },
+  "lng_create_bot_no_manage": {
+    "plural": false,
+    "zh": "{bot} 未开启机器人管理模式。"
+  },
+  "lng_create_bot_subtitle": {
+    "plural": false,
+    "zh": "{bot} 希望代表您创建并管理一个聊天机器人。"
+  },
+  "lng_create_bot_title": {
+    "plural": false,
+    "zh": "创建机器人"
+  },
+  "lng_create_bot_username_available": {
+    "plural": false,
+    "zh": "{username} 可以使用。"
+  },
+  "lng_create_bot_username_bad_symbols": {
+    "plural": false,
+    "zh": "用户名只能包含字母 a-z、数字 0-9 和下划线。"
+  },
+  "lng_create_bot_username_link": {
+    "plural": false,
+    "zh": "链接：{link}"
+  },
+  "lng_create_bot_username_placeholder": {
+    "plural": false,
+    "zh": "机器人用户名"
+  },
+  "lng_create_bot_username_taken": {
+    "plural": false,
+    "zh": "此用户名已被占用。"
+  },
+  "lng_create_bot_username_too_short": {
+    "plural": false,
+    "zh": "用户名至少需要 5 个字符。"
   },
   "lng_create_channel_link_about": {
     "plural": false,
@@ -5691,6 +7567,10 @@
     "plural": false,
     "zh": "新建群组"
   },
+  "lng_create_invite_link_about": {
+    "plural": false,
+    "zh": "可通过直接添加、邀请链接或“附近的群组”加入成员"
+  },
   "lng_create_invite_link_title": {
     "plural": false,
     "zh": "邀请链接"
@@ -5731,6 +7611,10 @@
     "plural": false,
     "zh": "公开群组"
   },
+  "lng_credits_box_history_entry_miniapp": {
+    "plural": false,
+    "zh": "小程序"
+  },
   "lng_custom_emoji_count": {
     "plural": true,
     "zh": "{count} 个表情"
@@ -5747,6 +7631,14 @@
     "plural": false,
     "zh": "已使用的表情符号包"
   },
+  "lng_date_and_duration": {
+    "plural": false,
+    "zh": "{date}，{duration}"
+  },
+  "lng_date_copied": {
+    "plural": false,
+    "zh": "日期已复制到剪贴板。"
+  },
   "lng_date_input_day": {
     "plural": false,
     "zh": "日"
@@ -5758,6 +7650,58 @@
   "lng_date_input_year": {
     "plural": false,
     "zh": "年"
+  },
+  "lng_date_relative_days_ago": {
+    "plural": true,
+    "zh": "{count} 天前"
+  },
+  "lng_date_relative_hours_ago": {
+    "plural": true,
+    "zh": "{count} 小时前"
+  },
+  "lng_date_relative_in_days": {
+    "plural": true,
+    "zh": "{count} 天后"
+  },
+  "lng_date_relative_in_hours": {
+    "plural": true,
+    "zh": "{count} 小时后"
+  },
+  "lng_date_relative_in_minutes": {
+    "plural": true,
+    "zh": "{count} 分钟后"
+  },
+  "lng_date_relative_in_months": {
+    "plural": true,
+    "zh": "{count} 个月后"
+  },
+  "lng_date_relative_in_seconds": {
+    "plural": true,
+    "zh": "{count} 秒后"
+  },
+  "lng_date_relative_in_years": {
+    "plural": true,
+    "zh": "{count} 年后"
+  },
+  "lng_date_relative_minutes_ago": {
+    "plural": true,
+    "zh": "{count} 分钟前"
+  },
+  "lng_date_relative_months_ago": {
+    "plural": true,
+    "zh": "{count} 个月前"
+  },
+  "lng_date_relative_now": {
+    "plural": false,
+    "zh": "刚刚"
+  },
+  "lng_date_relative_seconds_ago": {
+    "plural": true,
+    "zh": "{count} 秒前"
+  },
+  "lng_date_relative_years_ago": {
+    "plural": true,
+    "zh": "{count} 年前"
   },
   "lng_days": {
     "plural": true,
@@ -5955,9 +7899,141 @@
     "plural": false,
     "zh": "{from_part} {message}"
   },
+  "lng_dictation_about": {
+    "plural": false,
+    "zh": "录制语音并直接转为文字发送。"
+  },
+  "lng_dictation_all_styles": {
+    "plural": false,
+    "zh": "全部风格"
+  },
+  "lng_dictation_auto_detect": {
+    "plural": false,
+    "zh": "自动检测"
+  },
+  "lng_dictation_delete_all": {
+    "plural": false,
+    "zh": "删除全部语言模型"
+  },
+  "lng_dictation_delete_sure": {
+    "plural": false,
+    "zh": "确定要删除已下载的语音识别模型吗？需要时可随时重新下载。"
+  },
+  "lng_dictation_detecting": {
+    "plural": false,
+    "zh": "正在检测…"
+  },
+  "lng_dictation_enhance": {
+    "plural": false,
+    "zh": "智能润色"
+  },
+  "lng_dictation_enhancing": {
+    "plural": false,
+    "zh": "正在润色…"
+  },
+  "lng_dictation_info_compact_text": {
+    "plural": false,
+    "zh": "每个语言包仅约 30 MB，按需保留您常用的语言即可。"
+  },
+  "lng_dictation_info_compact_title": {
+    "plural": false,
+    "zh": "轻巧语言包"
+  },
+  "lng_dictation_info_models_text": {
+    "plural": false,
+    "zh": "由发电报自研训练的专用语音转文字 AI 模型。"
+  },
+  "lng_dictation_info_models_title": {
+    "plural": false,
+    "zh": "发电报自研模型"
+  },
+  "lng_dictation_info_private_text": {
+    "plural": false,
+    "zh": "语音转写全程在本地设备完成。仅当您主动选择“智能润色”等 AI 改写功能时，文本才会发送至发电报处理。"
+  },
+  "lng_dictation_info_private_title": {
+    "plural": false,
+    "zh": "高度私密"
+  },
+  "lng_dictation_info_sample": {
+    "plural": false,
+    "zh": "嗨！我可能要晚到十分钟，一会儿在车站旁边的咖啡馆见"
+  },
+  "lng_dictation_info_text": {
+    "plural": false,
+    "zh": "语音消息将直接在您的本地设备上转换为文字。"
+  },
+  "lng_dictation_info_title": {
+    "plural": false,
+    "zh": "隐私优先设计"
+  },
+  "lng_dictation_language_variant": {
+    "plural": false,
+    "zh": "{language}（{variant}）"
+  },
+  "lng_dictation_languages": {
+    "plural": false,
+    "zh": "支持的语言"
+  },
+  "lng_dictation_learn_more": {
+    "plural": false,
+    "zh": "了解更多 {emoji}"
+  },
+  "lng_dictation_listening": {
+    "plural": false,
+    "zh": "正在聆听…"
+  },
+  "lng_dictation_live_text": {
+    "plural": false,
+    "zh": "边录边转文字"
+  },
+  "lng_dictation_live_text_about": {
+    "plural": false,
+    "zh": "录音时实时转为文字，方便直接以文本发送。"
+  },
   "lng_dictation_no_words": {
     "plural": false,
     "zh": "未识别到语音文字。"
+  },
+  "lng_dictation_original": {
+    "plural": false,
+    "zh": "恢复原文"
+  },
+  "lng_dictation_private_text": {
+    "plural": false,
+    "zh": "所有内容均在当前设备本地处理。"
+  },
+  "lng_dictation_private_title": {
+    "plural": false,
+    "zh": "100% 本地私密"
+  },
+  "lng_dictation_variant_latin_russian": {
+    "plural": false,
+    "zh": "拉丁字母与俄语混排"
+  },
+  "lng_dictation_variants": {
+    "plural": false,
+    "zh": "{language}变体"
+  },
+  "lng_dictation_voice_about": {
+    "plural": false,
+    "zh": "云端语音转写准确度更高，支持更多语言。"
+  },
+  "lng_dictation_voice_cloud": {
+    "plural": false,
+    "zh": "云端转写"
+  },
+  "lng_dictation_voice_on_device": {
+    "plural": false,
+    "zh": "本地设备"
+  },
+  "lng_dictation_voice_title": {
+    "plural": false,
+    "zh": "语音消息转文字"
+  },
+  "lng_direct_badge": {
+    "plural": false,
+    "zh": "直连"
   },
   "lng_disable_notifications_from_tray": {
     "plural": false,
@@ -6158,6 +8234,26 @@
   "lng_drag_to_send_quick": {
     "plural": false,
     "zh": "以压缩方式快速发送"
+  },
+  "lng_duration_and_size": {
+    "plural": false,
+    "zh": "{duration}，{size}"
+  },
+  "lng_duration_minsec_minutes": {
+    "plural": true,
+    "zh": "{count} 分"
+  },
+  "lng_duration_minsec_seconds": {
+    "plural": true,
+    "zh": "{count} 秒"
+  },
+  "lng_duration_minutes_seconds": {
+    "plural": false,
+    "zh": "{minutes_count} {seconds_count}"
+  },
+  "lng_duration_played": {
+    "plural": false,
+    "zh": "{played} / {duration}"
   },
   "lng_edit_auto_delete_settings": {
     "plural": false,
@@ -6879,9 +8975,17 @@
     "plural": false,
     "zh": "添加动态特效"
   },
+  "lng_effect_none": {
+    "plural": false,
+    "zh": "未找到消息特效。"
+  },
   "lng_effect_premium_link": {
     "plural": false,
     "zh": "发电报高级功能"
+  },
+  "lng_effect_send": {
+    "plural": false,
+    "zh": "附带特效发送"
   },
   "lng_effect_stickers_title": {
     "plural": false,
@@ -7071,6 +9175,10 @@
     "plural": false,
     "zh": "查看表情包"
   },
+  "lng_enable_auto_delete": {
+    "plural": false,
+    "zh": "开启自动删除"
+  },
   "lng_enable_notifications_from_tray": {
     "plural": false,
     "zh": "开启通知"
@@ -7079,6 +9187,14 @@
     "plural": false,
     "zh": "允许分享"
   },
+  "lng_enable_sharing_request_button": {
+    "plural": false,
+    "zh": "发送请求"
+  },
+  "lng_enable_sharing_request_text": {
+    "plural": false,
+    "zh": "开启分享功能需要获得 **{name}** 的批准。要发送请求吗？"
+  },
   "lng_enable_sharing_request_title": {
     "plural": false,
     "zh": "允许分享"
@@ -7086,6 +9202,30 @@
   "lng_enter_contact_data": {
     "plural": false,
     "zh": "添加联系人"
+  },
+  "lng_ephemeral_about": {
+    "plural": false,
+    "zh": "此消息仅您自己可见，重启应用后将会自动消失。"
+  },
+  "lng_ephemeral_anchored_visible_you": {
+    "plural": false,
+    "zh": "此版本的消息仅您自己可见。"
+  },
+  "lng_ephemeral_cant_schedule": {
+    "plural": false,
+    "zh": "临时消息无法定时发送。"
+  },
+  "lng_ephemeral_command_tooltip": {
+    "plural": false,
+    "zh": "其他成员无法看到此消息"
+  },
+  "lng_ephemeral_reply_single_message": {
+    "plural": false,
+    "zh": "您只能发送一条消息来回复此消息。"
+  },
+  "lng_ephemeral_reply_text_only": {
+    "plural": false,
+    "zh": "无法发送此类消息来回复此消息。"
   },
   "lng_ephemeral_revert": {
     "plural": false,
@@ -7098,6 +9238,10 @@
   "lng_ephemeral_updated": {
     "plural": false,
     "zh": "已更新"
+  },
+  "lng_ephemeral_visible_to": {
+    "plural": false,
+    "zh": "仅 {user} 可见"
   },
   "lng_ephemeral_visible_you": {
     "plural": false,
@@ -7515,9 +9659,73 @@
     "plural": false,
     "zh": "总大小：{size}"
   },
+  "lng_factcheck_about": {
+    "plural": false,
+    "zh": "此说明由您所在国家/地区（{country}）负责打击虚假信息的主管部门指定的事实核查机构提供。"
+  },
+  "lng_factcheck_add_done": {
+    "plural": false,
+    "zh": "已添加事实核查说明。"
+  },
+  "lng_factcheck_bottom": {
+    "plural": false,
+    "zh": "此说明由您所在国家/地区（{country}）负责打击虚假信息的主管部门指定的事实核查机构提供。"
+  },
+  "lng_factcheck_edit_done": {
+    "plural": false,
+    "zh": "已修改事实核查说明。"
+  },
+  "lng_factcheck_links": {
+    "plural": false,
+    "zh": "仅允许使用 **aiwl2027.com/** 链接。"
+  },
+  "lng_factcheck_placeholder": {
+    "plural": false,
+    "zh": "添加事实核查或背景说明"
+  },
+  "lng_factcheck_remove_done": {
+    "plural": false,
+    "zh": "已移除事实核查说明。"
+  },
+  "lng_factcheck_title": {
+    "plural": false,
+    "zh": "事实核查"
+  },
+  "lng_factcheck_whats_this": {
+    "plural": false,
+    "zh": "这是什么？"
+  },
+  "lng_failed_add_not_mutual": {
+    "plural": false,
+    "zh": "抱歉，如果对方已不再是群组成员，你们需要互加联系人后才能再次将其拉入群组。\n\n只要对方不在已移除用户列表中，仍可通过群组邀请链接加入。"
+  },
+  "lng_failed_add_participant": {
+    "plural": false,
+    "zh": "无法添加该用户，请稍后再试。"
+  },
+  "lng_fake_badge": {
+    "plural": false,
+    "zh": "虚假"
+  },
   "lng_fast_reply": {
     "plural": false,
     "zh": "回复"
+  },
+  "lng_fast_share_tooltip": {
+    "plural": false,
+    "zh": "右键点击以选择最近联系人。"
+  },
+  "lng_fave_sticker_limit_link": {
+    "plural": false,
+    "zh": "提高上限"
+  },
+  "lng_fave_sticker_limit_more": {
+    "plural": true,
+    "zh": "此贴纸已替换掉最早收藏的一枚贴纸。\n您可以{link}至 {count} 个贴纸。"
+  },
+  "lng_fave_sticker_limit_title": {
+    "plural": true,
+    "zh": "已达到 {count} 个贴纸上限"
   },
   "lng_faved_stickers_add": {
     "plural": false,
@@ -8135,6 +10343,10 @@
     "plural": false,
     "zh": "标签栏位置"
   },
+  "lng_flood_error": {
+    "plural": false,
+    "zh": "操作过于频繁，请稍后再试。"
+  },
   "lng_folder_archive_deselect": {
     "plural": false,
     "zh": "取消选择"
@@ -8191,6 +10403,30 @@
     "plural": false,
     "zh": "链接"
   },
+  "lng_formatting_button_choose_user": {
+    "plural": false,
+    "zh": "选择用户"
+  },
+  "lng_formatting_button_copy_text": {
+    "plural": false,
+    "zh": "要复制的文本"
+  },
+  "lng_formatting_button_create_title": {
+    "plural": false,
+    "zh": "添加按钮"
+  },
+  "lng_formatting_button_edit_title": {
+    "plural": false,
+    "zh": "编辑按钮"
+  },
+  "lng_formatting_button_no_user": {
+    "plural": false,
+    "zh": "请为此按钮选择一个用户。"
+  },
+  "lng_formatting_button_separate_line": {
+    "plural": false,
+    "zh": "独占一行按钮"
+  },
   "lng_formatting_button_style_danger": {
     "plural": false,
     "zh": "拒绝"
@@ -8199,9 +10435,33 @@
     "plural": false,
     "zh": "默认"
   },
+  "lng_formatting_button_style_primary": {
+    "plural": false,
+    "zh": "高亮样式"
+  },
   "lng_formatting_button_style_success": {
     "plural": false,
     "zh": "接受"
+  },
+  "lng_formatting_button_text": {
+    "plural": false,
+    "zh": "按钮文本"
+  },
+  "lng_formatting_code_auto": {
+    "plural": false,
+    "zh": "自动检测"
+  },
+  "lng_formatting_code_language": {
+    "plural": false,
+    "zh": "用于语法高亮的编程语言。"
+  },
+  "lng_formatting_code_title": {
+    "plural": false,
+    "zh": "代码语言"
+  },
+  "lng_formatting_date_title": {
+    "plural": false,
+    "zh": "选择日期和时间"
   },
   "lng_formatting_link_create": {
     "plural": false,
@@ -8223,9 +10483,29 @@
     "plural": false,
     "zh": "链接地址"
   },
+  "lng_formatting_math_create_title": {
+    "plural": false,
+    "zh": "插入公式"
+  },
+  "lng_formatting_math_edit_title": {
+    "plural": false,
+    "zh": "编辑公式"
+  },
   "lng_formatting_math_result_label": {
     "plural": false,
     "zh": "结果"
+  },
+  "lng_formatting_math_separate_line": {
+    "plural": false,
+    "zh": "独占一行公式"
+  },
+  "lng_formatting_math_source_label": {
+    "plural": false,
+    "zh": "LaTeX"
+  },
+  "lng_formatting_math_source_placeholder": {
+    "plural": false,
+    "zh": "公式源码"
   },
   "lng_forum_all_messages": {
     "plural": false,
@@ -8507,6 +10787,18 @@
     "plural": false,
     "zh": "由 {inline_bot} 转发自 {user}"
   },
+  "lng_forwarding_from": {
+    "plural": true,
+    "zh": "{user} 及另外 {count} 人"
+  },
+  "lng_forwarding_from_two": {
+    "plural": false,
+    "zh": "{user} 和 {second_user}"
+  },
+  "lng_forwards_tooltip": {
+    "plural": true,
+    "zh": "转发次数：{count}"
+  },
   "lng_from_draft": {
     "plural": false,
     "zh": "草稿"
@@ -8530,6 +10822,14 @@
   "lng_from_you": {
     "plural": false,
     "zh": "我"
+  },
+  "lng_frozen_appeal_button": {
+    "plural": false,
+    "zh": "提交申诉"
+  },
+  "lng_frozen_bar_text": {
+    "plural": false,
+    "zh": "点击查看详情 {arrow}"
   },
   "lng_frozen_bar_title": {
     "plural": false,
@@ -8555,13 +10855,25 @@
     "plural": false,
     "zh": "停用前申诉"
   },
+  "lng_frozen_text1": {
+    "plural": false,
+    "zh": "由于违反发电报服务条款，您的账号已被冻结。"
+  },
   "lng_frozen_text2": {
     "plural": false,
     "zh": "您仍可查看账号内容，但无法发送消息或执行其他操作。"
   },
+  "lng_frozen_text3": {
+    "plural": false,
+    "zh": "请在 {date} 前通过 {link} 提交申诉，否则您的账号将被删除。"
+  },
   "lng_frozen_title": {
     "plural": false,
     "zh": "您的账号已被冻结"
+  },
+  "lng_full_name": {
+    "plural": false,
+    "zh": "{first_name} {last_name}"
   },
   "lng_game_tag": {
     "plural": false,
@@ -8571,13 +10883,57 @@
     "plural": false,
     "zh": "您还没有保存任何 GIF 动图。"
   },
+  "lng_gift_collection_reorder": {
+    "plural": false,
+    "zh": "调整顺序"
+  },
+  "lng_gift_collection_reorder_exit": {
+    "plural": false,
+    "zh": "保存排序"
+  },
+  "lng_gift_menu_show": {
+    "plural": false,
+    "zh": "显示"
+  },
+  "lng_gigagroup_convert_feature1": {
+    "plural": false,
+    "zh": "成员人数无上限。"
+  },
+  "lng_gigagroup_convert_feature2": {
+    "plural": false,
+    "zh": "仅管理员可以发送消息。"
+  },
+  "lng_gigagroup_convert_feature3": {
+    "plural": false,
+    "zh": "转换后无法恢复为普通群组。"
+  },
+  "lng_gigagroup_convert_sure": {
+    "plural": false,
+    "zh": "确认转换"
+  },
+  "lng_gigagroup_convert_title": {
+    "plural": false,
+    "zh": "广播群组"
+  },
+  "lng_gigagroup_done": {
+    "plural": false,
+    "zh": "您的群组现在可以容纳超过 200,000 名成员。"
+  },
   "lng_gigagroup_suggest_more": {
     "plural": false,
     "zh": "了解更多"
   },
+  "lng_gigagroup_suggest_text": {
+    "plural": false,
+    "zh": "您的群组人数已达到 **200,000** 人上限。\n\n您可以将群组转换为**广播群组**（仅管理员可发言）以解除人数限制。是否需要转换？"
+  },
   "lng_gigagroup_suggest_title": {
     "plural": false,
     "zh": "已达上限"
+  },
+  "lng_gigagroup_warning": {
+    "plural": false,
+    "zh": "群组中的普通成员（非管理员）将**永久**失去在群内发言的权限。\n\n此操作**无法**撤销。"
   },
   "lng_gigagroup_warning_title": {
     "plural": false,
@@ -8586,6 +10942,54 @@
   "lng_go_back": {
     "plural": false,
     "zh": "返回"
+  },
+  "lng_greeting_about": {
+    "plural": false,
+    "zh": "当客户首次给您发消息，或在一段时间无互动后再次联系您时，自动发送问候消息。"
+  },
+  "lng_greeting_create": {
+    "plural": false,
+    "zh": "创建问候消息"
+  },
+  "lng_greeting_empty_about": {
+    "plural": false,
+    "zh": "创建自动发送给新客户的问候消息。"
+  },
+  "lng_greeting_empty_title": {
+    "plural": false,
+    "zh": "新建问候消息"
+  },
+  "lng_greeting_enable": {
+    "plural": false,
+    "zh": "发送问候消息"
+  },
+  "lng_greeting_limit_reached": {
+    "plural": false,
+    "zh": "快捷回复数量已达上限。请先删除一条再添加问候消息。"
+  },
+  "lng_greeting_message_placeholder": {
+    "plural": false,
+    "zh": "添加问候消息"
+  },
+  "lng_greeting_period_about": {
+    "plural": false,
+    "zh": "设置在与接收者上次互动后间隔多少天，当对方再次发消息时自动发送问候。"
+  },
+  "lng_greeting_period_title": {
+    "plural": false,
+    "zh": "无互动间隔"
+  },
+  "lng_greeting_recipients": {
+    "plural": false,
+    "zh": "接收对象"
+  },
+  "lng_greeting_recipients_empty": {
+    "plural": false,
+    "zh": "请至少选择一位接收对象。"
+  },
+  "lng_greeting_title": {
+    "plural": false,
+    "zh": "问候消息"
   },
   "lng_group_about1": {
     "plural": false,
@@ -9891,9 +12295,41 @@
     "plural": false,
     "zh": "您可以选择一套贴纸包，供群组内所有成员在群聊中使用。"
   },
+  "lng_guard_bot_approve_confirm": {
+    "plural": false,
+    "zh": "启用"
+  },
+  "lng_guard_bot_approve_text": {
+    "plural": false,
+    "zh": "新成员现在需要经过 {bot} 批准后才能在此群组中发言。"
+  },
+  "lng_guard_bot_approve_text_channel": {
+    "plural": false,
+    "zh": "新成员现在需要经过 {bot} 批准后才能加入此频道。"
+  },
   "lng_guard_bot_approve_title": {
     "plural": false,
     "zh": "审批新成员"
+  },
+  "lng_guard_bot_replace_cancel": {
+    "plural": false,
+    "zh": "保留 {bot}"
+  },
+  "lng_guard_bot_replace_confirm": {
+    "plural": false,
+    "zh": "改用 {bot}"
+  },
+  "lng_guard_bot_replace_text": {
+    "plural": false,
+    "zh": "当前由 {from} 处理入群申请，是否切换为 {to}？"
+  },
+  "lng_guard_bot_replace_title": {
+    "plural": false,
+    "zh": "更换机器人"
+  },
+  "lng_guest_chat_for": {
+    "plural": false,
+    "zh": "致 {user}"
   },
   "lng_hidden_author_messages": {
     "plural": false,
@@ -10239,6 +12675,22 @@
     "plural": false,
     "zh": "打开"
   },
+  "lng_inline_bot_no_results": {
+    "plural": false,
+    "zh": "暂无结果。"
+  },
+  "lng_inline_bot_via": {
+    "plural": false,
+    "zh": "通过 {inline_bot}"
+  },
+  "lng_inline_switch_cant": {
+    "plural": false,
+    "zh": "抱歉，无法在此处发送消息 :("
+  },
+  "lng_inline_switch_choose": {
+    "plural": false,
+    "zh": "选择会话..."
+  },
   "lng_intro_about": {
     "plural": false,
     "zh": "欢迎使用官方发电报桌面版。\n快速、安全。"
@@ -10347,9 +12799,61 @@
     "plural": false,
     "zh": "通过链接邀请"
   },
+  "lng_iv_add_to_news": {
+    "plural": false,
+    "zh": "添加到资讯"
+  },
+  "lng_iv_click_to_view": {
+    "plural": false,
+    "zh": "点击查看"
+  },
+  "lng_iv_details_state_collapsed": {
+    "plural": false,
+    "zh": "已折叠"
+  },
+  "lng_iv_details_state_expanded": {
+    "plural": false,
+    "zh": "已展开"
+  },
+  "lng_iv_editor_close_now": {
+    "plural": false,
+    "zh": "立即关闭"
+  },
+  "lng_iv_editor_discard_draft_sure": {
+    "plural": false,
+    "zh": "确定要放弃此消息吗？此操作无法撤销。"
+  },
+  "lng_iv_editor_media_invalid_file": {
+    "plural": false,
+    "zh": "抱歉，此处仅支持将该文件作为普通文件添加。"
+  },
+  "lng_iv_editor_save_draft_failed": {
+    "plural": false,
+    "zh": "无法保存草稿。"
+  },
+  "lng_iv_editor_save_draft_failed_error": {
+    "plural": false,
+    "zh": "无法保存草稿。\n\n错误：{error}"
+  },
+  "lng_iv_editor_saving_draft": {
+    "plural": false,
+    "zh": "正在保存草稿..."
+  },
   "lng_iv_join_channel": {
     "plural": false,
     "zh": "加入"
+  },
+  "lng_iv_not_found_in_message": {
+    "plural": false,
+    "zh": "此链接似乎无效。"
+  },
+  "lng_iv_not_supported": {
+    "plural": false,
+    "zh": "此链接似乎无效。"
+  },
+  "lng_iv_open_in_browser": {
+    "plural": false,
+    "zh": "在浏览器中打开"
   },
   "lng_iv_share": {
     "plural": false,
@@ -10363,6 +12867,202 @@
     "plural": false,
     "zh": "排版有误？"
   },
+  "lng_iv_zoom_tooltip_cmd": {
+    "plural": false,
+    "zh": "按住 Cmd 键可按 5% 步进缩放。\n按住 Alt 键可按 1% 步进缩放。"
+  },
+  "lng_iv_zoom_tooltip_ctrl": {
+    "plural": false,
+    "zh": "按住 Ctrl 键可按 5% 步进缩放。\n按住 Alt 键可按 1% 步进缩放。"
+  },
+  "lng_jump_to_bottom": {
+    "plural": false,
+    "zh": "跳至底部"
+  },
+  "lng_jump_to_mention": {
+    "plural": false,
+    "zh": "跳至提及处"
+  },
+  "lng_jump_to_poll_votes": {
+    "plural": false,
+    "zh": "跳至投票结果"
+  },
+  "lng_jump_to_reaction": {
+    "plural": false,
+    "zh": "跳至回应处"
+  },
+  "lng_jump_unread_count": {
+    "plural": true,
+    "zh": "{count} 条未读"
+  },
+  "lng_keys_legend_alt_text_select": {
+    "plural": false,
+    "zh": "选中文本而不打开链接"
+  },
+  "lng_keys_legend_attach": {
+    "plural": false,
+    "zh": "附加文件"
+  },
+  "lng_keys_legend_autoscroll": {
+    "plural": false,
+    "zh": "自动滚动聊天"
+  },
+  "lng_keys_legend_chat_switcher": {
+    "plural": false,
+    "zh": "快速切换聊天"
+  },
+  "lng_keys_legend_click": {
+    "plural": false,
+    "zh": "点击"
+  },
+  "lng_keys_legend_drag": {
+    "plural": false,
+    "zh": "拖动"
+  },
+  "lng_keys_legend_edit_last": {
+    "plural": false,
+    "zh": "编辑上一条消息"
+  },
+  "lng_keys_legend_extend_selection": {
+    "plural": false,
+    "zh": "扩展文本选区"
+  },
+  "lng_keys_legend_folder_numbers": {
+    "plural": false,
+    "zh": "按数字键打开文件夹"
+  },
+  "lng_keys_legend_iv_close": {
+    "plural": false,
+    "zh": "关闭即时预览"
+  },
+  "lng_keys_legend_iv_search": {
+    "plural": false,
+    "zh": "在页面中搜索"
+  },
+  "lng_keys_legend_iv_zoom": {
+    "plural": false,
+    "zh": "缩放页面"
+  },
+  "lng_keys_legend_iv_zoom_reset": {
+    "plural": false,
+    "zh": "重置缩放"
+  },
+  "lng_keys_legend_media_2x_hold": {
+    "plural": false,
+    "zh": "按住空格键 2 倍速播放"
+  },
+  "lng_keys_legend_media_chapter_next": {
+    "plural": false,
+    "zh": "下一章节"
+  },
+  "lng_keys_legend_media_chapter_prev": {
+    "plural": false,
+    "zh": "上一章节"
+  },
+  "lng_keys_legend_media_double": {
+    "plural": false,
+    "zh": "切换全屏"
+  },
+  "lng_keys_legend_media_escape": {
+    "plural": false,
+    "zh": "关闭查看器"
+  },
+  "lng_keys_legend_media_fit": {
+    "plural": false,
+    "zh": "适应屏幕"
+  },
+  "lng_keys_legend_media_flip": {
+    "plural": false,
+    "zh": "水平或垂直翻转图片"
+  },
+  "lng_keys_legend_media_frame": {
+    "plural": false,
+    "zh": "暂停时逐帧步进"
+  },
+  "lng_keys_legend_media_fullscreen": {
+    "plural": false,
+    "zh": "切换视频全屏"
+  },
+  "lng_keys_legend_media_fullscreen_escape": {
+    "plural": false,
+    "zh": "退出全屏"
+  },
+  "lng_keys_legend_media_nav": {
+    "plural": false,
+    "zh": "切换上一个或下一个媒体"
+  },
+  "lng_keys_legend_media_pause": {
+    "plural": false,
+    "zh": "暂停或继续"
+  },
+  "lng_keys_legend_media_percent": {
+    "plural": false,
+    "zh": "跳转到视频的 0-90% 进度"
+  },
+  "lng_keys_legend_media_play": {
+    "plural": false,
+    "zh": "播放或暂停"
+  },
+  "lng_keys_legend_media_save": {
+    "plural": false,
+    "zh": "保存媒体"
+  },
+  "lng_keys_legend_media_seek": {
+    "plural": false,
+    "zh": "快退或快进"
+  },
+  "lng_keys_legend_media_speed_scrub": {
+    "plural": false,
+    "zh": "按住加速播放，拖动调节倍速"
+  },
+  "lng_keys_legend_media_zoom": {
+    "plural": false,
+    "zh": "放大或缩小"
+  },
+  "lng_keys_legend_media_zoom_reset": {
+    "plural": false,
+    "zh": "重置缩放"
+  },
+  "lng_keys_legend_new_window": {
+    "plural": false,
+    "zh": "在新窗口中打开聊天"
+  },
+  "lng_keys_legend_open": {
+    "plural": false,
+    "zh": "显示快捷键说明"
+  },
+  "lng_keys_legend_paste_plain": {
+    "plural": false,
+    "zh": "粘贴为纯文本"
+  },
+  "lng_keys_legend_pinned_chats": {
+    "plural": false,
+    "zh": "按数字键打开置顶聊天"
+  },
+  "lng_keys_legend_quick_preview": {
+    "plural": false,
+    "zh": "快速预览聊天"
+  },
+  "lng_keys_legend_reply_next": {
+    "plural": false,
+    "zh": "回复下一条消息"
+  },
+  "lng_keys_legend_reply_prev": {
+    "plural": false,
+    "zh": "回复上一条消息"
+  },
+  "lng_keys_legend_section_chats": {
+    "plural": false,
+    "zh": "聊天列表"
+  },
+  "lng_keys_legend_section_compose": {
+    "plural": false,
+    "zh": "编写消息"
+  },
+  "lng_keys_legend_section_fullscreen": {
+    "plural": false,
+    "zh": "全屏视频"
+  },
   "lng_keys_legend_section_general": {
     "plural": false,
     "zh": "通用"
@@ -10371,9 +13071,25 @@
     "plural": false,
     "zh": "即时预览"
   },
+  "lng_keys_legend_section_media": {
+    "plural": false,
+    "zh": "媒体查看器"
+  },
   "lng_keys_legend_section_messages": {
     "plural": false,
     "zh": "消息"
+  },
+  "lng_keys_legend_space": {
+    "plural": false,
+    "zh": "空格键"
+  },
+  "lng_keys_legend_title": {
+    "plural": false,
+    "zh": "快捷键与手势"
+  },
+  "lng_keys_legend_wheel": {
+    "plural": false,
+    "zh": "滚轮"
   },
   "lng_language_already": {
     "plural": false,
@@ -10447,13 +13163,49 @@
     "plural": false,
     "zh": "升级至高级功能"
   },
+  "lng_lastseen_show_about": {
+    "plural": false,
+    "zh": "要查看 **{user}** 的上次上线时间，请先开启\n显示您自己的上线时间..."
+  },
+  "lng_lastseen_show_button": {
+    "plural": false,
+    "zh": "显示我的上线时间"
+  },
+  "lng_lastseen_show_title": {
+    "plural": false,
+    "zh": "显示您的上线时间"
+  },
+  "lng_lastseen_shown_toast": {
+    "plural": false,
+    "zh": "您的上线时间现已设为可见。"
+  },
+  "lng_launch_dont_ask": {
+    "plural": false,
+    "zh": "记住此类文件的选择"
+  },
+  "lng_launch_dont_ask_settings": {
+    "plural": false,
+    "zh": "您稍后可以在“设置 > 隐私与安全 > 文件打开确认”中管理受信任的文件类型。"
+  },
   "lng_launch_exe_dont_ask": {
     "plural": false,
     "zh": "不再询问"
   },
+  "lng_launch_exe_sure": {
+    "plural": false,
+    "zh": "运行"
+  },
+  "lng_launch_exe_warning": {
+    "plural": false,
+    "zh": "此文件的扩展名为 {extension}\n可能会损害您的计算机。\n确定要运行它吗？"
+  },
   "lng_launch_other_sure": {
     "plural": false,
     "zh": "打开"
+  },
+  "lng_launch_other_warning": {
+    "plural": false,
+    "zh": "此文件的扩展名为 {extension}。\n确定要打开它吗？"
   },
   "lng_launch_svg_warning": {
     "plural": false,
@@ -10535,17 +13287,69 @@
     "plural": false,
     "zh": "缩小视频"
   },
+  "lng_links_limit1": {
+    "plural": true,
+    "zh": "您已占用 **{count}** 个公开链接。"
+  },
+  "lng_links_limit2_final": {
+    "plural": false,
+    "zh": "请尝试撤销旧群组或频道的公开链接"
+  },
+  "lng_links_limit_title": {
+    "plural": false,
+    "zh": "公开链接数量已达上限"
+  },
+  "lng_links_revoke_title": {
+    "plural": false,
+    "zh": "您的公开社区"
+  },
+  "lng_linux_menu_help": {
+    "plural": false,
+    "zh": "帮助"
+  },
   "lng_linux_menu_redo": {
     "plural": false,
     "zh": "重做"
+  },
+  "lng_linux_menu_tools": {
+    "plural": false,
+    "zh": "工具"
   },
   "lng_linux_menu_undo": {
     "plural": false,
     "zh": "撤销"
   },
+  "lng_linux_no_audio_prefs": {
+    "plural": false,
+    "zh": "您的系统尚未安装任何音频配置程序。"
+  },
   "lng_live_location": {
     "plural": false,
     "zh": "实时位置"
+  },
+  "lng_live_location_date_time": {
+    "plural": false,
+    "zh": "更新于 {date} {time}"
+  },
+  "lng_live_location_hours": {
+    "plural": true,
+    "zh": "更新于 {count} 小时前"
+  },
+  "lng_live_location_minutes": {
+    "plural": true,
+    "zh": "更新于 {count} 分钟前"
+  },
+  "lng_live_location_now": {
+    "plural": false,
+    "zh": "刚刚更新"
+  },
+  "lng_live_location_today": {
+    "plural": false,
+    "zh": "更新于今天 {time}"
+  },
+  "lng_live_location_yesterday": {
+    "plural": false,
+    "zh": "更新于昨天 {time}"
   },
   "lng_local_storage_about": {
     "plural": false,
@@ -10663,6 +13467,22 @@
     "plural": false,
     "zh": "语音消息"
   },
+  "lng_location_about": {
+    "plural": false,
+    "zh": "在您的账号主页上展示商家位置。"
+  },
+  "lng_location_address": {
+    "plural": false,
+    "zh": "输入地址"
+  },
+  "lng_location_fallback": {
+    "plural": false,
+    "zh": "您可以在手机客户端的地图上设置您的位置。"
+  },
+  "lng_location_set_map": {
+    "plural": false,
+    "zh": "在地图上设置位置"
+  },
   "lng_location_title": {
     "plural": false,
     "zh": "位置"
@@ -10698,6 +13518,38 @@
   "lng_logout_set_passcode_about": {
     "plural": false,
     "zh": "使用密码锁定发电报桌面版，防止他人打开。"
+  },
+  "lng_mac_all_apps": {
+    "plural": false,
+    "zh": "所有应用程序"
+  },
+  "lng_mac_always_open_with": {
+    "plural": false,
+    "zh": "始终以此方式打开"
+  },
+  "lng_mac_cant_open_chooser": {
+    "plural": false,
+    "zh": "无法打开应用程序选择器。"
+  },
+  "lng_mac_choose_app": {
+    "plural": false,
+    "zh": "选择应用程序"
+  },
+  "lng_mac_choose_program_menu": {
+    "plural": false,
+    "zh": "其他..."
+  },
+  "lng_mac_choose_text": {
+    "plural": false,
+    "zh": "选择一个应用程序以打开文档“{file}”。"
+  },
+  "lng_mac_enable_filter": {
+    "plural": false,
+    "zh": "显示："
+  },
+  "lng_mac_hold_to_quit": {
+    "plural": false,
+    "zh": "按住 {text} 以退出"
   },
   "lng_mac_menu_about_telegram": {
     "plural": false,
@@ -10818,6 +13670,22 @@
   "lng_mac_menu_window": {
     "plural": false,
     "zh": "窗口"
+  },
+  "lng_mac_not_known_app": {
+    "plural": false,
+    "zh": "无法确定此应用程序是否能打开“{file}”。"
+  },
+  "lng_mac_recommended_apps": {
+    "plural": false,
+    "zh": "推荐的应用程序"
+  },
+  "lng_mac_this_app_can_open": {
+    "plural": false,
+    "zh": "此应用程序可以打开“{file}”。"
+  },
+  "lng_mac_touchbar_favorite_stickers": {
+    "plural": false,
+    "zh": "收藏的贴纸"
   },
   "lng_main_menu": {
     "plural": false,
@@ -11339,9 +14207,29 @@
     "plural": false,
     "zh": "公开"
   },
+  "lng_managed_bot_created_text": {
+    "plural": false,
+    "zh": "{parent_name} 将为您管理此机器人。"
+  },
+  "lng_managed_bot_created_title": {
+    "plural": false,
+    "zh": "{name} 创建成功！"
+  },
+  "lng_managed_bot_label": {
+    "plural": false,
+    "zh": "{icon} 由 {bot} 创建并管理。"
+  },
+  "lng_managed_bot_ready": {
+    "plural": false,
+    "zh": "**{name}** 已准备就绪！\n\n点击下方的**开始**以测试您的新聊天机器人。其行为逻辑由 **{parent}** 控制。"
+  },
   "lng_managed_bot_set_photo": {
     "plural": false,
     "zh": "设置头像"
+  },
+  "lng_many_playing_game": {
+    "plural": true,
+    "zh": "{count} 人正在玩游戏"
   },
   "lng_many_typing": {
     "plural": true,
@@ -11350,6 +14238,54 @@
   "lng_maps_point": {
     "plural": false,
     "zh": "位置"
+  },
+  "lng_maps_point_send": {
+    "plural": false,
+    "zh": "发送此位置"
+  },
+  "lng_maps_point_set": {
+    "plural": false,
+    "zh": "设置此位置"
+  },
+  "lng_maps_select_on_map": {
+    "plural": false,
+    "zh": "在地图上选择"
+  },
+  "lng_markdown_preview_cant": {
+    "plural": false,
+    "zh": "无法预览此 Markdown 文件"
+  },
+  "lng_markdown_preview_open_file": {
+    "plural": false,
+    "zh": "打开文件"
+  },
+  "lng_masks_archive_pack": {
+    "plural": false,
+    "zh": "归档面具包"
+  },
+  "lng_masks_count": {
+    "plural": true,
+    "zh": "{count} 个面具"
+  },
+  "lng_masks_edit_pack_button": {
+    "plural": false,
+    "zh": "编辑面具包"
+  },
+  "lng_masks_has_been_archived": {
+    "plural": false,
+    "zh": "面具包已归档。"
+  },
+  "lng_masks_installed": {
+    "plural": false,
+    "zh": "面具包已安装。"
+  },
+  "lng_masks_remove_pack_button": {
+    "plural": false,
+    "zh": "移除面具包"
+  },
+  "lng_maximize_window": {
+    "plural": false,
+    "zh": "最大化"
   },
   "lng_media_animation_title": {
     "plural": false,
@@ -12071,6 +15007,14 @@
     "plural": false,
     "zh": "消息"
   },
+  "lng_mini_apps_disclaimer_button": {
+    "plural": false,
+    "zh": "我同意{link}"
+  },
+  "lng_mini_apps_disclaimer_link": {
+    "plural": false,
+    "zh": "使用条款"
+  },
   "lng_mini_apps_disclaimer_text": {
     "plural": false,
     "zh": "您即将使用由独立第三方运营的小程序，该服务**与发电报无隶属关系**。继续使用前您必须同意小程序使用条款。"
@@ -12079,9 +15023,17 @@
     "plural": false,
     "zh": "警告"
   },
+  "lng_mini_apps_tos_url": {
+    "plural": false,
+    "zh": "https://aiwl2027.com"
+  },
   "lng_minimize_to_tray": {
     "plural": false,
     "zh": "最小化到托盘"
+  },
+  "lng_minimize_window": {
+    "plural": false,
+    "zh": "最小化"
   },
   "lng_minutes": {
     "plural": true,
@@ -12090,6 +15042,10 @@
   "lng_minutes_tiny": {
     "plural": true,
     "zh": "{count}分"
+  },
+  "lng_monoforum_choose_to_reply": {
+    "plural": false,
+    "zh": "请选择一条消息进行回复。"
   },
   "lng_month1": {
     "plural": false,
@@ -12259,6 +15215,10 @@
     "plural": true,
     "zh": "{count}月"
   },
+  "lng_music_attach_choose_from_files": {
+    "plural": false,
+    "zh": "从文件中选择"
+  },
   "lng_music_attach_global_search": {
     "plural": false,
     "zh": "全局搜索"
@@ -12311,6 +15271,10 @@
     "plural": false,
     "zh": "我的笔记"
   },
+  "lng_new_contact_about_status": {
+    "plural": false,
+    "zh": "此账号在名称旁使用了 {emoji} 作为自定义状态表情。\n此类状态表情面向所有 {link} 用户开放。"
+  },
   "lng_new_contact_about_status_link": {
     "plural": false,
     "zh": "发电报高级功能"
@@ -12319,13 +15283,45 @@
     "plural": false,
     "zh": "添加联系人"
   },
+  "lng_new_contact_add_done": {
+    "plural": false,
+    "zh": "已将 {user} 添加到您的联系人"
+  },
+  "lng_new_contact_add_name": {
+    "plural": false,
+    "zh": "将 {user} 添加为联系人"
+  },
   "lng_new_contact_block": {
     "plural": false,
     "zh": "拉黑用户"
   },
+  "lng_new_contact_block_bot": {
+    "plural": false,
+    "zh": "屏蔽机器人"
+  },
   "lng_new_contact_block_done": {
     "plural": false,
     "zh": "已屏蔽 {user}"
+  },
+  "lng_new_contact_bot_invited_owner": {
+    "plural": false,
+    "zh": "{user} 邀请您使用由 {owner} 拥有的此机器人。"
+  },
+  "lng_new_contact_common_groups": {
+    "plural": false,
+    "zh": "共同群组"
+  },
+  "lng_new_contact_from_request_channel": {
+    "plural": false,
+    "zh": "{user} 是您申请加入的频道“{name}”的管理员。"
+  },
+  "lng_new_contact_from_request_group": {
+    "plural": false,
+    "zh": "{user} 是您申请加入的群组“{name}”的管理员。"
+  },
+  "lng_new_contact_groups": {
+    "plural": true,
+    "zh": "{count} 个群组 {emoji} {arrow}"
   },
   "lng_new_contact_not_contact": {
     "plural": false,
@@ -12334,6 +15330,18 @@
   "lng_new_contact_not_official": {
     "plural": false,
     "zh": "非官方认证账号"
+  },
+  "lng_new_contact_not_spam": {
+    "plural": false,
+    "zh": "并非垃圾信息"
+  },
+  "lng_new_contact_not_spam_text": {
+    "plural": false,
+    "zh": "该聊天已移回您的主聊天列表。"
+  },
+  "lng_new_contact_not_spam_title": {
+    "plural": false,
+    "zh": "已记录！"
   },
   "lng_new_contact_phone_number": {
     "plural": false,
@@ -12347,9 +15355,45 @@
     "plural": false,
     "zh": "分享我的手机号"
   },
+  "lng_new_contact_share_done": {
+    "plural": false,
+    "zh": "{user} 现在可以看到您的手机号码。"
+  },
+  "lng_new_contact_share_sure": {
+    "plural": false,
+    "zh": "确定要向 {user} 分享您的手机号码 {phone} 吗？"
+  },
+  "lng_new_contact_spam_about": {
+    "plural": false,
+    "zh": "此消息已被自动标记为垃圾信息。"
+  },
   "lng_new_contact_unarchive": {
     "plural": false,
     "zh": "取消归档"
+  },
+  "lng_new_contact_updated_days": {
+    "plural": true,
+    "zh": "{count} 天前"
+  },
+  "lng_new_contact_updated_hours": {
+    "plural": true,
+    "zh": "{count} 小时前"
+  },
+  "lng_new_contact_updated_months": {
+    "plural": true,
+    "zh": "{count} 个月前"
+  },
+  "lng_new_contact_updated_name": {
+    "plural": false,
+    "zh": "用户于 {when} 更新了名称"
+  },
+  "lng_new_contact_updated_now": {
+    "plural": false,
+    "zh": "不到 1 小时前"
+  },
+  "lng_new_contact_updated_photo": {
+    "plural": false,
+    "zh": "用户于 {when} 更新了头像"
   },
   "lng_new_version_minor": {
     "plural": false,
@@ -12359,13 +15403,101 @@
     "plural": false,
     "zh": "发电报桌面版已更新至 {version} 版本\n\n{changes}\n\n完整更新日志请访问：\n{link}"
   },
+  "lng_new_window_tooltip_cmd": {
+    "plural": false,
+    "zh": "使用 Cmd+点击 在新窗口中打开。"
+  },
+  "lng_new_window_tooltip_ctrl": {
+    "plural": false,
+    "zh": "使用 Ctrl+点击 在新窗口中打开。"
+  },
   "lng_news_added": {
     "plural": false,
     "zh": "已加分"
   },
+  "lng_news_empty": {
+    "plural": false,
+    "zh": "您订阅的频道暂无帖子。"
+  },
+  "lng_news_for_you": {
+    "plural": false,
+    "zh": "为您推荐"
+  },
+  "lng_news_for_you_empty": {
+    "plural": false,
+    "zh": "暂无推荐帖子。"
+  },
+  "lng_news_hidden_fewer": {
+    "plural": false,
+    "zh": "您将更少看到此类帖子"
+  },
+  "lng_news_hidden_from_channel": {
+    "plural": false,
+    "zh": "不再显示来自 {channel} 的帖子"
+  },
+  "lng_news_hidden_like_this": {
+    "plural": false,
+    "zh": "不再显示此类帖子"
+  },
+  "lng_news_hidden_no_channel": {
+    "plural": false,
+    "zh": "您将不再看到来自“{channel}”的帖子"
+  },
+  "lng_news_hidden_title": {
+    "plural": false,
+    "zh": "已隐藏该帖子，愿意告诉我们原因吗？"
+  },
   "lng_news_hidden_undo": {
     "plural": false,
     "zh": "撤销"
+  },
+  "lng_news_interests": {
+    "plural": false,
+    "zh": "兴趣偏好"
+  },
+  "lng_news_interests_heading": {
+    "plural": false,
+    "zh": "您对哪些内容感兴趣？"
+  },
+  "lng_news_interests_load_error": {
+    "plural": false,
+    "zh": "无法加载兴趣标签。"
+  },
+  "lng_news_interests_save": {
+    "plural": false,
+    "zh": "保存兴趣"
+  },
+  "lng_news_interests_save_error": {
+    "plural": false,
+    "zh": "无法保存您的兴趣设置。"
+  },
+  "lng_news_interests_saved": {
+    "plural": false,
+    "zh": "兴趣设置已保存。"
+  },
+  "lng_news_now": {
+    "plural": false,
+    "zh": "刚刚"
+  },
+  "lng_news_rate_interesting": {
+    "plural": false,
+    "zh": "感兴趣"
+  },
+  "lng_news_rate_not_interested": {
+    "plural": false,
+    "zh": "不感兴趣"
+  },
+  "lng_news_rated_interesting": {
+    "plural": false,
+    "zh": "您将会看到更多此类帖子。"
+  },
+  "lng_news_search_empty": {
+    "plural": false,
+    "zh": "未找到相关帖子。"
+  },
+  "lng_news_title": {
+    "plural": false,
+    "zh": "资讯"
   },
   "lng_no_chats": {
     "plural": false,
@@ -12683,9 +15815,29 @@
     "plural": false,
     "zh": "打开此链接？"
   },
+  "lng_outdated_now": {
+    "plural": false,
+    "zh": "以便发电报桌面端能继续更新至最新版本。"
+  },
+  "lng_outdated_soon": {
+    "plural": false,
+    "zh": "否则，发电报桌面端将于 {date} 停止更新。"
+  },
+  "lng_outdated_title": {
+    "plural": false,
+    "zh": "请更新您的操作系统。"
+  },
+  "lng_outdated_title_bits": {
+    "plural": false,
+    "zh": "请切换至 64 位操作系统。"
+  },
   "lng_owner_badge": {
     "plural": false,
     "zh": "所有者"
+  },
+  "lng_paid_react_undo": {
+    "plural": false,
+    "zh": "撤销"
   },
   "lng_participant_filter": {
     "plural": false,
@@ -12694,6 +15846,22 @@
   "lng_participant_invite": {
     "plural": false,
     "zh": "添加"
+  },
+  "lng_participant_invite_history": {
+    "plural": false,
+    "zh": "显示最近 100 条消息"
+  },
+  "lng_participant_invite_sorry": {
+    "plural": true,
+    "zh": "抱歉，频道前 {count} 位订阅者可由您亲自邀请。\n\n此后，其他用户需要通过您的邀请链接加入。"
+  },
+  "lng_participant_invite_sure": {
+    "plural": false,
+    "zh": "确定要将 **{user}** 添加到 **{group}** 吗？"
+  },
+  "lng_participant_invite_sure_many": {
+    "plural": true,
+    "zh": "确定要将 {count} 位成员添加到 **{group}** 吗？"
   },
   "lng_passcode_about": {
     "plural": false,
@@ -12879,17 +16047,113 @@
     "plural": false,
     "zh": "密码错误"
   },
+  "lng_passkey_cable_bluetooth": {
+    "plural": false,
+    "zh": "请保持蓝牙开启——您的手机将通过蓝牙连接到此设备。"
+  },
+  "lng_passkey_cable_connecting": {
+    "plural": false,
+    "zh": "正在连接您的手机…"
+  },
+  "lng_passkey_cable_continue": {
+    "plural": false,
+    "zh": "请在手机上继续操作"
+  },
+  "lng_passkey_cable_error": {
+    "plural": false,
+    "zh": "无法连接到您的手机。\n请重试。"
+  },
   "lng_passkey_cable_error_title": {
     "plural": false,
     "zh": "出了点问题，请稍后重试"
+  },
+  "lng_passkey_cable_follow": {
+    "plural": false,
+    "zh": "请按照手机上的提示操作。"
+  },
+  "lng_passkey_cable_key_about": {
+    "plural": false,
+    "zh": "请插入并轻触您的安全密钥。"
+  },
+  "lng_passkey_cable_login_about": {
+    "plural": false,
+    "zh": "请使用保存有通行密钥的手机或平板相机扫描此二维码。"
+  },
+  "lng_passkey_cable_login_title": {
+    "plural": false,
+    "zh": "使用通行密钥登录"
+  },
+  "lng_passkey_cable_no_bluetooth": {
+    "plural": false,
+    "zh": "蓝牙不可用。请开启蓝牙以使用手机登录。"
+  },
+  "lng_passkey_cable_register_about": {
+    "plural": false,
+    "zh": "请使用要保存通行密钥的手机或平板相机扫描此二维码。"
+  },
+  "lng_passkey_cable_register_title": {
+    "plural": false,
+    "zh": "添加通行密钥"
   },
   "lng_passkey_confirm": {
     "plural": false,
     "zh": "确认"
   },
+  "lng_passkey_error_login": {
+    "plural": false,
+    "zh": "无法使用此安全密钥登录。"
+  },
+  "lng_passkey_error_no_credentials": {
+    "plural": false,
+    "zh": "此安全密钥中没有与您账号关联的通行密钥。"
+  },
+  "lng_passkey_error_no_device": {
+    "plural": false,
+    "zh": "未检测到安全密钥。请插入后重试。"
+  },
+  "lng_passkey_error_register": {
+    "plural": false,
+    "zh": "无法使用此安全密钥添加通行密钥。"
+  },
+  "lng_passkey_insert": {
+    "plural": false,
+    "zh": "请插入安全密钥，然后轻触以继续。"
+  },
+  "lng_passkey_method_key": {
+    "plural": false,
+    "zh": "使用安全密钥"
+  },
+  "lng_passkey_pin_about": {
+    "plural": false,
+    "zh": "请输入您的安全密钥 PIN 码。"
+  },
+  "lng_passkey_pin_blocked": {
+    "plural": false,
+    "zh": "安全密钥 PIN 码已被锁定。请重新插拔或重置密钥。"
+  },
+  "lng_passkey_pin_invalid": {
+    "plural": false,
+    "zh": "PIN 码不正确，请重试。"
+  },
   "lng_passkey_pin_placeholder": {
     "plural": false,
     "zh": "置顶"
+  },
+  "lng_passkey_pin_title": {
+    "plural": false,
+    "zh": "安全密钥 PIN 码"
+  },
+  "lng_passkey_touch": {
+    "plural": false,
+    "zh": "轻触您的安全密钥"
+  },
+  "lng_passport_app_out_of_date": {
+    "plural": false,
+    "zh": "抱歉，您的发电报版本过旧，无法处理此请求，请更新发电报。"
+  },
+  "lng_passport_success": {
+    "plural": false,
+    "zh": "授权成功！"
   },
   "lng_payment_bar_button": {
     "plural": false,
@@ -13018,6 +16282,18 @@
   "lng_payments_warning_title": {
     "plural": false,
     "zh": "警告"
+  },
+  "lng_payments_webview_install_webkit": {
+    "plural": false,
+    "zh": "请使用包管理器安装 WebKitGTK (webkitgtk-6.0/webkit2gtk-4.1/webkit2gtk-4.0)。"
+  },
+  "lng_peer_qr_link_expiring": {
+    "plural": false,
+    "zh": "此链接即将过期。"
+  },
+  "lng_peer_qr_link_unavailable": {
+    "plural": false,
+    "zh": "此链接不可用，请重新打开二维码重试。"
   },
   "lng_phone_desc": {
     "plural": false,
@@ -13351,6 +16627,10 @@
     "plural": false,
     "zh": "裁剪至最短"
   },
+  "lng_photos_comment": {
+    "plural": false,
+    "zh": "评论"
+  },
   "lng_pinned_also_for_other": {
     "plural": false,
     "zh": "同时为 {user} 置顶"
@@ -13419,9 +16699,33 @@
     "plural": false,
     "zh": "确定要取消置顶此消息吗？"
   },
+  "lng_player_message_date": {
+    "plural": false,
+    "zh": "{date} {time}"
+  },
+  "lng_player_message_today": {
+    "plural": false,
+    "zh": "今天 {time}"
+  },
+  "lng_player_message_yesterday": {
+    "plural": false,
+    "zh": "昨天 {time}"
+  },
   "lng_playing_game": {
     "plural": false,
     "zh": "正在玩游戏"
+  },
+  "lng_poll_vote": {
+    "plural": false,
+    "zh": "在您的投票“{title}”中投了一票"
+  },
+  "lng_poll_vote_notext": {
+    "plural": false,
+    "zh": "在您的投票中投了一票"
+  },
+  "lng_poll_vote_option": {
+    "plural": false,
+    "zh": "在您的投票中选择了“{option}”"
   },
   "lng_polls_add_option": {
     "plural": false,
@@ -13819,13 +17123,33 @@
     "plural": false,
     "zh": "暂无人投票"
   },
+  "lng_posts_limit_about": {
+    "plural": true,
+    "zh": "您每天最多可进行 {count} 次搜索。"
+  },
   "lng_posts_limit_reached": {
     "plural": false,
     "zh": "已达上限"
   },
+  "lng_posts_limit_unlocks": {
+    "plural": false,
+    "zh": "免费搜索将在 {duration} 后恢复"
+  },
   "lng_posts_need_subscribe": {
     "plural": false,
     "zh": "全局帖子搜索属于高级功能。"
+  },
+  "lng_posts_remaining": {
+    "plural": true,
+    "zh": "今日还剩 {count} 次免费搜索"
+  },
+  "lng_posts_search_button": {
+    "plural": false,
+    "zh": "搜索 {query}"
+  },
+  "lng_posts_start": {
+    "plural": false,
+    "zh": "输入关键词以搜索公开频道中的所有帖子。"
   },
   "lng_posts_subscribe": {
     "plural": false,
@@ -13842,6 +17166,42 @@
   "lng_posts_title": {
     "plural": false,
     "zh": "全局搜索"
+  },
+  "lng_premium_summary_new_badge": {
+    "plural": false,
+    "zh": "新"
+  },
+  "lng_preview_cant": {
+    "plural": false,
+    "zh": "无法为此链接生成预览。"
+  },
+  "lng_preview_loading": {
+    "plural": false,
+    "zh": "正在获取链接信息..."
+  },
+  "lng_preview_reply_to": {
+    "plural": false,
+    "zh": "回复 {name}"
+  },
+  "lng_preview_reply_to_poll_option": {
+    "plural": false,
+    "zh": "回复“{title}”中的投票选项"
+  },
+  "lng_preview_reply_to_quote": {
+    "plural": false,
+    "zh": "回复来自 {name} 的引用"
+  },
+  "lng_preview_reply_to_task": {
+    "plural": false,
+    "zh": "回复“{title}”中的待办事项"
+  },
+  "lng_prizes_countries_and_last": {
+    "plural": false,
+    "zh": "{countries} 和 {country}"
+  },
+  "lng_prizes_countries_and_one": {
+    "plural": false,
+    "zh": "{countries}、{country}"
   },
   "lng_prizes_how_works": {
     "plural": false,
@@ -14579,6 +17939,34 @@
     "plural": false,
     "zh": "连接此 WEB 代理期间，它会在后台运行提供方的网页，请仅在信任该提供方时使用。它也可能在您的对话列表中显示一个赞助频道，但不会泄露您的任何发电报流量。"
   },
+  "lng_public_post_private_hint_cmd": {
+    "plural": false,
+    "zh": "使用 Cmd+点击 复制非公开链接。"
+  },
+  "lng_public_post_private_hint_ctrl": {
+    "plural": false,
+    "zh": "使用 Ctrl+点击 复制非公开链接。"
+  },
+  "lng_pull_next_channel": {
+    "plural": false,
+    "zh": "上拉前往下一个未读频道"
+  },
+  "lng_pull_next_topic": {
+    "plural": false,
+    "zh": "上拉前往下一个未读话题"
+  },
+  "lng_pull_no_unread_channels": {
+    "plural": false,
+    "zh": "您没有未读频道"
+  },
+  "lng_pull_no_unread_topics": {
+    "plural": false,
+    "zh": "{group} 中没有更多未读话题"
+  },
+  "lng_qr_box_colors": {
+    "plural": false,
+    "zh": "颜色"
+  },
   "lng_qr_box_emoji": {
     "plural": false,
     "zh": "表情"
@@ -14619,6 +18007,66 @@
     "plural": false,
     "zh": "退出发电报"
   },
+  "lng_reaction_contact": {
+    "plural": false,
+    "zh": "对您分享的联系人 {name} 回应了 {reaction}"
+  },
+  "lng_reaction_document": {
+    "plural": false,
+    "zh": "对您的文件回应了 {reaction}"
+  },
+  "lng_reaction_game": {
+    "plural": false,
+    "zh": "对您的游戏回应了 {reaction}"
+  },
+  "lng_reaction_gif": {
+    "plural": false,
+    "zh": "对您的 GIF 回应了 {reaction}"
+  },
+  "lng_reaction_invoice": {
+    "plural": false,
+    "zh": "对您的账单回应了 {reaction}"
+  },
+  "lng_reaction_location": {
+    "plural": false,
+    "zh": "对您的位置回应了 {reaction}"
+  },
+  "lng_reaction_notext": {
+    "plural": false,
+    "zh": "对您的消息回应了 {reaction}"
+  },
+  "lng_reaction_photo": {
+    "plural": false,
+    "zh": "对您的照片回应了 {reaction}"
+  },
+  "lng_reaction_poll": {
+    "plural": false,
+    "zh": "对您的投票“{title}”回应了 {reaction}"
+  },
+  "lng_reaction_quiz": {
+    "plural": false,
+    "zh": "对您的问答“{title}”回应了 {reaction}"
+  },
+  "lng_reaction_sticker": {
+    "plural": false,
+    "zh": "对您的 {emoji} 贴纸回应了 {reaction}"
+  },
+  "lng_reaction_text": {
+    "plural": false,
+    "zh": "对您的“{text}”回应了 {reaction}"
+  },
+  "lng_reaction_video": {
+    "plural": false,
+    "zh": "对您的视频回应了 {reaction}"
+  },
+  "lng_reaction_video_message": {
+    "plural": false,
+    "zh": "对您的视频消息回应了 {reaction}"
+  },
+  "lng_reaction_voice_message": {
+    "plural": false,
+    "zh": "对您的语音消息回应了 {reaction}"
+  },
   "lng_readtime_or": {
     "plural": false,
     "zh": "或"
@@ -14630,6 +18078,22 @@
   "lng_readtime_premium_title": {
     "plural": false,
     "zh": "升级至高级功能"
+  },
+  "lng_readtime_show_about": {
+    "plural": false,
+    "zh": "要查看 **{user}** 何时已读此消息，\n请先开启显示您自己的已读时间..."
+  },
+  "lng_readtime_show_button": {
+    "plural": false,
+    "zh": "显示我的已读时间"
+  },
+  "lng_readtime_show_title": {
+    "plural": false,
+    "zh": "显示您的已读时间"
+  },
+  "lng_readtime_shown_toast": {
+    "plural": false,
+    "zh": "您的消息已读时间现已设为可见。"
   },
   "lng_recent_apps": {
     "plural": false,
@@ -14795,6 +18259,22 @@
     "plural": false,
     "zh": "按住录制语音，点击切换为视频。"
   },
+  "lng_release_next_channel": {
+    "plural": false,
+    "zh": "松开前往下一个未读频道"
+  },
+  "lng_release_next_topic": {
+    "plural": false,
+    "zh": "松开前往下一个未读话题"
+  },
+  "lng_remember": {
+    "plural": false,
+    "zh": "记住此选择"
+  },
+  "lng_remind_title": {
+    "plural": false,
+    "zh": "提醒时间..."
+  },
   "lng_reminder_message": {
     "plural": false,
     "zh": "设置提醒"
@@ -14803,17 +18283,117 @@
     "plural": false,
     "zh": "提醒"
   },
+  "lng_reminder_scheduled_in": {
+    "plural": false,
+    "zh": "提醒已安排在 {link} 中。"
+  },
   "lng_removed_list_title": {
     "plural": false,
     "zh": "已移除的成员"
+  },
+  "lng_rename_file": {
+    "plural": false,
+    "zh": "重命名文件"
+  },
+  "lng_repeated_biweekly": {
+    "plural": false,
+    "zh": "每两周"
+  },
+  "lng_repeated_daily": {
+    "plural": false,
+    "zh": "每天"
+  },
+  "lng_repeated_every_month": {
+    "plural": true,
+    "zh": "每 {count} 个月"
+  },
+  "lng_repeated_monthly": {
+    "plural": false,
+    "zh": "每月"
+  },
+  "lng_repeated_weekly": {
+    "plural": false,
+    "zh": "每周"
+  },
+  "lng_repeated_yearly": {
+    "plural": false,
+    "zh": "每年"
+  },
+  "lng_replies_about": {
+    "plural": false,
+    "zh": "设置包含富文本和媒体的快捷指令，快速回复消息。"
+  },
+  "lng_replies_add": {
+    "plural": false,
+    "zh": "添加快捷回复"
+  },
+  "lng_replies_add_placeholder": {
+    "plural": false,
+    "zh": "快捷指令"
+  },
+  "lng_replies_add_shortcut": {
+    "plural": false,
+    "zh": "为您的回复添加一个快捷指令。"
+  },
+  "lng_replies_add_title": {
+    "plural": false,
+    "zh": "新建快捷回复"
+  },
+  "lng_replies_delete_sure": {
+    "plural": false,
+    "zh": "确定要删除此快捷回复及其包含的所有消息吗？"
+  },
+  "lng_replies_discussion_started": {
+    "plural": false,
+    "zh": "讨论已开始"
+  },
+  "lng_replies_edit_about": {
+    "plural": false,
+    "zh": "修改您的快捷指令名称。"
+  },
+  "lng_replies_edit_button": {
+    "plural": false,
+    "zh": "编辑快捷回复"
+  },
+  "lng_replies_edit_title": {
+    "plural": false,
+    "zh": "编辑快捷指令"
+  },
+  "lng_replies_empty_about": {
+    "plural": false,
+    "zh": "在下方输入消息内容，之后只需输入 {shortcut} 即可在聊天中快速发送。\n\n在任意聊天中输入 / 即可呼出快捷回复。"
+  },
+  "lng_replies_empty_title": {
+    "plural": false,
+    "zh": "新建快捷回复"
+  },
+  "lng_replies_error_occupied": {
+    "plural": false,
+    "zh": "此快捷指令已被占用。"
+  },
+  "lng_replies_header": {
+    "plural": true,
+    "zh": "{count} 条回复"
   },
   "lng_replies_header_none": {
     "plural": false,
     "zh": "回复"
   },
+  "lng_replies_message_placeholder": {
+    "plural": false,
+    "zh": "添加快捷回复"
+  },
   "lng_replies_messages": {
     "plural": false,
     "zh": "回复"
+  },
+  "lng_replies_no_comments": {
+    "plural": false,
+    "zh": "暂无评论..."
+  },
+  "lng_replies_title": {
+    "plural": false,
+    "zh": "快捷回复"
   },
   "lng_replies_view": {
     "plural": true,
@@ -15071,9 +18651,41 @@
     "plural": false,
     "zh": "举报频道"
   },
+  "lng_repost_to_story": {
+    "plural": false,
+    "zh": "转发\n到动态"
+  },
+  "lng_request_bot_no": {
+    "plural": false,
+    "zh": "暂无机器人"
+  },
+  "lng_request_bot_no_about": {
+    "plural": false,
+    "zh": "您当前没有任何机器人。"
+  },
+  "lng_request_bot_title": {
+    "plural": false,
+    "zh": "选择机器人"
+  },
   "lng_request_channel_add_admins": {
     "plural": false,
     "zh": "添加新管理员"
+  },
+  "lng_request_channel_add_subscribers": {
+    "plural": false,
+    "zh": "添加订阅者"
+  },
+  "lng_request_channel_am_owner": {
+    "plural": false,
+    "zh": "您必须是该频道的所有者。"
+  },
+  "lng_request_channel_change_info": {
+    "plural": false,
+    "zh": "修改频道信息"
+  },
+  "lng_request_channel_create": {
+    "plural": false,
+    "zh": "为此新建频道"
   },
   "lng_request_channel_delete_messages": {
     "plural": false,
@@ -15095,6 +18707,18 @@
     "plural": false,
     "zh": "管理私信"
   },
+  "lng_request_channel_manage_livestreams": {
+    "plural": false,
+    "zh": "管理直播"
+  },
+  "lng_request_channel_no": {
+    "plural": false,
+    "zh": "没有符合条件的频道"
+  },
+  "lng_request_channel_no_about": {
+    "plural": false,
+    "zh": "您没有符合此机器人要求的频道。"
+  },
   "lng_request_channel_post_messages": {
     "plural": false,
     "zh": "发布消息"
@@ -15103,9 +18727,25 @@
     "plural": false,
     "zh": "发布动态"
   },
+  "lng_request_channel_public_no": {
+    "plural": false,
+    "zh": "该频道必须为私密频道。"
+  },
+  "lng_request_channel_public_yes": {
+    "plural": false,
+    "zh": "该频道必须为公开频道。"
+  },
+  "lng_request_channel_title": {
+    "plural": false,
+    "zh": "选择频道"
+  },
   "lng_request_group_add_admins": {
     "plural": false,
     "zh": "添加新管理员"
+  },
+  "lng_request_group_am_owner": {
+    "plural": false,
+    "zh": "您必须是该群组的所有者。"
   },
   "lng_request_group_anonymous": {
     "plural": false,
@@ -15114,6 +18754,14 @@
   "lng_request_group_ban_users": {
     "plural": false,
     "zh": "封禁用户"
+  },
+  "lng_request_group_change_info": {
+    "plural": false,
+    "zh": "修改群组信息"
+  },
+  "lng_request_group_create": {
+    "plural": false,
+    "zh": "为此新建群组"
   },
   "lng_request_group_delete_messages": {
     "plural": false,
@@ -15127,9 +18775,25 @@
     "plural": false,
     "zh": "编辑他人动态"
   },
+  "lng_request_group_invite": {
+    "plural": false,
+    "zh": "通过链接邀请用户"
+  },
   "lng_request_group_manage_topics": {
     "plural": false,
     "zh": "管理话题"
+  },
+  "lng_request_group_manage_video_chats": {
+    "plural": false,
+    "zh": "管理视频通话"
+  },
+  "lng_request_group_no": {
+    "plural": false,
+    "zh": "没有符合条件的群组"
+  },
+  "lng_request_group_no_about": {
+    "plural": false,
+    "zh": "您没有符合此机器人要求的群组。"
   },
   "lng_request_group_pin_messages": {
     "plural": false,
@@ -15139,6 +18803,46 @@
     "plural": false,
     "zh": "发布动态"
   },
+  "lng_request_group_public_no": {
+    "plural": false,
+    "zh": "该群组必须为私密群组。"
+  },
+  "lng_request_group_public_yes": {
+    "plural": false,
+    "zh": "该群组必须为公开群组。"
+  },
+  "lng_request_group_title": {
+    "plural": false,
+    "zh": "选择群组"
+  },
+  "lng_request_group_topics_no": {
+    "plural": false,
+    "zh": "该群组必须关闭话题功能。"
+  },
+  "lng_request_group_topics_yes": {
+    "plural": false,
+    "zh": "该群组必须开启话题功能。"
+  },
+  "lng_request_peer_confirm": {
+    "plural": false,
+    "zh": "确定要将 {chat} 发送给 {bot} 吗？"
+  },
+  "lng_request_peer_confirm_add": {
+    "plural": false,
+    "zh": "此操作还会将 {bot} 添加到 {chat}。"
+  },
+  "lng_request_peer_confirm_add_maybe": {
+    "plural": false,
+    "zh": "如果 {bot} 尚未加入 {chat}，此操作还会将其添加进去。"
+  },
+  "lng_request_peer_confirm_many": {
+    "plural": true,
+    "zh": "确定要将 {count} 个聊天发送给 {bot} 吗？"
+  },
+  "lng_request_peer_confirm_rights": {
+    "plural": false,
+    "zh": "此操作还会将 {bot} 添加到 {chat} 并授予以下权限：{rights}。"
+  },
   "lng_request_peer_confirm_send": {
     "plural": false,
     "zh": "发送"
@@ -15147,6 +18851,26 @@
     "plural": false,
     "zh": "要求"
   },
+  "lng_request_peer_rights": {
+    "plural": false,
+    "zh": "您必须拥有以下管理员权限：{rights}。"
+  },
+  "lng_request_peer_rights_and": {
+    "plural": false,
+    "zh": "{rights} 和 {last}"
+  },
+  "lng_request_peer_rights_other": {
+    "plural": false,
+    "zh": "其他管理员权限"
+  },
+  "lng_request_user_no": {
+    "plural": false,
+    "zh": "没有符合条件的用户"
+  },
+  "lng_request_user_no_about": {
+    "plural": false,
+    "zh": "未找到符合此机器人要求的用户。"
+  },
   "lng_request_user_premium_no": {
     "plural": false,
     "zh": "该用户不能已订阅高级功能。"
@@ -15154,6 +18878,22 @@
   "lng_request_user_premium_yes": {
     "plural": false,
     "zh": "该用户必须已订阅高级功能。"
+  },
+  "lng_request_user_title": {
+    "plural": false,
+    "zh": "选择用户"
+  },
+  "lng_request_users_title": {
+    "plural": false,
+    "zh": "选择用户"
+  },
+  "lng_restart_button": {
+    "plural": false,
+    "zh": "重启"
+  },
+  "lng_restore_window": {
+    "plural": false,
+    "zh": "还原"
   },
   "lng_restore_windows_always": {
     "plural": false,
@@ -15187,9 +18927,69 @@
     "plural": true,
     "zh": "限制用户"
   },
+  "lng_restrict_user_full": {
+    "plural": false,
+    "zh": "彻底封禁此用户 {emoji}"
+  },
+  "lng_restrict_user_part": {
+    "plural": false,
+    "zh": "部分限制此用户 {emoji}"
+  },
+  "lng_restrict_users_full": {
+    "plural": false,
+    "zh": "彻底封禁所选用户 {emoji}"
+  },
+  "lng_restrict_users_kick_from_common_group": {
+    "plural": false,
+    "zh": "同时从以下群组中封禁："
+  },
+  "lng_restrict_users_part": {
+    "plural": false,
+    "zh": "部分限制所选用户 {emoji}"
+  },
+  "lng_restrict_users_part_header": {
+    "plural": true,
+    "zh": "允许这 {count} 位已选用户执行哪些操作？"
+  },
   "lng_restrict_users_part_single_header": {
     "plural": false,
     "zh": "允许此用户执行哪些操作？"
+  },
+  "lng_restricted_send_files": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您在此发送文件。"
+  },
+  "lng_restricted_send_files_all": {
+    "plural": false,
+    "zh": "此群组不允许发送文件。"
+  },
+  "lng_restricted_send_files_until": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送文件，解除时间：{date} {time}。"
+  },
+  "lng_restricted_send_gifs": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送 GIF。"
+  },
+  "lng_restricted_send_gifs_all": {
+    "plural": false,
+    "zh": "此群组不允许发送 GIF。"
+  },
+  "lng_restricted_send_gifs_until": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送 GIF，解除时间：{date} {time}。"
+  },
+  "lng_restricted_send_inline": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送行内机器人内容。"
+  },
+  "lng_restricted_send_inline_all": {
+    "plural": false,
+    "zh": "此群组不允许发送行内机器人内容。"
+  },
+  "lng_restricted_send_inline_until": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送行内机器人内容，解除时间：{date} {time}。"
   },
   "lng_restricted_send_message": {
     "plural": false,
@@ -15199,17 +18999,149 @@
     "plural": false,
     "zh": "本群已开启全员禁言"
   },
+  "lng_restricted_send_message_until": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送消息，解除时间：{date} {time}。"
+  },
+  "lng_restricted_send_music": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您在此发送音乐。"
+  },
+  "lng_restricted_send_music_all": {
+    "plural": false,
+    "zh": "此群组不允许发送音乐。"
+  },
+  "lng_restricted_send_music_until": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送音乐，解除时间：{date} {time}。"
+  },
   "lng_restricted_send_non_premium_more": {
     "plural": false,
     "zh": "了解更多..."
+  },
+  "lng_restricted_send_photos": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您在此发送照片。"
+  },
+  "lng_restricted_send_photos_all": {
+    "plural": false,
+    "zh": "此群组不允许发送照片。"
+  },
+  "lng_restricted_send_photos_until": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送照片，解除时间：{date} {time}。"
+  },
+  "lng_restricted_send_polls": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发起投票。"
+  },
+  "lng_restricted_send_polls_all": {
+    "plural": false,
+    "zh": "抱歉，此群组不允许发起投票。"
+  },
+  "lng_restricted_send_polls_until": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发起投票，解除时间：{date} {time}。"
+  },
+  "lng_restricted_send_public_polls": {
+    "plural": false,
+    "zh": "抱歉，公开投票无法转发到频道。"
+  },
+  "lng_restricted_send_reactions_click": {
+    "plural": false,
+    "zh": "您无法在此聊天中发送回应。"
+  },
+  "lng_restricted_send_stickers": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送贴纸。"
+  },
+  "lng_restricted_send_stickers_all": {
+    "plural": false,
+    "zh": "此群组不允许发送贴纸。"
+  },
+  "lng_restricted_send_stickers_until": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送贴纸，解除时间：{date} {time}。"
+  },
+  "lng_restricted_send_todo_lists": {
+    "plural": false,
+    "zh": "抱歉，待办清单无法转发到频道。"
+  },
+  "lng_restricted_send_video_messages": {
+    "plural": false,
+    "zh": "{user} 不接收视频消息。"
+  },
+  "lng_restricted_send_video_messages_all": {
+    "plural": false,
+    "zh": "此群组不允许发送视频消息。"
+  },
+  "lng_restricted_send_video_messages_group": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您在此发送视频消息。"
+  },
+  "lng_restricted_send_video_messages_until": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送视频消息，解除时间：{date} {time}。"
+  },
+  "lng_restricted_send_videos": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您在此发送视频。"
+  },
+  "lng_restricted_send_videos_all": {
+    "plural": false,
+    "zh": "此群组不允许发送视频。"
+  },
+  "lng_restricted_send_videos_until": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送视频，解除时间：{date} {time}。"
+  },
+  "lng_restricted_send_voice_messages": {
+    "plural": false,
+    "zh": "{user} 不接收语音消息。"
+  },
+  "lng_restricted_send_voice_messages_all": {
+    "plural": false,
+    "zh": "此群组不允许发送语音消息。"
+  },
+  "lng_restricted_send_voice_messages_group": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您在此发送语音消息。"
+  },
+  "lng_restricted_send_voice_messages_until": {
+    "plural": false,
+    "zh": "此群组的管理员已限制您发送语音消息，解除时间：{date} {time}。"
+  },
+  "lng_rich_paste_toast": {
+    "plural": false,
+    "zh": "已粘贴为纯文本"
   },
   "lng_rich_paste_toast_apply": {
     "plural": false,
     "zh": "应用"
   },
+  "lng_rich_paste_toast_editor": {
+    "plural": false,
+    "zh": "在编辑器中恢复格式"
+  },
+  "lng_rich_paste_toast_editor_markdown": {
+    "plural": false,
+    "zh": "在编辑器中应用 Markdown 格式"
+  },
+  "lng_rich_paste_toast_field": {
+    "plural": false,
+    "zh": "应用 Markdown 格式"
+  },
+  "lng_rich_paste_toast_markdown": {
+    "plural": false,
+    "zh": "已按 Markdown 格式粘贴"
+  },
   "lng_rich_paste_toast_open": {
     "plural": false,
     "zh": "打开"
+  },
+  "lng_rich_paste_toast_plain": {
+    "plural": false,
+    "zh": "改为粘贴纯文本"
   },
   "lng_rich_paste_toast_premium_link": {
     "plural": false,
@@ -15647,13 +19579,49 @@
     "plural": false,
     "zh": "该成员可以执行哪些操作？"
   },
+  "lng_ringtones_box_about": {
+    "plural": false,
+    "zh": "在聊天中右键点击任意短语音消息或 MP3 文件，选择“保存为通知提示音”，即可显示在此处。"
+  },
+  "lng_ringtones_box_cloud_subtitle": {
+    "plural": false,
+    "zh": "选择提示音"
+  },
   "lng_ringtones_box_default": {
     "plural": false,
     "zh": "默认"
   },
+  "lng_ringtones_box_no_sound": {
+    "plural": false,
+    "zh": "无提示音"
+  },
+  "lng_ringtones_box_title": {
+    "plural": false,
+    "zh": "通知提示音"
+  },
+  "lng_ringtones_box_upload_button": {
+    "plural": false,
+    "zh": "上传提示音"
+  },
+  "lng_ringtones_box_upload_choose": {
+    "plural": false,
+    "zh": "选择提示音"
+  },
   "lng_ringtones_box_volume": {
     "plural": false,
     "zh": "音量"
+  },
+  "lng_ringtones_error_max_duration": {
+    "plural": false,
+    "zh": "抱歉，您的音频文件过长。提示音最长支持 {duration}。"
+  },
+  "lng_ringtones_error_max_size": {
+    "plural": false,
+    "zh": "抱歉，您的音频文件过大。提示音最大支持 {size}。"
+  },
+  "lng_ringtones_toast_added": {
+    "plural": false,
+    "zh": "提示音已添加！"
   },
   "lng_save_audio": {
     "plural": false,
@@ -15679,13 +19647,37 @@
     "plural": false,
     "zh": "保存视频"
   },
+  "lng_saved_about_hidden": {
+    "plural": false,
+    "zh": "这些消息的发送者限制了转发时关联其账号名称。"
+  },
   "lng_saved_forward_here": {
     "plural": false,
     "zh": "转发消息到这里以便随时快速查看"
   },
+  "lng_saved_gif_limit_link": {
+    "plural": false,
+    "zh": "提高上限"
+  },
+  "lng_saved_gif_limit_more": {
+    "plural": true,
+    "zh": "此 GIF 已替换掉最早保存的一个 GIF。\n您可以{link}至 {count} 个 GIF。"
+  },
+  "lng_saved_gif_limit_title": {
+    "plural": true,
+    "zh": "已达到 {count} 个 GIF 上限"
+  },
   "lng_saved_messages": {
     "plural": false,
     "zh": "我的收藏"
+  },
+  "lng_saved_music_added": {
+    "plural": false,
+    "zh": "已将音频添加到您的个人主页。"
+  },
+  "lng_saved_music_removed": {
+    "plural": false,
+    "zh": "已将音频从您的个人主页移除。"
   },
   "lng_saved_open_channel": {
     "plural": false,
@@ -15695,13 +19687,61 @@
     "plural": false,
     "zh": "打开聊天"
   },
+  "lng_saved_open_group": {
+    "plural": false,
+    "zh": "打开群组"
+  },
+  "lng_saved_quote_here": {
+    "plural": false,
+    "zh": "引用到此处保存"
+  },
   "lng_saved_short": {
     "plural": false,
     "zh": "保存"
   },
+  "lng_scam_badge": {
+    "plural": false,
+    "zh": "诈骗"
+  },
+  "lng_schedule_at": {
+    "plural": false,
+    "zh": "于"
+  },
+  "lng_schedule_button": {
+    "plural": false,
+    "zh": "定时发送"
+  },
   "lng_schedule_message": {
     "plural": false,
     "zh": "定时发送消息"
+  },
+  "lng_schedule_notify_off": {
+    "plural": false,
+    "zh": "接收者将收到静音通知。"
+  },
+  "lng_schedule_notify_on": {
+    "plural": false,
+    "zh": "接收者将收到通知。"
+  },
+  "lng_schedule_repeat_biweekly": {
+    "plural": false,
+    "zh": "每两周"
+  },
+  "lng_schedule_repeat_daily": {
+    "plural": false,
+    "zh": "每天"
+  },
+  "lng_schedule_repeat_every_month": {
+    "plural": true,
+    "zh": "每 {count} 个月"
+  },
+  "lng_schedule_repeat_label": {
+    "plural": false,
+    "zh": "重复："
+  },
+  "lng_schedule_repeat_monthly": {
+    "plural": false,
+    "zh": "每月"
   },
   "lng_schedule_repeat_never": {
     "plural": false,
@@ -15710,6 +19750,18 @@
   "lng_schedule_repeat_promo_link": {
     "plural": false,
     "zh": "发电报高级功能"
+  },
+  "lng_schedule_repeat_weekly": {
+    "plural": false,
+    "zh": "每周"
+  },
+  "lng_schedule_repeat_yearly": {
+    "plural": false,
+    "zh": "每年"
+  },
+  "lng_schedule_title": {
+    "plural": false,
+    "zh": "定时发送时间..."
   },
   "lng_scheduled_date": {
     "plural": false,
@@ -15758,6 +19810,30 @@
   "lng_scheduled_video_view": {
     "plural": false,
     "zh": "查看"
+  },
+  "lng_screen_reader_bar_disable": {
+    "plural": false,
+    "zh": "关闭"
+  },
+  "lng_screen_reader_bar_text": {
+    "plural": false,
+    "zh": "发电报当前处于屏幕阅读器模式。"
+  },
+  "lng_screen_reader_confirm_disable": {
+    "plural": false,
+    "zh": "关闭"
+  },
+  "lng_screen_reader_confirm_text": {
+    "plural": false,
+    "zh": "发电报检测到您的系统正在运行无障碍辅助软件，因此已自动启用屏幕阅读器兼容模式。\n\n这可能会导致发电报界面的交互方式发生变化。\n\n如果您不需要配合屏幕阅读器使用发电报，请关闭此模式。"
+  },
+  "lng_screen_reader_settings_disable": {
+    "plural": false,
+    "zh": "关闭屏幕阅读器模式"
+  },
+  "lng_screen_reader_settings_title": {
+    "plural": false,
+    "zh": "屏幕阅读器"
   },
   "lng_search_back_to_results": {
     "plural": false,
@@ -15879,13 +19955,53 @@
     "plural": false,
     "zh": "指定新群主"
   },
+  "lng_select_next_owner_box_admin": {
+    "plural": false,
+    "zh": "指定其他管理员"
+  },
+  "lng_select_next_owner_box_confirm": {
+    "plural": false,
+    "zh": "指定并退出群组"
+  },
+  "lng_select_next_owner_box_empty_list": {
+    "plural": false,
+    "zh": "暂无可指定为群主或频道所有者的成员。"
+  },
+  "lng_select_next_owner_box_empty_list_admin": {
+    "plural": false,
+    "zh": "暂无可指定为管理员的成员。"
+  },
+  "lng_select_next_owner_box_status_joined": {
+    "plural": false,
+    "zh": "于 {date} 加入"
+  },
+  "lng_select_next_owner_box_status_promoted": {
+    "plural": false,
+    "zh": "于 {date} 设为管理员"
+  },
+  "lng_select_next_owner_box_sub_admins": {
+    "plural": false,
+    "zh": "频道管理员"
+  },
   "lng_select_next_owner_box_sub_admins_group": {
     "plural": false,
     "zh": "群管理员"
   },
+  "lng_select_next_owner_box_sub_members": {
+    "plural": false,
+    "zh": "频道成员"
+  },
   "lng_select_next_owner_box_sub_members_group": {
     "plural": false,
     "zh": "群成员"
+  },
+  "lng_select_next_owner_box_title": {
+    "plural": false,
+    "zh": "指定新所有者"
+  },
+  "lng_select_next_owner_box_title_admin": {
+    "plural": false,
+    "zh": "指定新管理员"
   },
   "lng_selected_cancel_sure_this": {
     "plural": false,
@@ -16175,6 +20291,10 @@
     "plural": false,
     "zh": "此文件无法作为语音消息发送。"
   },
+  "lng_sensitive_always": {
+    "plural": false,
+    "zh": "始终显示 18+ 媒体内容"
+  },
   "lng_sensitive_tag": {
     "plural": false,
     "zh": "18+"
@@ -16186,6 +20306,18 @@
   "lng_sensitive_title": {
     "plural": false,
     "zh": "18+"
+  },
+  "lng_sensitive_toast": {
+    "plural": false,
+    "zh": "您可以在 **设置 > 聊天设置 > 敏感内容** 中更改敏感媒体的显示设置"
+  },
+  "lng_sensitive_view": {
+    "plural": false,
+    "zh": "仍然查看"
+  },
+  "lng_sent_date": {
+    "plural": false,
+    "zh": "发送时间：{date}"
   },
   "lng_sent_on": {
     "plural": false,
@@ -16254,6 +20386,10 @@
   "lng_sessions_terminate_all_about": {
     "plural": false,
     "zh": "退出除当前设备外的所有其他设备。"
+  },
+  "lng_set_photo_for_user": {
+    "plural": false,
+    "zh": "为 {user} 设置头像"
   },
   "lng_settings_about_bio": {
     "plural": false,
@@ -18271,6 +22407,10 @@
     "plural": false,
     "zh": "切换链接预览"
   },
+  "lng_signed_author": {
+    "plural": false,
+    "zh": "作者：{user}"
+  },
   "lng_signin_bad_password": {
     "plural": false,
     "zh": "您输入的密码不正确。"
@@ -18379,6 +22519,10 @@
     "plural": false,
     "zh": "个人资料"
   },
+  "lng_similar_bots_show_more": {
+    "plural": false,
+    "zh": "显示更多机器人"
+  },
   "lng_similar_bots_title": {
     "plural": false,
     "zh": "相似机器人"
@@ -18391,9 +22535,17 @@
     "plural": false,
     "zh": "发电报高级功能"
   },
+  "lng_similar_channels_show_more": {
+    "plural": false,
+    "zh": "显示更多频道"
+  },
   "lng_similar_channels_title": {
     "plural": false,
     "zh": "相似频道"
+  },
+  "lng_similar_channels_view_all": {
+    "plural": false,
+    "zh": "查看全部"
   },
   "lng_size_bytes": {
     "plural": false,
@@ -18430,6 +22582,554 @@
   "lng_spam_badge": {
     "plural": false,
     "zh": "垃圾广告"
+  },
+  "lng_spellchecker_add": {
+    "plural": false,
+    "zh": "添加到词典"
+  },
+  "lng_spellchecker_ignore": {
+    "plural": false,
+    "zh": "忽略此词"
+  },
+  "lng_spellchecker_remove": {
+    "plural": false,
+    "zh": "从词典中移除"
+  },
+  "lng_spellchecker_submenu": {
+    "plural": false,
+    "zh": "拼写检查"
+  },
+  "lng_sr_ai_compose_collapse_original": {
+    "plural": false,
+    "zh": "折叠原文"
+  },
+  "lng_sr_ai_compose_copy_result": {
+    "plural": false,
+    "zh": "复制结果"
+  },
+  "lng_sr_ai_compose_expand_original": {
+    "plural": false,
+    "zh": "展开原文"
+  },
+  "lng_sr_ai_compose_info": {
+    "plural": false,
+    "zh": "关于 AI 编辑器"
+  },
+  "lng_sr_bot_verified_badge": {
+    "plural": false,
+    "zh": "已认证机器人"
+  },
+  "lng_sr_cancel_search": {
+    "plural": false,
+    "zh": "取消搜索"
+  },
+  "lng_sr_chat_autodelete": {
+    "plural": false,
+    "zh": "已开启自动删除"
+  },
+  "lng_sr_chat_bot": {
+    "plural": false,
+    "zh": "机器人"
+  },
+  "lng_sr_chat_channel": {
+    "plural": false,
+    "zh": "频道"
+  },
+  "lng_sr_chat_column_activity": {
+    "plural": false,
+    "zh": "动态"
+  },
+  "lng_sr_chat_column_autodelete": {
+    "plural": false,
+    "zh": "自动删除"
+  },
+  "lng_sr_chat_column_closed": {
+    "plural": false,
+    "zh": "已关闭"
+  },
+  "lng_sr_chat_column_delivery": {
+    "plural": false,
+    "zh": "发送状态"
+  },
+  "lng_sr_chat_column_draft": {
+    "plural": false,
+    "zh": "草稿"
+  },
+  "lng_sr_chat_column_folders": {
+    "plural": false,
+    "zh": "文件夹"
+  },
+  "lng_sr_chat_column_forward": {
+    "plural": false,
+    "zh": "转发"
+  },
+  "lng_sr_chat_column_mention": {
+    "plural": false,
+    "zh": "提及"
+  },
+  "lng_sr_chat_column_message": {
+    "plural": false,
+    "zh": "消息"
+  },
+  "lng_sr_chat_column_muted": {
+    "plural": false,
+    "zh": "已静音"
+  },
+  "lng_sr_chat_column_name": {
+    "plural": false,
+    "zh": "名称"
+  },
+  "lng_sr_chat_column_pinned": {
+    "plural": false,
+    "zh": "已置顶"
+  },
+  "lng_sr_chat_column_reactions": {
+    "plural": false,
+    "zh": "回应"
+  },
+  "lng_sr_chat_column_sender": {
+    "plural": false,
+    "zh": "发送者"
+  },
+  "lng_sr_chat_column_stories": {
+    "plural": false,
+    "zh": "动态"
+  },
+  "lng_sr_chat_column_time": {
+    "plural": false,
+    "zh": "时间"
+  },
+  "lng_sr_chat_column_type": {
+    "plural": false,
+    "zh": "类型"
+  },
+  "lng_sr_chat_column_unread": {
+    "plural": false,
+    "zh": "未读"
+  },
+  "lng_sr_chat_column_verified": {
+    "plural": false,
+    "zh": "已认证"
+  },
+  "lng_sr_chat_column_warning": {
+    "plural": false,
+    "zh": "警告"
+  },
+  "lng_sr_chat_failed": {
+    "plural": false,
+    "zh": "发送失败"
+  },
+  "lng_sr_chat_fake": {
+    "plural": false,
+    "zh": "虚假账号"
+  },
+  "lng_sr_chat_folder": {
+    "plural": false,
+    "zh": "文件夹"
+  },
+  "lng_sr_chat_forwarded": {
+    "plural": false,
+    "zh": "已转发"
+  },
+  "lng_sr_chat_group": {
+    "plural": false,
+    "zh": "群组"
+  },
+  "lng_sr_chat_hashtag": {
+    "plural": false,
+    "zh": "话题标签"
+  },
+  "lng_sr_chat_mention": {
+    "plural": false,
+    "zh": "有人提及您"
+  },
+  "lng_sr_chat_message_reactions": {
+    "plural": false,
+    "zh": "回应：{reactions}"
+  },
+  "lng_sr_chat_online": {
+    "plural": false,
+    "zh": "在线"
+  },
+  "lng_sr_chat_pinned": {
+    "plural": false,
+    "zh": "已置顶"
+  },
+  "lng_sr_chat_reaction_custom": {
+    "plural": false,
+    "zh": "自定义回应"
+  },
+  "lng_sr_chat_received": {
+    "plural": false,
+    "zh": "已收到"
+  },
+  "lng_sr_chat_scam": {
+    "plural": false,
+    "zh": "诈骗风险"
+  },
+  "lng_sr_chat_sending": {
+    "plural": false,
+    "zh": "正在发送"
+  },
+  "lng_sr_chat_sent": {
+    "plural": false,
+    "zh": "已发送"
+  },
+  "lng_sr_chat_service": {
+    "plural": false,
+    "zh": "服务通知"
+  },
+  "lng_sr_chat_spam": {
+    "plural": false,
+    "zh": "垃圾信息"
+  },
+  "lng_sr_chat_stories_read": {
+    "plural": false,
+    "zh": "有动态"
+  },
+  "lng_sr_chat_stories_unread": {
+    "plural": true,
+    "zh": "{count} 条未读动态"
+  },
+  "lng_sr_chat_story_reply": {
+    "plural": false,
+    "zh": "动态回复"
+  },
+  "lng_sr_chat_subscribed": {
+    "plural": false,
+    "zh": "已订阅"
+  },
+  "lng_sr_chat_topic": {
+    "plural": false,
+    "zh": "话题"
+  },
+  "lng_sr_chat_unread": {
+    "plural": true,
+    "zh": "{count} 条新消息"
+  },
+  "lng_sr_chat_verified": {
+    "plural": false,
+    "zh": "已认证"
+  },
+  "lng_sr_clear_search": {
+    "plural": false,
+    "zh": "清除搜索"
+  },
+  "lng_sr_close_panel": {
+    "plural": false,
+    "zh": "关闭面板"
+  },
+  "lng_sr_country_column_name": {
+    "plural": false,
+    "zh": "国家/地区名称"
+  },
+  "lng_sr_from_me": {
+    "plural": false,
+    "zh": "我"
+  },
+  "lng_sr_group_call_column_hide": {
+    "plural": false,
+    "zh": "隐藏参与者"
+  },
+  "lng_sr_group_call_column_show": {
+    "plural": false,
+    "zh": "显示参与者"
+  },
+  "lng_sr_group_call_menu": {
+    "plural": false,
+    "zh": "视频通话菜单"
+  },
+  "lng_sr_languages_column_name": {
+    "plural": false,
+    "zh": "语言名称"
+  },
+  "lng_sr_languages_column_native": {
+    "plural": false,
+    "zh": "本地语言名称"
+  },
+  "lng_sr_message_column_artist": {
+    "plural": false,
+    "zh": "艺术家"
+  },
+  "lng_sr_message_column_contact_name": {
+    "plural": false,
+    "zh": "联系人姓名"
+  },
+  "lng_sr_message_column_contact_phone": {
+    "plural": false,
+    "zh": "联系人电话"
+  },
+  "lng_sr_message_column_dice": {
+    "plural": false,
+    "zh": "骰子"
+  },
+  "lng_sr_message_column_dimensions": {
+    "plural": false,
+    "zh": "尺寸"
+  },
+  "lng_sr_message_column_duration": {
+    "plural": false,
+    "zh": "时长"
+  },
+  "lng_sr_message_column_factcheck": {
+    "plural": false,
+    "zh": "事实核查"
+  },
+  "lng_sr_message_column_file_size": {
+    "plural": false,
+    "zh": "文件大小"
+  },
+  "lng_sr_message_column_filename": {
+    "plural": false,
+    "zh": "文件名"
+  },
+  "lng_sr_message_column_forward_author": {
+    "plural": false,
+    "zh": "原作者"
+  },
+  "lng_sr_message_column_forward_date": {
+    "plural": false,
+    "zh": "转发日期"
+  },
+  "lng_sr_message_column_game_description": {
+    "plural": false,
+    "zh": "游戏简介"
+  },
+  "lng_sr_message_column_game_title": {
+    "plural": false,
+    "zh": "游戏名称"
+  },
+  "lng_sr_message_column_invoice_amount": {
+    "plural": false,
+    "zh": "账单金额"
+  },
+  "lng_sr_message_column_invoice_title": {
+    "plural": false,
+    "zh": "账单标题"
+  },
+  "lng_sr_message_column_location": {
+    "plural": false,
+    "zh": "位置"
+  },
+  "lng_sr_message_column_media_type": {
+    "plural": false,
+    "zh": "媒体类型"
+  },
+  "lng_sr_message_column_poll_question": {
+    "plural": false,
+    "zh": "投票主题"
+  },
+  "lng_sr_message_column_poll_status": {
+    "plural": false,
+    "zh": "投票状态"
+  },
+  "lng_sr_message_column_signature": {
+    "plural": false,
+    "zh": "署名"
+  },
+  "lng_sr_message_column_spoiler": {
+    "plural": false,
+    "zh": "防剧透遮罩"
+  },
+  "lng_sr_message_column_sticker_emoji": {
+    "plural": false,
+    "zh": "贴纸表情"
+  },
+  "lng_sr_message_column_title": {
+    "plural": false,
+    "zh": "标题"
+  },
+  "lng_sr_message_column_todo_items": {
+    "plural": false,
+    "zh": "待办项"
+  },
+  "lng_sr_message_column_todo_title": {
+    "plural": false,
+    "zh": "待办清单标题"
+  },
+  "lng_sr_message_column_web_description": {
+    "plural": false,
+    "zh": "链接简介"
+  },
+  "lng_sr_message_column_web_site": {
+    "plural": false,
+    "zh": "网站"
+  },
+  "lng_sr_message_column_web_title": {
+    "plural": false,
+    "zh": "链接标题"
+  },
+  "lng_sr_message_custom_emoji": {
+    "plural": false,
+    "zh": "自定义表情 {emoji}"
+  },
+  "lng_sr_message_downloading": {
+    "plural": false,
+    "zh": "正在下载"
+  },
+  "lng_sr_message_list": {
+    "plural": false,
+    "zh": "消息列表"
+  },
+  "lng_sr_message_not_downloaded": {
+    "plural": false,
+    "zh": "未下载"
+  },
+  "lng_sr_message_not_played": {
+    "plural": false,
+    "zh": "未播放"
+  },
+  "lng_sr_message_not_seen": {
+    "plural": false,
+    "zh": "未查看"
+  },
+  "lng_sr_message_played": {
+    "plural": false,
+    "zh": "已播放"
+  },
+  "lng_sr_message_reply_to": {
+    "plural": false,
+    "zh": "回复 {name}：{text}"
+  },
+  "lng_sr_message_seen": {
+    "plural": false,
+    "zh": "已查看"
+  },
+  "lng_sr_message_spoiler": {
+    "plural": false,
+    "zh": "隐藏的媒体内容"
+  },
+  "lng_sr_message_todo_completed": {
+    "plural": false,
+    "zh": "已完成"
+  },
+  "lng_sr_message_todo_not_completed": {
+    "plural": false,
+    "zh": "未完成"
+  },
+  "lng_sr_news_collapse": {
+    "plural": false,
+    "zh": "折叠全部帖子"
+  },
+  "lng_sr_news_expand": {
+    "plural": false,
+    "zh": "展开全部帖子"
+  },
+  "lng_sr_news_menu": {
+    "plural": false,
+    "zh": "资讯菜单"
+  },
+  "lng_sr_playback_order": {
+    "plural": false,
+    "zh": "播放顺序"
+  },
+  "lng_sr_player_close": {
+    "plural": false,
+    "zh": "关闭媒体播放器"
+  },
+  "lng_sr_profile_menu": {
+    "plural": false,
+    "zh": "个人资料菜单"
+  },
+  "lng_sr_scroll_to_top": {
+    "plural": false,
+    "zh": "滚动到顶部"
+  },
+  "lng_sr_search_date": {
+    "plural": false,
+    "zh": "按日期搜索"
+  },
+  "lng_sr_verified_badge": {
+    "plural": false,
+    "zh": "已认证"
+  },
+  "lng_stars_rating_understood": {
+    "plural": false,
+    "zh": "知道了"
+  },
+  "lng_start_msgs": {
+    "plural": false,
+    "zh": "开始使用发电报"
+  },
+  "lng_stash_files_limit": {
+    "plural": false,
+    "zh": "文件数量过多或体积过大，无法暂存。"
+  },
+  "lng_stash_hint": {
+    "plural": false,
+    "zh": "按 {shortcut} 暂存此草稿。"
+  },
+  "lng_stash_restore": {
+    "plural": false,
+    "zh": "恢复暂存的消息"
+  },
+  "lng_stats_admins_title": {
+    "plural": false,
+    "zh": "最活跃管理员"
+  },
+  "lng_stats_day_month": {
+    "plural": false,
+    "zh": "{month}{days_count}日"
+  },
+  "lng_stats_day_month_year": {
+    "plural": false,
+    "zh": "{year}年{month}{days_count}日"
+  },
+  "lng_stats_export": {
+    "plural": false,
+    "zh": "导出到文件"
+  },
+  "lng_stats_export_done": {
+    "plural": false,
+    "zh": "统计数据已保存至 {file}。"
+  },
+  "lng_stats_export_error": {
+    "plural": false,
+    "zh": "无法保存统计数据。"
+  },
+  "lng_stats_inviters_title": {
+    "plural": false,
+    "zh": "邀请人数最多成员"
+  },
+  "lng_stats_loading": {
+    "plural": false,
+    "zh": "正在加载统计数据..."
+  },
+  "lng_stats_loading_subtext": {
+    "plural": false,
+    "zh": "请稍候片刻，正在为您生成统计报告。"
+  },
+  "lng_stats_member_bans": {
+    "plural": true,
+    "zh": "{count} 次封禁"
+  },
+  "lng_stats_member_characters": {
+    "plural": true,
+    "zh": "每条消息平均 {count} 个字符"
+  },
+  "lng_stats_member_deletions": {
+    "plural": true,
+    "zh": "{count} 次删除"
+  },
+  "lng_stats_member_invitations": {
+    "plural": true,
+    "zh": "{count} 次邀请"
+  },
+  "lng_stats_member_messages": {
+    "plural": true,
+    "zh": "{count} 条消息"
+  },
+  "lng_stats_member_restrictions": {
+    "plural": true,
+    "zh": "{count} 次限制"
+  },
+  "lng_stats_members_title": {
+    "plural": false,
+    "zh": "最活跃成员"
+  },
+  "lng_stats_message_title": {
+    "plural": false,
+    "zh": "消息统计"
   },
   "lng_stats_overview_enabled_notifications": {
     "plural": false,
@@ -18475,6 +23175,10 @@
     "plural": false,
     "zh": "私密转发"
   },
+  "lng_stats_overview_message_public_share": {
+    "plural": true,
+    "zh": "{count} 次公开转发"
+  },
   "lng_stats_overview_message_public_shares": {
     "plural": false,
     "zh": "公开转发"
@@ -18491,9 +23195,29 @@
     "plural": false,
     "zh": "概览"
   },
+  "lng_stats_recent_messages_title": {
+    "plural": false,
+    "zh": "近期帖子"
+  },
+  "lng_stats_recent_messages_views": {
+    "plural": true,
+    "zh": "{count} 次浏览"
+  },
+  "lng_stats_story_title": {
+    "plural": false,
+    "zh": "动态统计"
+  },
   "lng_stats_title": {
     "plural": false,
     "zh": "数据统计"
+  },
+  "lng_stats_weekday_day_month_time": {
+    "plural": false,
+    "zh": "{month}{days_count}日 {day} {time}"
+  },
+  "lng_stats_weekday_day_month_year": {
+    "plural": false,
+    "zh": "{year}年{month}{days_count}日 {day}"
   },
   "lng_stats_zoom_out": {
     "plural": false,
@@ -18595,6 +23319,50 @@
     "plural": false,
     "zh": "官方客服"
   },
+  "lng_stealth_mode_about": {
+    "plural": false,
+    "zh": "开启后浏览动态不会出现在浏览名单中。"
+  },
+  "lng_stealth_mode_already_about": {
+    "plural": false,
+    "zh": "接下来 **{left}** 内查看的动态不会显示你的浏览记录。"
+  },
+  "lng_stealth_mode_already_title": {
+    "plural": false,
+    "zh": "已处于隐身模式"
+  },
+  "lng_stealth_mode_cooldown_in": {
+    "plural": false,
+    "zh": "{left} 后可用"
+  },
+  "lng_stealth_mode_cooldown_tip": {
+    "plural": false,
+    "zh": "请稍后再使用**隐身模式**。"
+  },
+  "lng_stealth_mode_countdown": {
+    "plural": false,
+    "zh": "隐身模式生效中 – {left}"
+  },
+  "lng_stealth_mode_enable": {
+    "plural": false,
+    "zh": "开启隐身模式"
+  },
+  "lng_stealth_mode_enable_and_open": {
+    "plural": false,
+    "zh": "开启并查看动态"
+  },
+  "lng_stealth_mode_enabled_tip": {
+    "plural": false,
+    "zh": "过去 **5 分钟**与接下来 **25 分钟**内浏览的动态不会显示你的浏览记录。"
+  },
+  "lng_stealth_mode_enabled_tip_title": {
+    "plural": false,
+    "zh": "隐身模式已开启"
+  },
+  "lng_stealth_mode_menu_item": {
+    "plural": false,
+    "zh": "隐藏浏览记录"
+  },
   "lng_stealth_mode_next_about": {
     "plural": false,
     "zh": "隐藏接下来 25 分钟内的浏览记录。"
@@ -18614,6 +23382,10 @@
   "lng_stealth_mode_title": {
     "plural": false,
     "zh": "隐身模式"
+  },
+  "lng_stealth_mode_unlock": {
+    "plural": false,
+    "zh": "暂不支持"
   },
   "lng_stealth_mode_unlock_about": {
     "plural": false,
@@ -18855,13 +23627,77 @@
     "plural": false,
     "zh": "结束"
   },
+  "lng_stories_about_close_friends": {
+    "plural": false,
+    "zh": "你能看到这条动态，是因为 {user} 将你加入了**密友**列表。"
+  },
+  "lng_stories_about_close_friends_my": {
+    "plural": false,
+    "zh": "仅你的**密友**列表中的用户可以查看此动态。"
+  },
+  "lng_stories_about_contacts": {
+    "plural": false,
+    "zh": "仅 {user} 的联系人可以查看此动态。"
+  },
+  "lng_stories_about_contacts_my": {
+    "plural": false,
+    "zh": "仅你的联系人可以查看此动态。"
+  },
+  "lng_stories_about_selected_contacts": {
+    "plural": false,
+    "zh": "仅 {user} 指定的部分用户可以查看此动态。"
+  },
+  "lng_stories_about_selected_contacts_my": {
+    "plural": false,
+    "zh": "仅你指定的部分用户可以查看此动态。"
+  },
+  "lng_stories_about_silent": {
+    "plural": false,
+    "zh": "此视频无声音。"
+  },
+  "lng_stories_album_add": {
+    "plural": false,
+    "zh": "添加相册"
+  },
+  "lng_stories_album_add_button": {
+    "plural": false,
+    "zh": "添加动态"
+  },
+  "lng_stories_album_add_title": {
+    "plural": false,
+    "zh": "添加动态"
+  },
   "lng_stories_album_all": {
     "plural": false,
     "zh": "全部动态"
   },
+  "lng_stories_album_delete": {
+    "plural": false,
+    "zh": "删除相册"
+  },
   "lng_stories_album_delete_button": {
     "plural": false,
     "zh": "删除"
+  },
+  "lng_stories_album_delete_sure": {
+    "plural": false,
+    "zh": "确定要删除这个相册吗？"
+  },
+  "lng_stories_album_edit": {
+    "plural": false,
+    "zh": "修改名称"
+  },
+  "lng_stories_album_empty_text": {
+    "plural": false,
+    "zh": "将你的动态添加到此相册中。"
+  },
+  "lng_stories_album_empty_title": {
+    "plural": false,
+    "zh": "整理你的动态"
+  },
+  "lng_stories_album_limit_text": {
+    "plural": false,
+    "zh": "请先删除一个现有相册后再创建新相册。"
   },
   "lng_stories_album_limit_title": {
     "plural": false,
@@ -18887,21 +23723,133 @@
     "plural": false,
     "zh": "创建新合集"
   },
+  "lng_stories_album_share": {
+    "plural": false,
+    "zh": "分享相册"
+  },
   "lng_stories_archive": {
     "plural": false,
     "zh": "隐藏对方动态"
+  },
+  "lng_stories_archive_about": {
+    "plural": false,
+    "zh": "归档中的动态仅自己可见，除非你将其保留到个人主页。"
   },
   "lng_stories_archive_button": {
     "plural": false,
     "zh": "动态归档"
   },
+  "lng_stories_archive_done": {
+    "plural": false,
+    "zh": "该动态已从个人主页隐藏。"
+  },
+  "lng_stories_archive_done_many": {
+    "plural": true,
+    "zh": "已从个人主页隐藏 {count} 条动态。"
+  },
+  "lng_stories_archive_sure": {
+    "plural": false,
+    "zh": "确定要从个人主页隐藏这条动态吗？"
+  },
+  "lng_stories_archive_sure_many": {
+    "plural": true,
+    "zh": "确定要从个人主页移除这 {count} 条动态吗？"
+  },
   "lng_stories_archive_title": {
     "plural": false,
     "zh": "动态归档"
   },
+  "lng_stories_cant_reply": {
+    "plural": false,
+    "zh": "无法回复此动态。"
+  },
+  "lng_stories_channel_archive_about": {
+    "plural": false,
+    "zh": "频道归档中的动态仅管理员可见，除非将其保留到频道主页。"
+  },
+  "lng_stories_channel_archive_done": {
+    "plural": false,
+    "zh": "该动态已从频道主页隐藏。"
+  },
+  "lng_stories_channel_archive_done_many": {
+    "plural": true,
+    "zh": "已从频道主页隐藏 {count} 条动态。"
+  },
+  "lng_stories_channel_archive_sure": {
+    "plural": false,
+    "zh": "确定要从频道主页隐藏这条动态吗？"
+  },
+  "lng_stories_channel_archive_sure_many": {
+    "plural": true,
+    "zh": "确定要从频道主页隐藏这 {count} 条动态吗？"
+  },
+  "lng_stories_channel_save_done": {
+    "plural": false,
+    "zh": "该动态已展示到频道主页。"
+  },
+  "lng_stories_channel_save_done_about": {
+    "plural": false,
+    "zh": "展示到频道主页的动态在管理员移除前可被他人查看。"
+  },
+  "lng_stories_channel_save_done_many": {
+    "plural": true,
+    "zh": "已将 {count} 条动态展示到频道主页。"
+  },
+  "lng_stories_channel_save_sure": {
+    "plural": false,
+    "zh": "确定要将这条动态展示到频道主页吗？"
+  },
+  "lng_stories_channel_save_sure_many": {
+    "plural": true,
+    "zh": "确定要将这 {count} 条动态展示到频道主页吗？"
+  },
+  "lng_stories_click_to_view": {
+    "plural": false,
+    "zh": "点击查看 {users} 的最新动态。"
+  },
+  "lng_stories_click_to_view_and_last": {
+    "plural": false,
+    "zh": "{accumulated} 和 {user}"
+  },
+  "lng_stories_click_to_view_and_one": {
+    "plural": false,
+    "zh": "{accumulated}、{user}"
+  },
+  "lng_stories_click_to_view_mine": {
+    "plural": false,
+    "zh": "点击查看你的动态。"
+  },
   "lng_stories_delete_one_sure": {
     "plural": false,
     "zh": "确定要删除这条动态吗？"
+  },
+  "lng_stories_delete_sure": {
+    "plural": true,
+    "zh": "确定要删除这 {count} 条动态吗？"
+  },
+  "lng_stories_empty": {
+    "plural": false,
+    "zh": "你的动态会显示在这里。"
+  },
+  "lng_stories_empty_channel": {
+    "plural": false,
+    "zh": "频道动态会显示在这里。"
+  },
+  "lng_stories_hidden_to_contacts": {
+    "plural": false,
+    "zh": "{user} 的动态已移至**归档**。"
+  },
+  "lng_stories_link_invalid": {
+    "plural": false,
+    "zh": "该动态链接已失效或过期。"
+  },
+  "lng_stories_live_finished": {
+    "plural": false,
+    "zh": "该直播动态已结束。"
+  },
+  "lng_stories_location_add": {
+    "plural": false,
+    "zh": "添加此位置"
   },
   "lng_stories_my_name": {
     "plural": false,
@@ -18911,21 +23859,77 @@
     "plural": false,
     "zh": "已发布动态"
   },
+  "lng_stories_no_views": {
+    "plural": false,
+    "zh": "暂无浏览"
+  },
   "lng_stories_reaction_as_message": {
     "plural": false,
     "zh": "以私聊消息发送表情回应"
+  },
+  "lng_stories_recent_button": {
+    "plural": false,
+    "zh": "近期动态"
+  },
+  "lng_stories_reply_sent": {
+    "plural": false,
+    "zh": "消息已发送。"
+  },
+  "lng_stories_row_count": {
+    "plural": true,
+    "zh": "{count} 条动态"
+  },
+  "lng_stories_save_done": {
+    "plural": false,
+    "zh": "动态已展示到个人主页。"
+  },
+  "lng_stories_save_done_about": {
+    "plural": false,
+    "zh": "展示到个人主页的动态在手动移除前可被他人查看。"
+  },
+  "lng_stories_save_done_many": {
+    "plural": true,
+    "zh": "已将 {count} 条动态展示到个人主页。"
+  },
+  "lng_stories_save_promo": {
+    "plural": false,
+    "zh": "{link}：未开启防保存保护的动态支持保存。"
+  },
+  "lng_stories_save_sure": {
+    "plural": false,
+    "zh": "确定要将这条动态展示到个人主页吗？"
+  },
+  "lng_stories_save_sure_many": {
+    "plural": true,
+    "zh": "确定要将这 {count} 条动态展示到个人主页吗？"
   },
   "lng_stories_show_more": {
     "plural": false,
     "zh": "显示更多"
   },
+  "lng_stories_shown_in_chats": {
+    "plural": false,
+    "zh": "{user} 的动态已从**归档**恢复显示。"
+  },
   "lng_stories_unarchive": {
     "plural": false,
     "zh": "取消隐藏对方动态"
   },
+  "lng_stories_unsupported": {
+    "plural": false,
+    "zh": "当前版本的发电报暂不支持此动态。"
+  },
   "lng_stories_view_anonymously": {
     "plural": false,
     "zh": "匿名查看"
+  },
+  "lng_stories_view_reactions": {
+    "plural": false,
+    "zh": "查看回应"
+  },
+  "lng_stories_views": {
+    "plural": true,
+    "zh": "{count} 次浏览"
   },
   "lng_stories_widget_location": {
     "plural": false,
@@ -18939,6 +23943,22 @@
     "plural": false,
     "zh": "相册"
   },
+  "lng_story_albums_count": {
+    "plural": true,
+    "zh": "{count} 个相册"
+  },
+  "lng_story_blocklist_count": {
+    "plural": false,
+    "zh": "{link} 将无法看到你的动态。"
+  },
+  "lng_story_blocklist_count_link": {
+    "plural": true,
+    "zh": "{count} 位用户"
+  },
+  "lng_story_blocklist_empty": {
+    "plural": false,
+    "zh": "{link}，他们将永远无法看到你的动态。"
+  },
   "lng_story_blocklist_empty_link": {
     "plural": false,
     "zh": "选择联系人"
@@ -18947,13 +23967,29 @@
     "plural": false,
     "zh": "不让谁看我的动态"
   },
+  "lng_story_boosts_required": {
+    "plural": false,
+    "zh": "该频道暂不支持发布动态。"
+  },
   "lng_story_caption_ph": {
     "plural": false,
     "zh": "添加说明..."
   },
+  "lng_story_choose_media": {
+    "plural": false,
+    "zh": "选择照片或视频"
+  },
+  "lng_story_comment_ph": {
+    "plural": false,
+    "zh": "评论动态..."
+  },
   "lng_story_delete_draft": {
     "plural": false,
     "zh": "删除草稿"
+  },
+  "lng_story_delete_draft_sure": {
+    "plural": false,
+    "zh": "确定要删除这条动态草稿吗？"
   },
   "lng_story_discard_button": {
     "plural": false,
@@ -18967,9 +24003,21 @@
     "plural": false,
     "zh": "放弃更改"
   },
+  "lng_story_draft_failed": {
+    "plural": false,
+    "zh": "无法保存草稿。"
+  },
+  "lng_story_draft_lost": {
+    "plural": false,
+    "zh": "无法加载草稿中的媒体文件。"
+  },
   "lng_story_draft_photo": {
     "plural": false,
     "zh": "图片"
+  },
+  "lng_story_draft_saved": {
+    "plural": false,
+    "zh": "草稿已保存"
   },
   "lng_story_draft_video": {
     "plural": false,
@@ -18999,6 +24047,10 @@
     "plural": false,
     "zh": "编辑隐私设置"
   },
+  "lng_story_edited": {
+    "plural": false,
+    "zh": "动态已更新。"
+  },
   "lng_story_entities_premium": {
     "plural": false,
     "zh": "仅发电报高级功能订阅用户可在动态文案中使用富文本格式。"
@@ -19007,9 +24059,77 @@
     "plural": false,
     "zh": "保留到个人资料"
   },
+  "lng_story_keep_about": {
+    "plural": true,
+    "zh": "动态在 {count} 小时后过期时仍将保留在个人主页，并继续遵循当前隐私设置。"
+  },
+  "lng_story_keep_channel": {
+    "plural": false,
+    "zh": "保留到频道主页"
+  },
+  "lng_story_keep_channel_about": {
+    "plural": true,
+    "zh": "动态在 {count} 小时后过期时仍将保留在频道主页。"
+  },
+  "lng_story_keep_draft": {
+    "plural": false,
+    "zh": "保留草稿"
+  },
+  "lng_story_keep_group": {
+    "plural": false,
+    "zh": "保留到群组主页"
+  },
+  "lng_story_keep_group_about": {
+    "plural": true,
+    "zh": "动态在 {count} 小时后过期时仍将保留在群组主页。"
+  },
+  "lng_story_limit_count": {
+    "plural": true,
+    "zh": "24 小时内最多可发布 **{count}** 条动态，请稍后再试。"
+  },
+  "lng_story_limit_count_premium": {
+    "plural": true,
+    "zh": "抱歉，24 小时内最多只能发布 **{count}** 条动态。"
+  },
+  "lng_story_limit_increase": {
+    "plural": false,
+    "zh": "当前最多可同时保留 **{limit}** 条动态，请稍后再试。"
+  },
+  "lng_story_limit_monthly": {
+    "plural": true,
+    "zh": "每月最多可发布 **{count}** 条动态，请稍后再试。"
+  },
+  "lng_story_limit_monthly_premium": {
+    "plural": true,
+    "zh": "抱歉，每月最多只能发布 **{count}** 条动态。"
+  },
   "lng_story_limit_title": {
     "plural": false,
     "zh": "已达上限"
+  },
+  "lng_story_limit_weekly": {
+    "plural": true,
+    "zh": "每周最多可发布 **{count}** 条动态，请稍后再试。"
+  },
+  "lng_story_limit_weekly_premium": {
+    "plural": true,
+    "zh": "抱歉，每周最多只能发布 **{count}** 条动态。"
+  },
+  "lng_story_link_premium": {
+    "plural": false,
+    "zh": "{link} 支持在动态中添加链接贴纸。"
+  },
+  "lng_story_live_already": {
+    "plural": false,
+    "zh": "当前已有正在进行的直播动态。"
+  },
+  "lng_story_location_change": {
+    "plural": false,
+    "zh": "更改位置"
+  },
+  "lng_story_music_add_to_profile": {
+    "plural": false,
+    "zh": "添加到个人主页"
   },
   "lng_story_music_add_to_saved": {
     "plural": false,
@@ -19022,6 +24142,10 @@
   "lng_story_period_about": {
     "plural": false,
     "zh": "选择动态的可见时长。"
+  },
+  "lng_story_period_premium": {
+    "plural": true,
+    "zh": "{link} 支持设置动态在 {count} 小时后自动过期。"
   },
   "lng_story_period_premium_link": {
     "plural": false,
@@ -19043,6 +24167,14 @@
     "plural": false,
     "zh": "新建动态"
   },
+  "lng_story_posted": {
+    "plural": false,
+    "zh": "动态已发布。"
+  },
+  "lng_story_preparing_video": {
+    "plural": false,
+    "zh": "正在处理视频..."
+  },
   "lng_story_privacy_close_friends": {
     "plural": false,
     "zh": "密友"
@@ -19059,25 +24191,73 @@
     "plural": false,
     "zh": "编辑名单"
   },
+  "lng_story_privacy_everyone": {
+    "plural": false,
+    "zh": "所有人"
+  },
+  "lng_story_privacy_except_one": {
+    "plural": false,
+    "zh": "除 {user} 外"
+  },
   "lng_story_privacy_exclude": {
     "plural": false,
     "zh": "排除部分联系人"
+  },
+  "lng_story_privacy_exclude_title": {
+    "plural": false,
+    "zh": "排除联系人"
+  },
+  "lng_story_privacy_excluded": {
+    "plural": true,
+    "zh": "排除 {count} 人"
   },
   "lng_story_privacy_header": {
     "plural": false,
     "zh": "谁可以查看您的动态"
   },
+  "lng_story_privacy_people": {
+    "plural": true,
+    "zh": "{count} 人"
+  },
   "lng_story_privacy_select_title": {
     "plural": false,
     "zh": "选择联系人"
+  },
+  "lng_story_privacy_selected": {
+    "plural": false,
+    "zh": "指定用户"
+  },
+  "lng_story_reply_ph": {
+    "plural": false,
+    "zh": "私信回复..."
   },
   "lng_story_repost": {
     "plural": false,
     "zh": "转发动态"
   },
+  "lng_story_round_failed": {
+    "plural": false,
+    "zh": "无法录制圆形视频。"
+  },
+  "lng_story_save_draft": {
+    "plural": false,
+    "zh": "存为草稿"
+  },
   "lng_story_save_file": {
     "plural": false,
     "zh": "保存为文件"
+  },
+  "lng_story_save_file_done": {
+    "plural": false,
+    "zh": "动态已保存到本地文件。"
+  },
+  "lng_story_save_file_failed": {
+    "plural": false,
+    "zh": "保存动态失败。"
+  },
+  "lng_story_save_settings": {
+    "plural": false,
+    "zh": "保存设置"
   },
   "lng_story_screenshots": {
     "plural": false,
@@ -19087,17 +24267,57 @@
     "plural": false,
     "zh": "结束"
   },
+  "lng_story_sure_stop": {
+    "plural": false,
+    "zh": "确定要停止上传这条动态吗？"
+  },
+  "lng_story_sure_stop_title": {
+    "plural": false,
+    "zh": "停止上传"
+  },
   "lng_story_upload_cancel": {
     "plural": false,
     "zh": "移除"
+  },
+  "lng_story_upload_failed": {
+    "plural": false,
+    "zh": "动态上传失败。"
   },
   "lng_story_upload_retry": {
     "plural": false,
     "zh": "重试"
   },
+  "lng_story_video_lock": {
+    "plural": false,
+    "zh": "锁定视频位置"
+  },
+  "lng_story_video_unlock": {
+    "plural": false,
+    "zh": "解锁视频位置"
+  },
+  "lng_story_weather_failed": {
+    "plural": false,
+    "zh": "暂不支持加载天气信息。"
+  },
+  "lng_subscribe_tag_about": {
+    "plural": false,
+    "zh": "使用标签整理您的我的收藏消息。{link}"
+  },
   "lng_subscribe_tag_link": {
     "plural": false,
     "zh": "了解更多…"
+  },
+  "lng_suggest_accept_send": {
+    "plural": false,
+    "zh": "发布"
+  },
+  "lng_suggest_accept_text": {
+    "plural": false,
+    "zh": "确定要发布来自 {from} 的这条帖子吗？"
+  },
+  "lng_suggest_accept_text_to": {
+    "plural": false,
+    "zh": "确定要将这条帖子发布到 {channel} 吗？"
   },
   "lng_suggest_accept_title": {
     "plural": false,
@@ -19107,6 +24327,14 @@
     "plural": false,
     "zh": "接受"
   },
+  "lng_suggest_action_agree_date": {
+    "plural": false,
+    "zh": "该帖子将于 {date} 自动发布到 {channel}。"
+  },
+  "lng_suggest_action_agreement": {
+    "plural": false,
+    "zh": "已达成一致！"
+  },
   "lng_suggest_action_change": {
     "plural": false,
     "zh": "提出修改建议"
@@ -19114,6 +24342,18 @@
   "lng_suggest_action_decline": {
     "plural": false,
     "zh": "拒绝"
+  },
+  "lng_suggest_action_declined": {
+    "plural": false,
+    "zh": "{from} 拒绝了此消息。"
+  },
+  "lng_suggest_action_declined_reason": {
+    "plural": false,
+    "zh": "{from} 拒绝了此消息并附带了说明。"
+  },
+  "lng_suggest_action_his": {
+    "plural": false,
+    "zh": "{from} 建议发布此消息。"
   },
   "lng_suggest_action_price_free": {
     "plural": false,
@@ -19131,6 +24371,14 @@
     "plural": false,
     "zh": "时间"
   },
+  "lng_suggest_action_your": {
+    "plural": false,
+    "zh": "您建议发布此消息。"
+  },
+  "lng_suggest_bar_dated": {
+    "plural": false,
+    "zh": "于 {date} 发布"
+  },
   "lng_suggest_bar_title": {
     "plural": false,
     "zh": "在下方投稿建议"
@@ -19139,17 +24387,65 @@
     "plural": false,
     "zh": "建议设置出生日期"
   },
+  "lng_suggest_birthday_box_confirm": {
+    "plural": false,
+    "zh": "建议"
+  },
+  "lng_suggest_birthday_box_title": {
+    "plural": false,
+    "zh": "{user} 的出生日期"
+  },
+  "lng_suggest_change_content": {
+    "plural": false,
+    "zh": "{from} 建议修改此消息的内容。"
+  },
+  "lng_suggest_change_text_label": {
+    "plural": false,
+    "zh": "查看下方建议的消息"
+  },
+  "lng_suggest_change_time": {
+    "plural": false,
+    "zh": "{from} 建议修改此消息的发布时间。"
+  },
+  "lng_suggest_change_time_label": {
+    "plural": false,
+    "zh": "新的发布时间"
+  },
   "lng_suggest_decline_reason": {
     "plural": false,
     "zh": "添加拒绝原因（选填）"
+  },
+  "lng_suggest_decline_text": {
+    "plural": false,
+    "zh": "确定要拒绝发布来自 {from} 的这条帖子吗？"
+  },
+  "lng_suggest_decline_text_to": {
+    "plural": false,
+    "zh": "确定要拒绝将这条帖子发布到 {channel} 吗？"
   },
   "lng_suggest_decline_title": {
     "plural": false,
     "zh": "拒绝"
   },
+  "lng_suggest_hide_new_about": {
+    "plural": false,
+    "zh": "您近期收到了大量来自非联系人的新会话。\n\n是否要将此类会话**自动静音**并**归档**？"
+  },
+  "lng_suggest_hide_new_title": {
+    "plural": false,
+    "zh": "隐藏新会话？"
+  },
+  "lng_suggest_hide_new_to_settings": {
+    "plural": false,
+    "zh": "前往设置"
+  },
   "lng_suggest_menu_edit_message": {
     "plural": false,
     "zh": "编辑消息"
+  },
+  "lng_suggest_menu_edit_time": {
+    "plural": false,
+    "zh": "修改时间"
   },
   "lng_suggest_options_change": {
     "plural": false,
@@ -19167,6 +24463,10 @@
     "plural": false,
     "zh": "立即发布"
   },
+  "lng_suggest_options_date_publish": {
+    "plural": false,
+    "zh": "发布"
+  },
   "lng_suggest_options_stars_price": {
     "plural": false,
     "zh": "输入积分价格"
@@ -19175,9 +24475,37 @@
     "plural": false,
     "zh": "投稿消息"
   },
+  "lng_suggest_options_update_date": {
+    "plural": false,
+    "zh": "更新时间"
+  },
   "lng_suggest_photo_for": {
     "plural": false,
     "zh": "为 {user} 推荐头像"
+  },
+  "lng_summarize_header_about": {
+    "plural": false,
+    "zh": "点击查看原文"
+  },
+  "lng_summarize_header_title": {
+    "plural": false,
+    "zh": "AI 摘要"
+  },
+  "lng_sure_add_admin_invite": {
+    "plural": false,
+    "zh": "该用户尚未加入此群组。要将其添加到群组并设为管理员吗？"
+  },
+  "lng_sure_add_admin_invite_channel": {
+    "plural": false,
+    "zh": "该用户尚未订阅此频道。要将其添加到频道并设为管理员吗？"
+  },
+  "lng_sure_add_admin_unremove": {
+    "plural": false,
+    "zh": "该用户当前处于受限或已移除状态，确定要将其设为管理员吗？"
+  },
+  "lng_sure_ban_admin": {
+    "plural": false,
+    "zh": "该用户是管理员，确定要继续限制其权限吗？"
   },
   "lng_sure_delete_and_exit": {
     "plural": false,
@@ -19231,6 +24559,14 @@
     "plural": false,
     "zh": "启用"
   },
+  "lng_sure_leave_channel": {
+    "plural": false,
+    "zh": "确定要退出\n此频道吗？"
+  },
+  "lng_sure_leave_group": {
+    "plural": false,
+    "zh": "确定要退出此群组吗？"
+  },
   "lng_sure_logout": {
     "plural": false,
     "zh": "确定要退出登录吗？"
@@ -19251,9 +24587,21 @@
     "plural": false,
     "zh": "如果此设备保存有任何 Gram 钱包密钥，继续操作将销毁它们，此后只能通过发电报备份或您的助记词恢复。"
   },
+  "lng_sure_save_language": {
+    "plural": false,
+    "zh": "发电报将重启以应用新语言"
+  },
   "lng_switch_emoji": {
     "plural": false,
     "zh": "表情"
+  },
+  "lng_switch_gifs": {
+    "plural": false,
+    "zh": "GIF"
+  },
+  "lng_switch_masks": {
+    "plural": false,
+    "zh": "面具"
   },
   "lng_switch_stickers": {
     "plural": false,
@@ -19262,6 +24610,14 @@
   "lng_switch_to_this": {
     "plural": false,
     "zh": "继续使用简体中文"
+  },
+  "lng_tag_info_add_my_tag": {
+    "plural": false,
+    "zh": "添加我的标签"
+  },
+  "lng_tag_info_admins_only": {
+    "plural": false,
+    "zh": "此群组中仅管理员可以更改成员标签。"
   },
   "lng_tag_info_edit_my_tag": {
     "plural": false,
@@ -19275,6 +24631,54 @@
     "plural": false,
     "zh": "成员标签"
   },
+  "lng_tag_info_preview_owner": {
+    "plural": false,
+    "zh": "群主标签"
+  },
+  "lng_tag_info_text_admin": {
+    "plural": false,
+    "zh": "这个绿色标签 {emoji} 是 {author} 在 {group} 中的管理员标签。"
+  },
+  "lng_tag_info_text_owner": {
+    "plural": false,
+    "zh": "这个紫色标签 {emoji} 是 {author} 在 {group} 中的群主标签。"
+  },
+  "lng_tag_info_text_user": {
+    "plural": false,
+    "zh": "这个灰色标签 {emoji} 是 {author} 在 {group} 中的成员标签。"
+  },
+  "lng_tag_info_title_admin": {
+    "plural": false,
+    "zh": "管理员标签"
+  },
+  "lng_tag_info_title_owner": {
+    "plural": false,
+    "zh": "群主标签"
+  },
+  "lng_tag_info_title_user": {
+    "plural": false,
+    "zh": "成员标签"
+  },
+  "lng_tagged_view_saved": {
+    "plural": false,
+    "zh": "查看"
+  },
+  "lng_telegram_features_url": {
+    "plural": false,
+    "zh": "https://aiwl2027.com"
+  },
+  "lng_terms_age": {
+    "plural": true,
+    "zh": "我确认我已年满 {count} 周岁"
+  },
+  "lng_terms_agree": {
+    "plural": false,
+    "zh": "同意并继续"
+  },
+  "lng_terms_agree_to_proceed": {
+    "plural": false,
+    "zh": "同意并继续前往 {bot}。"
+  },
   "lng_terms_back": {
     "plural": false,
     "zh": "返回"
@@ -19283,17 +24687,49 @@
     "plural": false,
     "zh": "拒绝"
   },
+  "lng_terms_decline_and_delete": {
+    "plural": false,
+    "zh": "拒绝并注销"
+  },
+  "lng_terms_delete_now": {
+    "plural": false,
+    "zh": "立即注销"
+  },
+  "lng_terms_delete_warning": {
+    "plural": false,
+    "zh": "警告：此操作将永久删除您的发电报账号以及您在发电报云端存储的所有数据，且无法恢复。\n\n重要提示：您可以先点击“取消”并导出您的数据以免丢失。（请打开最新版本的发电报桌面端，前往“设置 > 高级 > 导出发电报数据”。）"
+  },
   "lng_terms_header": {
     "plural": false,
     "zh": "服务条款"
+  },
+  "lng_terms_signup": {
+    "plural": false,
+    "zh": "注册即表示\n您同意{link}。"
   },
   "lng_terms_signup_link": {
     "plural": false,
     "zh": "服务条款"
   },
+  "lng_terms_signup_sorry": {
+    "plural": false,
+    "zh": "很遗憾，这意味着您将无法注册发电报。\n\n与其他应用不同，发电报不会将用户数据用于广告投放或其他商业用途。发电报仅存储提供完整云端通讯服务所必需的信息，您随时可以在“隐私与安全”设置中调整数据使用方式（例如删除已同步的联系人）。\n\n如果您无法接受这些基本要求，我们将无法为您提供本服务。"
+  },
+  "lng_terms_update_sorry": {
+    "plural": false,
+    "zh": "非常抱歉，这意味着我们只能在此道别。与其他应用不同，我们不会将用户数据用于广告投放或其他商业用途。发电报仅存储保障安全且功能完善的云端服务所必需的信息，您可以在“隐私与安全”设置中随时调整数据使用方式。\n\n但如果您无法接受发电报的这些基本要求，我们将无法继续为您提供服务。您可以现在注销账号，也可以先继续了解，若仍对数据使用方式不满意再稍后注销。"
+  },
   "lng_text_copied": {
     "plural": false,
     "zh": "文本已复制到剪贴板。"
+  },
+  "lng_tgw_copied": {
+    "plural": false,
+    "zh": "已复制：{text}"
+  },
+  "lng_tgw_log": {
+    "plural": false,
+    "zh": "组件日志"
   },
   "lng_tgw_stopped": {
     "plural": false,
@@ -19463,6 +24899,10 @@
     "plural": false,
     "zh": "保留此主题吗？"
   },
+  "lng_toast_sent_rate_transcription": {
+    "plural": false,
+    "zh": "感谢您的反馈！"
+  },
   "lng_todo_add_premium": {
     "plural": false,
     "zh": "仅 {link} 订阅者可以添加任务。"
@@ -19567,17 +25007,133 @@
     "plural": false,
     "zh": "待办清单"
   },
+  "lng_tooltip_psa_default": {
+    "plural": false,
+    "zh": "此消息为您推送了一条公共服务公告。"
+  },
   "lng_topic_author_badge": {
     "plural": false,
     "zh": "话题创建者"
+  },
+  "lng_topics_not_found": {
+    "plural": false,
+    "zh": "未找到话题。"
+  },
+  "lng_translate_bar_to": {
+    "plural": false,
+    "zh": "翻译为{name}"
+  },
+  "lng_translate_bar_to_other": {
+    "plural": false,
+    "zh": "翻译为{name}"
+  },
+  "lng_translate_box_error": {
+    "plural": false,
+    "zh": "翻译失败。"
+  },
+  "lng_translate_box_error_language_pack_not_installed": {
+    "plural": false,
+    "zh": "翻译需要安装本地语言包，请在“系统设置”中下载。"
+  },
+  "lng_translate_cocoon_done": {
+    "plural": false,
+    "zh": "知道了"
+  },
+  "lng_translate_cocoon_efficient_text": {
+    "plural": false,
+    "zh": "发电报提供快速、稳定的消息翻译服务。"
+  },
+  "lng_translate_cocoon_efficient_title": {
+    "plural": false,
+    "zh": "高效流畅"
+  },
+  "lng_translate_cocoon_everyone_domain": {
+    "plural": false,
+    "zh": "aiwl2027.com"
+  },
+  "lng_translate_cocoon_everyone_text": {
+    "plural": false,
+    "zh": "访问 {domain} 了解更多关于发电报的服务。"
+  },
+  "lng_translate_cocoon_everyone_title": {
+    "plural": false,
+    "zh": "人人可用"
+  },
+  "lng_translate_cocoon_explain": {
+    "plural": false,
+    "zh": "**私密**翻译服务"
+  },
+  "lng_translate_cocoon_link": {
+    "plural": false,
+    "zh": "工作原理是什么？"
+  },
+  "lng_translate_cocoon_menu": {
+    "plural": false,
+    "zh": "翻译服务由\n**{emoji} 发电报** 提供支持。{link}"
+  },
+  "lng_translate_cocoon_private_mention": {
+    "plural": false,
+    "zh": "发电报"
+  },
+  "lng_translate_cocoon_private_text": {
+    "plural": false,
+    "zh": "您的翻译内容将在 {mention} 内安全处理。"
   },
   "lng_translate_cocoon_private_title": {
     "plural": false,
     "zh": "私密"
   },
+  "lng_translate_cocoon_subtitle": {
+    "plural": false,
+    "zh": "**发电报**（{text}）为您提供**安全**、**高效**的翻译处理。"
+  },
+  "lng_translate_cocoon_text": {
+    "plural": false,
+    "zh": "需要翻译功能相关帮助？\n请访问 {link}"
+  },
+  "lng_translate_cocoon_text_link": {
+    "plural": false,
+    "zh": "aiwl2027.com"
+  },
+  "lng_translate_cocoon_title": {
+    "plural": false,
+    "zh": "发电报翻译"
+  },
+  "lng_translate_dont_added": {
+    "plural": false,
+    "zh": "已将{name}添加到“不翻译”列表。"
+  },
+  "lng_translate_hidden_channel": {
+    "plural": false,
+    "zh": "已为此频道隐藏翻译栏。"
+  },
+  "lng_translate_hidden_group": {
+    "plural": false,
+    "zh": "已为此群组隐藏翻译栏。"
+  },
+  "lng_translate_hidden_user": {
+    "plural": false,
+    "zh": "已为此聊天隐藏翻译栏。"
+  },
+  "lng_translate_menu_dont": {
+    "plural": false,
+    "zh": "不翻译{name}"
+  },
+  "lng_translate_menu_dont_other": {
+    "plural": false,
+    "zh": "不翻译{name}"
+  },
   "lng_translate_menu_hide": {
     "plural": false,
     "zh": "隐藏"
+  },
+  "lng_translate_menu_to": {
+    "plural": false,
+    "zh": "翻译为"
+  },
+  "lng_translate_return_original": {
+    "plural": false,
+    "zh": "查看原文（{language}）"
   },
   "lng_translate_settings": {
     "plural": false,
@@ -19595,9 +25151,25 @@
     "plural": false,
     "zh": "不自动翻译的语言"
   },
+  "lng_translate_settings_one": {
+    "plural": false,
+    "zh": "请至少选择一种语言作为“翻译为”的目标语言。"
+  },
   "lng_translate_settings_show": {
     "plural": false,
     "zh": "显示翻译按钮"
+  },
+  "lng_translate_settings_use_platform_linux": {
+    "plural": false,
+    "zh": "使用 KDE Crow 翻译"
+  },
+  "lng_translate_settings_use_platform_mac": {
+    "plural": false,
+    "zh": "使用 Apple 翻译"
+  },
+  "lng_translate_settings_use_platform_mac_about": {
+    "plural": false,
+    "zh": "在 macOS 上使用翻译功能前，请先在“系统设置”中下载本地语言包。"
   },
   "lng_translate_show_original": {
     "plural": false,
@@ -19611,6 +25183,10 @@
     "plural": false,
     "zh": "发电报仍在后台运行，\n您可以在“设置”中更改此选项。\n如果托盘图标消失，\n可从隐藏的图标中将其拖回。"
   },
+  "lng_try_other_contact": {
+    "plural": false,
+    "zh": "尝试其他联系人"
+  },
   "lng_ttl_about_tooltip": {
     "plural": false,
     "zh": "此会话中的新消息将在 {duration} 后自动删除。"
@@ -19623,13 +25199,129 @@
     "plural": false,
     "zh": "已关闭消息自动删除。"
   },
+  "lng_ttl_edit_about": {
+    "plural": false,
+    "zh": "在设定时间后自动删除您与 {user} 之间的新消息。"
+  },
+  "lng_ttl_edit_about2": {
+    "plural": false,
+    "zh": "您也可以在设置中为所有聊天配置默认的{link}。"
+  },
+  "lng_ttl_edit_about2_link": {
+    "plural": false,
+    "zh": "自毁计时器"
+  },
+  "lng_ttl_edit_about_channel": {
+    "plural": false,
+    "zh": "在设定时间后自动删除此频道中发布的新消息。"
+  },
+  "lng_ttl_edit_about_group": {
+    "plural": false,
+    "zh": "在设定时间后自动删除此群组中发送的新消息。"
+  },
+  "lng_ttl_no_schedule": {
+    "plural": false,
+    "zh": "阅后即焚媒体无法定时发送。"
+  },
+  "lng_ttl_period_custom": {
+    "plural": false,
+    "zh": "自定义时间..."
+  },
+  "lng_ttl_period_custom_value": {
+    "plural": false,
+    "zh": "自定义时间（{time}）"
+  },
+  "lng_ttl_period_hint": {
+    "plural": false,
+    "zh": "选择媒体打开后的保留时长。"
+  },
+  "lng_ttl_period_keep": {
+    "plural": false,
+    "zh": "不自动删除"
+  },
+  "lng_ttl_period_menu": {
+    "plural": false,
+    "zh": "自毁计时器"
+  },
+  "lng_ttl_period_once": {
+    "plural": false,
+    "zh": "阅后即焚"
+  },
+  "lng_ttl_photo_expired": {
+    "plural": false,
+    "zh": "照片已过期"
+  },
+  "lng_ttl_photo_received": {
+    "plural": false,
+    "zh": "{from} 给您发送了一张阅后即焚照片，请在手机端查看。"
+  },
+  "lng_ttl_photo_sent": {
+    "plural": false,
+    "zh": "您发送了一张阅后即焚照片。"
+  },
+  "lng_ttl_photo_tooltip_in": {
+    "plural": false,
+    "zh": "此照片仅可查看一次。"
+  },
+  "lng_ttl_photo_tooltip_out": {
+    "plural": false,
+    "zh": "此消息将在 **{user}** 查看一次后自动消失。"
+  },
+  "lng_ttl_round_expired": {
+    "plural": false,
+    "zh": "圆形视频已过期"
+  },
+  "lng_ttl_round_sent": {
+    "plural": false,
+    "zh": "您发送了一条阅后即焚圆形视频消息。"
+  },
+  "lng_ttl_round_tooltip_in": {
+    "plural": false,
+    "zh": "此视频消息仅可播放一次。"
+  },
+  "lng_ttl_round_tooltip_out": {
+    "plural": false,
+    "zh": "此消息将在 **{user}** 播放一次后自动消失。"
+  },
+  "lng_ttl_video_expired": {
+    "plural": false,
+    "zh": "视频已过期"
+  },
+  "lng_ttl_video_received": {
+    "plural": false,
+    "zh": "{from} 给您发送了一段阅后即焚视频，请在手机端查看。"
+  },
+  "lng_ttl_video_sent": {
+    "plural": false,
+    "zh": "您发送了一段阅后即焚视频。"
+  },
+  "lng_ttl_video_tooltip_in": {
+    "plural": false,
+    "zh": "此视频仅可查看一次。"
+  },
+  "lng_ttl_video_tooltip_out": {
+    "plural": false,
+    "zh": "此消息将在 **{user}** 查看一次后自动消失。"
+  },
   "lng_ttl_voice_close_in": {
     "plural": false,
     "zh": "删除并关闭"
   },
+  "lng_ttl_voice_expired": {
+    "plural": false,
+    "zh": "语音消息已过期"
+  },
+  "lng_ttl_voice_sent": {
+    "plural": false,
+    "zh": "您发送了一条阅后即焚语音消息。"
+  },
   "lng_ttl_voice_tooltip_in": {
     "plural": false,
     "zh": "此语音消息仅限播放一次。"
+  },
+  "lng_ttl_voice_tooltip_out": {
+    "plural": false,
+    "zh": "此消息将在 **{user}** 播放一次后自动消失。"
   },
   "lng_typing": {
     "plural": false,
@@ -19743,13 +25435,25 @@
     "plural": false,
     "zh": "以下为未读消息"
   },
+  "lng_unsupported_block_text": {
+    "plural": false,
+    "zh": "请更新发电报以查看消息的此部分内容"
+  },
   "lng_unsupported_block_title": {
     "plural": false,
     "zh": "不支持的内容区块"
   },
+  "lng_unsupported_message_text": {
+    "plural": false,
+    "zh": "请更新发电报以查看此消息"
+  },
   "lng_unsupported_message_title": {
     "plural": false,
     "zh": "不支持的消息类型"
+  },
+  "lng_unsupported_message_update": {
+    "plural": false,
+    "zh": "立即更新"
   },
   "lng_update_telegram": {
     "plural": false,
@@ -19763,13 +25467,141 @@
     "plural": false,
     "zh": "确定要停止上传您的文件吗？\n\n如果停止，您需要重新开始上传。"
   },
+  "lng_url_auth_allow_messages": {
+    "plural": false,
+    "zh": "允许 {bot} 向我发送消息"
+  },
+  "lng_url_auth_allow_messages_about": {
+    "plural": false,
+    "zh": "这将允许 {bot} 向您发送消息"
+  },
+  "lng_url_auth_allow_messages_label": {
+    "plural": false,
+    "zh": "允许发送消息"
+  },
+  "lng_url_auth_app_access": {
+    "plural": false,
+    "zh": "此应用将获取您的**姓名**、**用户名**和**头像**。"
+  },
+  "lng_url_auth_device_label": {
+    "plural": false,
+    "zh": "设备"
+  },
   "lng_url_auth_ip_label": {
     "plural": false,
     "zh": "网络位置"
   },
+  "lng_url_auth_login_attempt": {
+    "plural": false,
+    "zh": "此次登录请求来自上方设备。"
+  },
+  "lng_url_auth_login_button": {
+    "plural": false,
+    "zh": "登录"
+  },
+  "lng_url_auth_login_option": {
+    "plural": false,
+    "zh": "以 {user} 身份登录 {domain}"
+  },
+  "lng_url_auth_login_title": {
+    "plural": false,
+    "zh": "登录 {domain}"
+  },
+  "lng_url_auth_match_code_title": {
+    "plural": false,
+    "zh": "点击另一台设备上显示的表情符号"
+  },
+  "lng_url_auth_open_confirm": {
+    "plural": false,
+    "zh": "确定要打开 {link} 吗？"
+  },
+  "lng_url_auth_phone_sure_deny": {
+    "plural": false,
+    "zh": "拒绝"
+  },
+  "lng_url_auth_phone_sure_text": {
+    "plural": false,
+    "zh": "{domain} 请求获取您的手机号码 **{phone}**。\n\n是否允许访问？"
+  },
   "lng_url_auth_phone_sure_title": {
     "plural": false,
     "zh": "手机号码"
+  },
+  "lng_url_auth_phone_toast_bad": {
+    "plural": false,
+    "zh": "请重新尝试登录 {domain}。"
+  },
+  "lng_url_auth_phone_toast_bad_expired": {
+    "plural": false,
+    "zh": "此链接已过期。"
+  },
+  "lng_url_auth_phone_toast_bad_title": {
+    "plural": false,
+    "zh": "登录失败"
+  },
+  "lng_url_auth_phone_toast_good": {
+    "plural": false,
+    "zh": "您已成功登录 {domain}。"
+  },
+  "lng_url_auth_phone_toast_good_no_phone": {
+    "plural": false,
+    "zh": "您已成功登录 {domain}，但未授权访问您的手机号码。"
+  },
+  "lng_url_auth_phone_toast_good_title": {
+    "plural": false,
+    "zh": "登录成功"
+  },
+  "lng_url_auth_site_access": {
+    "plural": false,
+    "zh": "此网站将获取您的**姓名**、**用户名**和**头像**。"
+  },
+  "lng_url_auth_unverified_app": {
+    "plural": false,
+    "zh": "未认证应用"
+  },
+  "lng_user_action_choose_sticker": {
+    "plural": false,
+    "zh": "{user} 正在选择贴纸"
+  },
+  "lng_user_action_record_audio": {
+    "plural": false,
+    "zh": "{user} 正在录制语音消息"
+  },
+  "lng_user_action_record_round": {
+    "plural": false,
+    "zh": "{user} 正在录制视频消息"
+  },
+  "lng_user_action_record_video": {
+    "plural": false,
+    "zh": "{user} 正在录制视频"
+  },
+  "lng_user_action_upload_audio": {
+    "plural": false,
+    "zh": "{user} 正在发送语音消息"
+  },
+  "lng_user_action_upload_file": {
+    "plural": false,
+    "zh": "{user} 正在发送文件"
+  },
+  "lng_user_action_upload_photo": {
+    "plural": false,
+    "zh": "{user} 正在发送照片"
+  },
+  "lng_user_action_upload_round": {
+    "plural": false,
+    "zh": "{user} 正在发送视频消息"
+  },
+  "lng_user_action_upload_video": {
+    "plural": false,
+    "zh": "{user} 正在发送视频"
+  },
+  "lng_user_action_watching_animations": {
+    "plural": false,
+    "zh": "正在观看 {emoji}"
+  },
+  "lng_user_playing_game": {
+    "plural": false,
+    "zh": "{user} 正在玩游戏"
   },
   "lng_user_typing": {
     "plural": false,
@@ -19883,6 +25715,18 @@
     "plural": false,
     "zh": "用户名排序"
   },
+  "lng_userpic_builder_color_subtitle": {
+    "plural": false,
+    "zh": "选择背景"
+  },
+  "lng_userpic_builder_emoji_subtitle": {
+    "plural": false,
+    "zh": "选择贴纸或表情"
+  },
+  "lng_users_playing_game": {
+    "plural": false,
+    "zh": "{user} 和 {second_user} 正在玩游戏"
+  },
   "lng_users_typing": {
     "plural": false,
     "zh": "{user} 和 {second_user} 正在输入"
@@ -19891,9 +25735,49 @@
     "plural": false,
     "zh": "验证码通知"
   },
+  "lng_verification_codes_about": {
+    "plural": false,
+    "zh": "网站、商店等第三方服务可通过发电报向您的手机号发送验证码，替代传统短信。此类验证码将显示在此聊天中。\n\n如果您未主动请求验证码，请不必担心，很可能是他人输错了手机号码。"
+  },
   "lng_via_link_cant": {
     "plural": false,
     "zh": "无法创建链接"
+  },
+  "lng_via_link_cant_many": {
+    "plural": true,
+    "zh": "**{count} 位用户**只能通过链接邀请，但您没有分享此群组邀请链接的权限。"
+  },
+  "lng_via_link_cant_one": {
+    "plural": false,
+    "zh": "**{user}** 只能通过链接邀请，但您没有分享此群组邀请链接的权限。"
+  },
+  "lng_via_link_channel_many": {
+    "plural": true,
+    "zh": "**{count} 位用户**设置了禁止被直接拉入频道。\n您可以改为向其发送邀请链接。"
+  },
+  "lng_via_link_channel_one": {
+    "plural": false,
+    "zh": "**{user}** 设置了禁止被直接拉入频道。\n您可以改为向其发送邀请链接。"
+  },
+  "lng_via_link_group_many": {
+    "plural": true,
+    "zh": "**{count} 位用户**设置了禁止被直接拉入群组。\n您可以改为向其发送邀请链接。"
+  },
+  "lng_via_link_group_one": {
+    "plural": false,
+    "zh": "**{user}** 设置了禁止被直接拉入群组。\n您可以改为向其发送邀请链接。"
+  },
+  "lng_via_link_send": {
+    "plural": false,
+    "zh": "发送邀请链接"
+  },
+  "lng_via_link_shared_many": {
+    "plural": true,
+    "zh": "已向 **{count} 位用户**分享链接。"
+  },
+  "lng_via_link_shared_one": {
+    "plural": false,
+    "zh": "已向 **{user}** 分享链接。"
   },
   "lng_video_editor_gif_too_large": {
     "plural": false,
@@ -20023,6 +25907,10 @@
     "plural": false,
     "zh": "观看直播"
   },
+  "lng_views_tooltip": {
+    "plural": true,
+    "zh": "浏览量：{count}"
+  },
   "lng_voice_speed_fast": {
     "plural": false,
     "zh": "快速"
@@ -20091,6 +25979,34 @@
     "plural": false,
     "zh": "全部删除"
   },
+  "lng_welcome_messages_delete_all_sure": {
+    "plural": false,
+    "zh": "确定要删除所有欢迎消息吗？"
+  },
+  "lng_welcome_messages_empty_about": {
+    "plural": false,
+    "zh": "在新成员加入时自动发送欢迎消息。"
+  },
+  "lng_welcome_messages_empty_title": {
+    "plural": false,
+    "zh": "创建欢迎消息"
+  },
+  "lng_welcome_messages_placeholder": {
+    "plural": false,
+    "zh": "添加欢迎消息"
+  },
+  "lng_welcome_messages_preview_about": {
+    "plural": false,
+    "zh": "新成员加入时将看到此消息"
+  },
+  "lng_welcome_messages_title": {
+    "plural": false,
+    "zh": "欢迎消息"
+  },
+  "lng_will_be_notified": {
+    "plural": false,
+    "zh": "发布后订阅者将收到通知。"
+  },
   "lng_willbe_history": {
     "plural": false,
     "zh": "选择一个聊天开始发送消息"
@@ -20107,6 +26023,10 @@
     "plural": false,
     "zh": "撤销"
   },
+  "lng_wont_be_notified": {
+    "plural": false,
+    "zh": "发布后订阅者将收到静音通知。"
+  },
   "lng_years": {
     "plural": true,
     "zh": "{count} 年"
@@ -20118,5 +26038,9 @@
   "lng_years_tiny": {
     "plural": true,
     "zh": "{count}年"
+  },
+  "lng_you_joined_group": {
+    "plural": false,
+    "zh": "您已加入此群组"
   }
 }

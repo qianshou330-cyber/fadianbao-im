@@ -457,18 +457,13 @@ func (g *Gateway) mapServiceAuditMessage(ctx context.Context, audit *models.Audi
 	if msgID <= 0 {
 		msgID = g.idMap.MsgID(audit.MessageID)
 	}
-	fromID := g.idMap.UserID(ctx, g.store, audit.FromUID)
-	if audit.FromUID != "" {
-		if u, err := g.store.GetUserByUID(ctx, audit.FromUID); err == nil && u != nil {
-			users = append(users, g.mapUser(ctx, u, viewerUID, u.UID == viewerUID))
-		}
-	}
-
 	var peerID tg.PeerClass
+	var grpObj *models.Group
 	if audit.ChannelType == models.ChannelTypeGroup {
 		chID := g.idMap.GroupID(ctx, g.store, audit.ChannelID)
 		peerID = &tg.PeerChannel{ChannelID: chID}
 		if grp, err := g.store.GetGroup(ctx, audit.ChannelID); err == nil && grp != nil {
+			grpObj = grp
 			chats = append(chats, g.mapChannel(ctx, grp, viewerUID))
 		}
 	} else {
@@ -484,13 +479,26 @@ func (g *Gateway) mapServiceAuditMessage(ctx context.Context, audit *models.Audi
 		}
 	}
 
+	isBroadcast := grpObj != nil && grpObj.Kind == models.GroupKindChannel
+	var fromID int64
+	if !isBroadcast {
+		fromID = g.idMap.UserID(ctx, g.store, audit.FromUID)
+		if audit.FromUID != "" {
+			if u, err := g.store.GetUserByUID(ctx, audit.FromUID); err == nil && u != nil {
+				users = append(users, g.mapUser(ctx, u, viewerUID, u.UID == viewerUID))
+			}
+		}
+	}
+
 	actionName, _ := payload["service_action"].(string)
 	var action tg.MessageActionClass
 	switch strings.TrimSpace(actionName) {
 	case "channel_create":
 		title, _ := payload["title"].(string)
 		if strings.TrimSpace(title) == "" {
-			if audit.ChannelType == models.ChannelTypeGroup {
+			if grpObj != nil {
+				title = grpObj.Name
+			} else if audit.ChannelType == models.ChannelTypeGroup {
 				if grp, err := g.store.GetGroup(ctx, audit.ChannelID); err == nil && grp != nil {
 					title = grp.Name
 				}
@@ -561,11 +569,12 @@ func (g *Gateway) mapServiceAuditMessage(ctx context.Context, audit *models.Audi
 	svc := &tg.MessageService{
 		ID:     msgID,
 		Out:    viewerUID != "" && audit.FromUID == viewerUID,
+		Post:   isBroadcast,
 		PeerID: peerID,
 		Date:   int(audit.CreatedAt.Unix()),
 		Action: action,
 	}
-	if fromID > 0 {
+	if !isBroadcast && fromID > 0 {
 		svc.SetFromID(&tg.PeerUser{UserID: fromID})
 	}
 	if replyTGID := int(asFloat(payload["reply_to_msg_id"])); replyTGID > 0 {
@@ -698,20 +707,28 @@ func (g *Gateway) finalizeGroupCreation(
 				if audit, aErr := g.store.GetAuditMessage(ctx, prev.SvcMsgID); aErr == nil && audit != nil {
 					svcMsg, _, _ = g.mapAuditMessageClass(ctx, audit, me.UID)
 				}
+				isBroadcast := grp.Kind == models.GroupKindChannel
 				if svcMsg == nil {
 					ch := g.mapChannel(ctx, grp, me.UID)
-					meTG := g.mapUser(ctx, me, me.UID, true)
 					ms := &tg.MessageService{
 						ID:     prev.TGMsgID,
 						Out:    true,
+						Post:   isBroadcast,
 						PeerID: &tg.PeerChannel{ChannelID: ch.ID},
 						Date:   int(grp.CreatedAt.Unix()),
 						Action: &tg.MessageActionChannelCreate{Title: grp.Name},
 					}
-					ms.SetFromID(&tg.PeerUser{UserID: meTG.ID})
+					if !isBroadcast {
+						meTG := g.mapUser(ctx, me, me.UID, true)
+						ms.SetFromID(&tg.PeerUser{UserID: meTG.ID})
+					}
 					svcMsg = ms
 				}
-				return grp, svcMsg, prev.ChannelPts, g.mapUsersListForViewer(ctx, cleanMembers, me.UID), nil
+				var respUsers []tg.UserClass
+				if !isBroadcast {
+					respUsers = g.mapUsersListForViewer(ctx, cleanMembers, me.UID)
+				}
+				return grp, svcMsg, prev.ChannelPts, respUsers, nil
 			}
 			g.groupCreateDedupMu.Lock()
 		}
@@ -810,6 +827,7 @@ func (g *Gateway) finalizeGroupCreation(
 		}
 	}
 
+	isBroadcast := grp.Kind == models.GroupKindChannel
 	// Real-time MTProto fanout to invited friends and creator's other devices (rendered per viewerUID!)
 	g.pushUpdatesToUsers(cleanMembers, originSK, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
 		ch := g.mapChannel(sessCtx, grp, viewerUID)
@@ -817,9 +835,11 @@ func (g *Gateway) finalizeGroupCreation(
 		userMap := map[int64]*tg.User{}
 		chatMap := map[int64]*tg.Channel{ch.ID: ch}
 		collectUsersAndChats(userMap, chatMap, svcUsers, nil)
-		for _, uObj := range g.mapUsersListForViewer(sessCtx, cleanMembers, viewerUID) {
-			if u, ok := uObj.(*tg.User); ok && u != nil {
-				userMap[u.ID] = u
+		if !isBroadcast {
+			for _, uObj := range g.mapUsersListForViewer(sessCtx, cleanMembers, viewerUID) {
+				if u, ok := uObj.(*tg.User); ok && u != nil {
+					userMap[u.ID] = u
+				}
 			}
 		}
 		return &tg.Updates{
@@ -839,7 +859,11 @@ func (g *Gateway) finalizeGroupCreation(
 	})
 
 	creatorSvcMsg, _, _ := g.mapAuditMessageClass(ctx, audit, me.UID)
-	return grp, creatorSvcMsg, chPts, g.mapUsersListForViewer(ctx, cleanMembers, me.UID), nil
+	var respUsers []tg.UserClass
+	if !isBroadcast {
+		respUsers = g.mapUsersListForViewer(ctx, cleanMembers, me.UID)
+	}
+	return grp, creatorSvcMsg, chPts, respUsers, nil
 }
 
 func (g *Gateway) mapUsersListForViewer(ctx context.Context, uids []string, viewerUID string) []tg.UserClass {

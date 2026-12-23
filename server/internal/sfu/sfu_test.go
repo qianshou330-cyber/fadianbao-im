@@ -270,8 +270,12 @@ func TestTelegramSDPTranslationRoundTrip(t *testing.T) {
 		for _, want := range []string{
 			"a=group:BUNDLE 0 1",
 			"m=video ",
-			"a=rtpmap:96 VP8/90000",
-			"a=rtpmap:102 H264/90000",
+			"a=rtpmap:100 VP8/90000",
+			"a=fmtp:101 apt=100",
+			"a=rtpmap:102 VP9/90000",
+			"a=fmtp:103 apt=102",
+			"a=rtpmap:104 H264/90000",
+			"a=fmtp:105 apt=104",
 			"a=ssrc-group:SIM 55101 55102",
 			"a=ssrc-group:FID 55101 55201",
 		} {
@@ -281,9 +285,10 @@ func TestTelegramSDPTranslationRoundTrip(t *testing.T) {
 		}
 
 		resp, err := eng.JoinTelegramPeer(context.Background(), "tg-roundtrip", JoinTelegramPeerRequest{
-			PeerID:  "tg-video-1",
-			UserID:  "u-video-1",
-			Payload: payload,
+			PeerID:   "tg-video-1",
+			UserID:   "u-video-1",
+			HasVideo: true,
+			Payload:  payload,
 		})
 		if err != nil {
 			t.Fatalf("JoinTelegramPeer video failed: %v", err)
@@ -291,19 +296,30 @@ func TestTelegramSDPTranslationRoundTrip(t *testing.T) {
 		if resp.Response.Audio == nil || resp.Response.Video == nil {
 			t.Fatalf("expected both audio and video descriptions in response: %+v", resp.Response)
 		}
-		var sawVP8, sawH264, sawRTX bool
+		if resp.Response.Video.Endpoint != "v_tg-video-1" {
+			t.Fatalf("expected video.endpoint=v_tg-video-1, got %q", resp.Response.Video.Endpoint)
+		}
+		var sawVP8, sawVP9, sawH264, sawRTX bool
 		for _, pt := range resp.Response.Video.PayloadTypes {
 			switch strings.ToUpper(pt.Name) {
 			case "VP8":
-				sawVP8 = true
+				if pt.ID == 100 {
+					sawVP8 = true
+				}
+			case "VP9":
+				if pt.ID == 102 {
+					sawVP9 = true
+				}
 			case "H264":
-				sawH264 = true
+				if pt.ID == 104 {
+					sawH264 = true
+				}
 			case "RTX":
 				sawRTX = true
 			}
 		}
-		if !sawVP8 || !sawH264 || !sawRTX {
-			t.Fatalf("expected VP8, H264, RTX in video payload-types: %+v", resp.Response.Video.PayloadTypes)
+		if !sawVP8 || !sawVP9 || !sawH264 || !sawRTX {
+			t.Fatalf("expected pinned VP8(100), VP9(102), H264(104), RTX in video payload-types: %+v", resp.Response.Video.PayloadTypes)
 		}
 		if !resp.Participant.HasVideo || len(resp.Participant.VideoSSRCs) < 3 {
 			t.Fatalf("expected HasVideo=true and video SSRCs populated: %+v", resp.Participant)
@@ -525,6 +541,7 @@ func TestCrossModeTelegramAndWebSDPSameRoomAndPresentation(t *testing.T) {
 	tgJoin, err := eng.JoinTelegramPeer(context.Background(), roomID, JoinTelegramPeerRequest{
 		PeerID:     "tg-android-1",
 		UserID:     "u-1001",
+		HasVideo:   true,
 		ParamsJSON: string(tgRaw),
 	})
 	if err != nil {
@@ -737,8 +754,9 @@ func TestRoomQuotaEnforcement30VoiceAnd9Video(t *testing.T) {
 		// 7 camera video peers + 2 audio peers who start presentation = 9 active video/presentation streams.
 		for i := 1; i <= 7; i++ {
 			_, err := eng.JoinTelegramPeer(context.Background(), roomID, JoinTelegramPeerRequest{
-				PeerID:  fmt.Sprintf("cam-peer-%d", i),
-				Payload: sampleTGPayload(fmt.Sprintf("vc%02d", i), "video_quota_password_24ch", uint32(2000+i*10), true),
+				PeerID:   fmt.Sprintf("cam-peer-%d", i),
+				HasVideo: true,
+				Payload:  sampleTGPayload(fmt.Sprintf("vc%02d", i), "video_quota_password_24ch", uint32(2000+i*10), true),
 			})
 			if err != nil {
 				t.Fatalf("cam peer %d/7 failed: %v", i, err)
@@ -763,8 +781,9 @@ func TestRoomQuotaEnforcement30VoiceAnd9Video(t *testing.T) {
 
 		// 10th video publisher MUST fail with VIDEO_LIMIT_EXCEEDED (429).
 		_, err := eng.JoinTelegramPeer(context.Background(), roomID, JoinTelegramPeerRequest{
-			PeerID:  "cam-peer-over",
-			Payload: sampleTGPayload("vco1", "video_quota_password_24ch", 5000, true),
+			PeerID:   "cam-peer-over",
+			HasVideo: true,
+			Payload:  sampleTGPayload("vco1", "video_quota_password_24ch", 5000, true),
 		})
 		if !errors.Is(err, ErrVideoLimitExceeded) {
 			t.Fatalf("expected ErrVideoLimitExceeded for 10th video publisher, got %v", err)
@@ -859,9 +878,10 @@ func TestHTTPControlServerAndClientE2E(t *testing.T) {
 	}
 
 	tgResp, err := client.JoinTelegramPeer(ctx, roomID, JoinTelegramPeerRequest{
-		PeerID:  "http-tg-1",
-		UserID:  "u1",
-		Payload: sampleTGPayload("htg1", "http_e2e_tg_password_24ch", 91001, true),
+		PeerID:   "http-tg-1",
+		UserID:   "u1",
+		HasVideo: true,
+		Payload:  sampleTGPayload("htg1", "http_e2e_tg_password_24ch", 91001, true),
 	})
 	if err != nil {
 		t.Fatalf("client.JoinTelegramPeer failed: %v", err)
@@ -872,8 +892,9 @@ func TestHTTPControlServerAndClientE2E(t *testing.T) {
 
 	// 2nd video peer should return HTTP 429 VIDEO_LIMIT_EXCEEDED through sfu.Client!
 	if _, err := client.JoinTelegramPeer(ctx, roomID, JoinTelegramPeerRequest{
-		PeerID:  "http-tg-video-over",
-		Payload: sampleTGPayload("htg2", "http_e2e_tg_password_24ch", 91002, true),
+		PeerID:   "http-tg-video-over",
+		HasVideo: true,
+		Payload:  sampleTGPayload("htg2", "http_e2e_tg_password_24ch", 91002, true),
 	}); !errors.Is(err, ErrVideoLimitExceeded) {
 		t.Fatalf("expected ErrVideoLimitExceeded over HTTP, got %v", err)
 	}
@@ -1199,7 +1220,7 @@ func TestLiveVideoRTPForwardingAndRTCPPLI(t *testing.T) {
 					Header: rtp.Header{
 						Version:        2,
 						Marker:         true,
-						PayloadType:    96,
+						PayloadType:    100,
 						SequenceNumber: seq,
 						Timestamp:      ts,
 						SSRC:           0x87654321,

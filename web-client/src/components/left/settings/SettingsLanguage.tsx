@@ -9,6 +9,7 @@ import { SettingsScreens } from '../../../types';
 
 import { selectIsCurrentUserPremium } from '../../../global/selectors';
 import { selectSharedSettings } from '../../../global/selectors/sharedState';
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { IS_TRANSLATION_SUPPORTED } from '../../../util/browser/windowEnvironment';
 import { getTranslationFn } from '../../../util/localization';
 
@@ -58,6 +59,8 @@ const SettingsLanguage = ({
   } = getActions();
 
   const lang = useLang();
+  const { isAllowed } = useFdbFeatureFlags();
+  const isTranslateAllowed = IS_TRANSLATION_SUPPORTED && isAllowed('allow_message_translate');
 
   const [selectedLanguage, setSelectedLanguage] = useState<string>(language);
   const [isLoading, markIsLoading, unmarkIsLoading] = useFlag();
@@ -119,7 +122,7 @@ const SettingsLanguage = ({
   });
 
   const doNotTranslateText = useMemo(() => {
-    if (!IS_TRANSLATION_SUPPORTED || !doNotTranslate.length) {
+    if (!isTranslateAllowed || !doNotTranslate.length) {
       return undefined;
     }
 
@@ -129,7 +132,7 @@ const SettingsLanguage = ({
     }
 
     return lang('Languages', { count: doNotTranslate.length }, { pluralValue: doNotTranslate.length });
-  }, [doNotTranslate, lang]);
+  }, [doNotTranslate, isTranslateAllowed, lang]);
 
   const handleDoNotSelectOpen = useLastCallback(() => {
     openSettingsScreen({ screen: SettingsScreens.DoNotTranslate });
@@ -142,7 +145,7 @@ const SettingsLanguage = ({
 
   return (
     <div className="settings-content settings-language custom-scroll">
-      {IS_TRANSLATION_SUPPORTED && (
+      {isTranslateAllowed && (
         <>
           <Island>
             <Checkbox

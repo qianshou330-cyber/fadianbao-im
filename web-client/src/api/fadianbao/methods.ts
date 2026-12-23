@@ -4,9 +4,12 @@ import type {
   ApiAvailableReaction,
   ApiChat,
   ApiChatFolder,
+  ApiChatTheme,
+  ApiCommentsInfo,
   ApiDocument,
   ApiMessage,
   ApiOnProgress,
+  ApiPeerNotifySettings,
   ApiSticker,
   ApiUser,
   ApiUserStatus,
@@ -68,6 +71,7 @@ import {
   buildVersionedAvatarId,
   bytesToBase64,
   decodeBase64OrBytes,
+  directStreamUrlRegistry,
   getCachedLinkPreviewForUrl,
   isoToUnixSec,
   isVideoAvatarUrl,
@@ -128,6 +132,9 @@ import {
   findBuiltinStickerSet,
   getAllStickers,
   getAllStickerSets,
+  getBuiltinAnimatedEmojiEffectsSet,
+  getBuiltinAnimatedEmojiSet,
+  getBuiltinDiceStickerSet,
   getCustomEmojiSetsHash,
   getCustomEmojiStickerSets,
   getRegularStickerSets,
@@ -140,13 +147,14 @@ import { webrtcCallManager } from './webrtcCall';
 import { EN_LANGUAGE, ZH_HANS_LANGUAGE, ZH_HANS_STRINGS } from './zhHansPack';
 
 const AVAILABLE_REACTION_EMOJIS = ['👍', '❤️', '🔥', '🎉', '😂', '😮', '😢', '🙏', '👏', '🤝', '⭐', '💎'];
-const REACTION_TGS_BY_EMOJI: Record<string, { iconDocId: string; aroundDocId?: string; title: string }> = {
+export const REACTION_TGS_BY_EMOJI: Record<string, { iconDocId: string; aroundDocId?: string; title: string }> = {
   '👍': { iconDocId: '900611', aroundDocId: '900104', title: '赞' },
   '❤️': { iconDocId: '900601', aroundDocId: '900104', title: '红心' },
   '❤': { iconDocId: '900601', aroundDocId: '900104', title: '红心' },
   '🔥': { iconDocId: '900708', aroundDocId: '900314', title: '火热' },
   '🎉': { iconDocId: '900714', aroundDocId: '900316', title: '庆祝' },
   '😂': { iconDocId: '900501', aroundDocId: '900316', title: '大笑' },
+  '😮': { iconDocId: '900527', aroundDocId: '900313', title: '惊讶' },
   '😢': { iconDocId: '900525', aroundDocId: '900104', title: '难过' },
   '🙏': { iconDocId: '900615', aroundDocId: '900311', title: '感谢' },
   '👏': { iconDocId: '900613', aroundDocId: '900316', title: '鼓掌' },
@@ -299,8 +307,8 @@ function deserializeFolderFilters(rawJson?: string, fallback?: StoredFolderFilte
   };
 }
 
-const DEFAULT_VOICE_WAVEFORM = [4, 12, 22, 16, 28, 19, 10, 24, 30, 18, 14, 22, 26, 15, 9, 18, 25, 19, 12, 8];
 const SEND_FAILED_TOAST = '发送失败，请点击消息旁重试';
+const miniAppWriteAccessByBotId = new Map<string, boolean>();
 const folderTgToGoId = new Map<number, string>();
 const dialogsCursorByFolder = new Map<string, string>();
 const avatarPhotoAliasToDbId = new Map<string, string>();
@@ -434,7 +442,14 @@ function buildDefaultAppConfig() {
     arePasskeysAvailable: false,
     passkeysMaxCount: 0,
     diceEmojies: fdbFeatureFlags.isAllowed('allow_dice_games') ? ['🎲', '🎯', '🏀', '⚽', '🎳', '🎰'] : [],
-    diceEmojiesSuccess: {},
+    diceEmojiesSuccess: {
+      '🎲': { value: 6, frameStart: 20 },
+      '🎯': { value: 6, frameStart: 62 },
+      '🏀': { value: 5, frameStart: 110 },
+      '⚽': { value: 5, frameStart: 110 },
+      '🎳': { value: 6, frameStart: 110 },
+      '🎰': { value: 64, frameStart: 110 },
+    },
     limits: {
       uploadMaxFileparts: [1000, 1000],
       stickersFaved: [50, 50],
@@ -620,9 +635,9 @@ function buildAndEmitLocalMessage(p: any): ApiMessage | undefined {
         voice: {
           ...rawAttachment.voice,
           duration: Math.max(1, Math.round(Number(rawAttachment.voice.duration || 1))),
-          waveform: Array.isArray(rawAttachment.voice.waveform) && rawAttachment.voice.waveform.length > 0
-            ? rawAttachment.voice.waveform
-            : DEFAULT_VOICE_WAVEFORM,
+          ...(Array.isArray(rawAttachment.voice.waveform) && rawAttachment.voice.waveform.length > 0
+            ? { waveform: rawAttachment.voice.waveform }
+            : {}),
         },
       }
       : rawAttachment;
@@ -636,6 +651,8 @@ function buildAndEmitLocalMessage(p: any): ApiMessage | undefined {
     ...(p?.gif ? { video: p.gif } : {}),
     ...(p?.audio ? { audio: p.audio } : {}),
     ...(p?.contact ? { contact: p.contact } : {}),
+    ...(p?.location ? { location: p.location } : {}),
+    ...(p?.dice ? { dice: { mediaType: 'dice' as const, emoticon: String(p.dice).trim(), value: -1 } } : {}),
   };
 
   const rawLocalQuoteText = typeof p?.replyInfo?.quoteText?.text === 'string'
@@ -863,15 +880,243 @@ export async function dispatchFdbMethod(
       if (!fdbFeatureFlags.isAllowed('allow_chat_themes')) {
         return { chatThemes: [] };
       }
-      return {
-        chatThemes: [
-          { emoticon: '🌊', lightSettings: { accentColor: 0x2AABEE }, darkSettings: { accentColor: 0x38BDF8 } },
-          { emoticon: '🌲', lightSettings: { accentColor: 0x16A34A }, darkSettings: { accentColor: 0x4ADE80 } },
-          { emoticon: '🌅', lightSettings: { accentColor: 0xEA580C }, darkSettings: { accentColor: 0xFB923C } },
-          { emoticon: '🌌', lightSettings: { accentColor: 0x7C3AED }, darkSettings: { accentColor: 0xA78BFA } },
-          { emoticon: '🌸', lightSettings: { accentColor: 0xDB2777 }, darkSettings: { accentColor: 0xF472B6 } },
-        ],
-      };
+      const chatThemes: ApiChatTheme[] = [
+        {
+          emoticon: '🌊',
+          settings: [
+            {
+              baseTheme: 'classic',
+              accentColor: '#2AABEE',
+              outgoingColors: ['#2AABEE', '#1E88E5'],
+              wallpaper: {
+                slug: 'fdb_theme_ocean_light',
+                isDark: false,
+                settings: {
+                  backgroundColor: 0xD4E8FF,
+                  secondBackgroundColor: 0x8EC5F6,
+                  thirdBackgroundColor: 0xC4E1FF,
+                  fourthBackgroundColor: 0x6AAAE8,
+                  rotation: 45,
+                  emoticon: '🌊',
+                },
+              },
+            },
+            {
+              baseTheme: 'night',
+              accentColor: '#38BDF8',
+              outgoingColors: ['#0284C7', '#0369A1'],
+              wallpaper: {
+                slug: 'fdb_theme_ocean_dark',
+                isDark: true,
+                settings: {
+                  backgroundColor: 0x0B1E33,
+                  secondBackgroundColor: 0x102E4A,
+                  thirdBackgroundColor: 0x0D243C,
+                  fourthBackgroundColor: 0x163B5C,
+                  rotation: 45,
+                  emoticon: '🌊',
+                },
+              },
+            },
+          ],
+        },
+        {
+          emoticon: '🌲',
+          settings: [
+            {
+              baseTheme: 'classic',
+              accentColor: '#16A34A',
+              outgoingColors: ['#22C55E', '#15803D'],
+              wallpaper: {
+                slug: 'fdb_theme_forest_light',
+                isDark: false,
+                settings: {
+                  backgroundColor: 0xDCFCE7,
+                  secondBackgroundColor: 0x86EFAC,
+                  thirdBackgroundColor: 0xD1FAE5,
+                  fourthBackgroundColor: 0x6EE7B7,
+                  rotation: 135,
+                  emoticon: '🌲',
+                },
+              },
+            },
+            {
+              baseTheme: 'night',
+              accentColor: '#4ADE80',
+              outgoingColors: ['#15803D', '#166534'],
+              wallpaper: {
+                slug: 'fdb_theme_forest_dark',
+                isDark: true,
+                settings: {
+                  backgroundColor: 0x0A1F16,
+                  secondBackgroundColor: 0x123324,
+                  thirdBackgroundColor: 0x0D291C,
+                  fourthBackgroundColor: 0x18422F,
+                  rotation: 135,
+                  emoticon: '🌲',
+                },
+              },
+            },
+          ],
+        },
+        {
+          emoticon: '🌅',
+          settings: [
+            {
+              baseTheme: 'classic',
+              accentColor: '#EA580C',
+              outgoingColors: ['#F97316', '#EA580C'],
+              wallpaper: {
+                slug: 'fdb_theme_sunset_light',
+                isDark: false,
+                settings: {
+                  backgroundColor: 0xFFEDD5,
+                  secondBackgroundColor: 0xFDBA74,
+                  thirdBackgroundColor: 0xFEE2E2,
+                  fourthBackgroundColor: 0xFDA4AF,
+                  rotation: 45,
+                  emoticon: '🌅',
+                },
+              },
+            },
+            {
+              baseTheme: 'night',
+              accentColor: '#FB923C',
+              outgoingColors: ['#C2410C', '#9A3412'],
+              wallpaper: {
+                slug: 'fdb_theme_sunset_dark',
+                isDark: true,
+                settings: {
+                  backgroundColor: 0x26140D,
+                  secondBackgroundColor: 0x3D1E13,
+                  thirdBackgroundColor: 0x2E1614,
+                  fourthBackgroundColor: 0x4A2318,
+                  rotation: 45,
+                  emoticon: '🌅',
+                },
+              },
+            },
+          ],
+        },
+        {
+          emoticon: '🌌',
+          settings: [
+            {
+              baseTheme: 'classic',
+              accentColor: '#7C3AED',
+              outgoingColors: ['#8B5CF6', '#6D28D9'],
+              wallpaper: {
+                slug: 'fdb_theme_galaxy_light',
+                isDark: false,
+                settings: {
+                  backgroundColor: 0xEDE9FE,
+                  secondBackgroundColor: 0xC4B5FD,
+                  thirdBackgroundColor: 0xE0E7FF,
+                  fourthBackgroundColor: 0xA5B4FC,
+                  rotation: 225,
+                  emoticon: '🌌',
+                },
+              },
+            },
+            {
+              baseTheme: 'night',
+              accentColor: '#A78BFA',
+              outgoingColors: ['#6D28D9', '#5B21B6'],
+              wallpaper: {
+                slug: 'fdb_theme_galaxy_dark',
+                isDark: true,
+                settings: {
+                  backgroundColor: 0x16102B,
+                  secondBackgroundColor: 0x261B47,
+                  thirdBackgroundColor: 0x1D1438,
+                  fourthBackgroundColor: 0x31235C,
+                  rotation: 225,
+                  emoticon: '🌌',
+                },
+              },
+            },
+          ],
+        },
+        {
+          emoticon: '🌸',
+          settings: [
+            {
+              baseTheme: 'classic',
+              accentColor: '#DB2777',
+              outgoingColors: ['#EC4899', '#DB2777'],
+              wallpaper: {
+                slug: 'fdb_theme_sakura_light',
+                isDark: false,
+                settings: {
+                  backgroundColor: 0xFCE7F3,
+                  secondBackgroundColor: 0xF9A8D4,
+                  thirdBackgroundColor: 0xFDF2F8,
+                  fourthBackgroundColor: 0xFBCFE8,
+                  rotation: 90,
+                  emoticon: '🌸',
+                },
+              },
+            },
+            {
+              baseTheme: 'night',
+              accentColor: '#F472B6',
+              outgoingColors: ['#BE185D', '#9D174D'],
+              wallpaper: {
+                slug: 'fdb_theme_sakura_dark',
+                isDark: true,
+                settings: {
+                  backgroundColor: 0x29111E,
+                  secondBackgroundColor: 0x421A30,
+                  thirdBackgroundColor: 0x331425,
+                  fourthBackgroundColor: 0x52213B,
+                  rotation: 90,
+                  emoticon: '🌸',
+                },
+              },
+            },
+          ],
+        },
+        {
+          emoticon: '🔥',
+          settings: [
+            {
+              baseTheme: 'classic',
+              accentColor: '#DC2626',
+              outgoingColors: ['#EF4444', '#DC2626'],
+              wallpaper: {
+                slug: 'fdb_theme_flame_light',
+                isDark: false,
+                settings: {
+                  backgroundColor: 0xFEE2E2,
+                  secondBackgroundColor: 0xFCA5A5,
+                  thirdBackgroundColor: 0xFFEDD5,
+                  fourthBackgroundColor: 0xFDBA74,
+                  rotation: 315,
+                  emoticon: '🔥',
+                },
+              },
+            },
+            {
+              baseTheme: 'night',
+              accentColor: '#F87171',
+              outgoingColors: ['#B91C1C', '#991B1B'],
+              wallpaper: {
+                slug: 'fdb_theme_flame_dark',
+                isDark: true,
+                settings: {
+                  backgroundColor: 0x2A0F0F,
+                  secondBackgroundColor: 0x451717,
+                  thirdBackgroundColor: 0x361311,
+                  fourthBackgroundColor: 0x571E1A,
+                  rotation: 315,
+                  emoticon: '🔥',
+                },
+              },
+            },
+          ],
+        },
+      ];
+      return { chatThemes };
     }
     case 'fetchContentSettings': {
       return { isSensitiveEnabled: false, canChangeSensitive: false };
@@ -998,11 +1243,18 @@ export async function dispatchFdbMethod(
         if (!chat) continue;
 
         if (d.is_archived) chat.folderId = 1;
-        if (d.is_muted) {
-          notifyExceptionById[chat.id] = { chatId: chat.id, isMuted: true };
+        const nowSec = Math.floor(Date.now() / 1000);
+        const muteUntilSec = d.mute_until ? isoToUnixSec(d.mute_until, 0) : 0;
+        const isTimedMuteActive = d.is_muted !== false && muteUntilSec > nowSec;
+        const isIndefiniteMute = Boolean(d.is_muted) && muteUntilSec === 0;
+        if (isTimedMuteActive || isIndefiniteMute) {
+          notifyExceptionById[chat.id] = {
+            mutedUntil: isTimedMuteActive ? muteUntilSec : 2147483647,
+            hasSound: false,
+          } satisfies ApiPeerNotifySettings;
         }
         if (d.ttl_sec) chat.ttlPeriod = d.ttl_sec;
-        if (globalProtect || d.group?.protect_content) chat.isProtected = true;
+        if (globalProtect || d.protect_content || d.group?.protect_content) chat.isProtected = true;
 
         chats.push(chat);
         chatIds.push(chat.id);
@@ -1024,8 +1276,8 @@ export async function dispatchFdbMethod(
         threadReadStatesById[chat.id] = {
           unreadCount: d.unread_count || 0,
           hasUnreadMark: Boolean(d.marked_unread),
-          unreadMentionsCount: 0,
-          unreadReactionsCount: 0,
+          unreadMentionsCount: Number(d.unread_mentions_count || 0),
+          unreadReactionsCount: Number(d.unread_reactions_count || 0),
           ...(lastReadOutboxMessageId ? { lastReadOutboxMessageId } : {}),
           ...(lastReadInboxMessageId ? { lastReadInboxMessageId } : {}),
         };
@@ -1035,27 +1287,29 @@ export async function dispatchFdbMethod(
           threadId: MAIN_THREAD_ID,
           lastMessageId: lastMessageByChatId[chat.id],
         });
-        const draftText = d.draft?.text || d.draft_text || '';
-        const draftReplyRaw = d.draft?.reply_to_msg_id || d.draft_reply_to || '';
-        if (draftText || draftReplyRaw) {
-          let replyInfo: { type: 'message'; replyToMsgId: number } | undefined;
-          if (draftReplyRaw) {
-            const numericReply = Number(draftReplyRaw);
-            const replyToMsgId = Number.isSafeInteger(numericReply) && numericReply > 0
-              ? numericReply
-              : goMsgIdToTgNum(chat.id, draftReplyRaw);
-            if (replyToMsgId > 0) {
-              replyInfo = { type: 'message', replyToMsgId };
+        if (fdbFeatureFlags.isAllowed('allow_cloud_drafts')) {
+          const draftText = d.draft?.text || d.draft_text || '';
+          const draftReplyRaw = d.draft?.reply_to_msg_id || d.draft_reply_to || '';
+          if (draftText || draftReplyRaw) {
+            let replyInfo: { type: 'message'; replyToMsgId: number } | undefined;
+            if (draftReplyRaw) {
+              const numericReply = Number(draftReplyRaw);
+              const replyToMsgId = Number.isSafeInteger(numericReply) && numericReply > 0
+                ? numericReply
+                : goMsgIdToTgNum(chat.id, draftReplyRaw);
+              if (replyToMsgId > 0) {
+                replyInfo = { type: 'message', replyToMsgId };
+              }
             }
+            draftsById[chat.id] = {
+              ...(draftText ? { text: { text: draftText } } : {}),
+              ...(replyInfo ? { replyInfo } : {}),
+              date: isoToUnixSec(
+                d.draft?.updated_at || d.last_message_at || d.last_message?.created_at,
+                Math.floor(Date.now() / 1000),
+              ),
+            };
           }
-          draftsById[chat.id] = {
-            ...(draftText ? { text: { text: draftText } } : {}),
-            ...(replyInfo ? { replyInfo } : {}),
-            date: isoToUnixSec(
-              d.draft?.updated_at || d.last_message_at || d.last_message?.created_at,
-              Math.floor(Date.now() / 1000),
-            ),
-          };
         }
         if (!d.last_message && d.last_message_at && !chat.creationDate) {
           const lastAtSec = isoToUnixSec(d.last_message_at, 0);
@@ -2845,10 +3099,26 @@ export async function dispatchFdbMethod(
 
       let mapped: ApiMessage[] = [];
       const pollIdsToRefresh = new Set<string>();
+      const groupObj = groupId ? fdbClient.groupsById.get(groupId) : undefined;
+      const linkedChatTgId = groupObj?.linked_discussion_group_id
+        ? goGroupIdToTgId(groupObj.linked_discussion_group_id)
+        : undefined;
+      const allowChannelComments = fdbFeatureFlags.isAllowed('allow_channel_comments');
+      const commentsThreadInfos: ApiCommentsInfo[] = [];
+
       for (const m of rawMsgs) {
         if (filterTopicId && m.topic_id !== filterTopicId) continue;
         if (isGeneralTopic && m.topic_id && m.topic_id !== 'general') continue;
-        const apiMsg = mapGoAuditMessageToApiMessage(m, chat.id, meUid, groupId);
+        const apiMsg = mapGoAuditMessageToApiMessage(m, chat.id, meUid, groupId, Boolean(linkedChatTgId));
+        if (allowChannelComments && (Number(m.comment_count || 0) > 0 || Boolean(linkedChatTgId))) {
+          commentsThreadInfos.push({
+            isCommentsInfo: true,
+            chatId: linkedChatTgId || chat.id,
+            originChannelId: chat.id,
+            originMessageId: apiMsg.id,
+            messagesCount: Number(m.comment_count || 0),
+          });
+        }
         if (apiMsg.content.pollId) {
           pollIdsToRefresh.add(apiMsg.content.pollId);
           try {
@@ -2909,6 +3179,12 @@ export async function dispatchFdbMethod(
           ...(shouldUpdateLastMessageId && newestIdInBatch ? { lastMessageId: newestIdInBatch } : {}),
         },
       });
+      if (commentsThreadInfos.length > 0) {
+        fdbClient.emit({
+          '@type': 'updateEntities',
+          threadInfos: commentsThreadInfos,
+        });
+      }
 
       return {
         messages: filtered,
@@ -2981,6 +3257,18 @@ export async function dispatchFdbMethod(
     case 'sendApiMessage': {
       const chat: ApiChat = p?.chat;
       if (!chat?.id) return undefined;
+      if (p?.location && !fdbFeatureFlags.isAllowed('allow_location_share')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用分享位置功能', isSlowMode: false } });
+        return undefined;
+      }
+      if (p?.contact && !fdbFeatureFlags.isAllowed('allow_contact_share')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用分享名片功能', isSlowMode: false } });
+        return undefined;
+      }
+      if (p?.audio && !fdbFeatureFlags.isAllowed('allow_send_file')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止发送文件', isSlowMode: false } });
+        return undefined;
+      }
       const isScheduled = Boolean(p?.scheduledAt);
       const existingLocal: ApiMessage | undefined = p?.localMessage || (args[1]?.id ? args[1] : undefined);
       const localMessageArg: ApiMessage | undefined = existingLocal
@@ -3201,10 +3489,77 @@ export async function dispatchFdbMethod(
           if (!fdbFeatureFlags.isAllowed('allow_dice_games')) {
             throw new Error('管理员已禁用骰子小游戏');
           }
+          const maxDiceValue = diceEmoji === '🎰' ? 64 : (diceEmoji === '🏀' || diceEmoji === '⚽' ? 5 : 6);
+          const diceValue = Math.floor(Math.random() * maxDiceValue) + 1;
           payload.type = 12;
+          payload.dice_emoticon = diceEmoji;
+          payload.dice_value = diceValue;
           payload.emoticon = diceEmoji;
           payload.emoji = diceEmoji;
           payload.text = diceEmoji;
+        } else if (p?.location) {
+          if (!fdbFeatureFlags.isAllowed('allow_location_share')) {
+            throw new Error('管理员已禁用分享位置功能');
+          }
+          const loc = p.location;
+          const lat = Number(loc.geo?.lat ?? loc.lat ?? loc.latitude);
+          const long = Number(loc.geo?.long ?? loc.long ?? loc.lng ?? loc.longitude);
+          if (!Number.isFinite(lat) || !Number.isFinite(long)) {
+            throw new Error('无效的位置坐标');
+          }
+          payload.type = 1;
+          payload.kind = 'location';
+          payload.media_type = 'location';
+          payload.lat = lat;
+          payload.long = long;
+          payload.location = {
+            lat,
+            long,
+            ...(loc.geo?.accuracyRadius ? { accuracy_radius: loc.geo.accuracyRadius } : {}),
+            ...(loc.mediaType === 'venue' ? {
+              title: loc.title || '',
+              address: loc.address || '',
+              provider: loc.provider || '',
+              venue_id: loc.venueId || '',
+              venue_type: loc.venueType || '',
+            } : {}),
+            ...(loc.mediaType === 'geoLive' ? {
+              period: loc.period || 900,
+              ...(loc.heading !== undefined ? { heading: loc.heading } : {}),
+            } : {}),
+          };
+          if (!payload.text) {
+            payload.text = loc.mediaType === 'venue' && loc.title
+              ? `📍 ${loc.title}${loc.address ? ` (${loc.address})` : ''}`
+              : `📍 位置 (${lat.toFixed(5)}, ${long.toFixed(5)})`;
+          }
+        } else if (p?.contact) {
+          if (!fdbFeatureFlags.isAllowed('allow_contact_share')) {
+            throw new Error('管理员已禁用分享名片功能');
+          }
+          const c = p.contact;
+          const firstName = String(c.firstName || c.first_name || '').trim();
+          const lastName = String(c.lastName || c.last_name || '').trim();
+          const phoneNumber = String(c.phoneNumber || c.phone_number || '').trim();
+          const contactUserId = String(c.userId || c.user_id || '0').trim();
+          const contactUid = contactUserId && contactUserId !== '0' ? tgIdToGoUserId(contactUserId) : undefined;
+          payload.type = 1;
+          payload.kind = 'contact';
+          payload.media_type = 'contact';
+          payload.first_name = firstName;
+          payload.last_name = lastName;
+          payload.phone_number = phoneNumber;
+          payload.contact = {
+            first_name: firstName,
+            last_name: lastName,
+            phone_number: phoneNumber,
+            user_id: contactUserId || '0',
+            ...(contactUid ? { user_uid: contactUid } : {}),
+          };
+          if (!payload.text) {
+            const fullName = [firstName, lastName].filter(Boolean).join(' ') || '联系人';
+            payload.text = phoneNumber ? `👤 ${fullName} (${phoneNumber})` : `👤 ${fullName}`;
+          }
         } else if (sticker) {
           if (!fdbFeatureFlags.isAllowed('allow_stickers_and_gif')) {
             throw new Error('管理员已禁止发送贴纸与动图');
@@ -3250,6 +3605,36 @@ export async function dispatchFdbMethod(
           payload.height = Number(directGif.height || meta?.height || 240);
           payload.size_bytes = Number(directGif.size || meta?.size_bytes || 0);
           payload.duration_ms = Math.max(1000, Math.round(Number(directGif.duration || 2) * 1000));
+        } else if (p?.audio) {
+          if (!fdbFeatureFlags.isAllowed('allow_send_file')) {
+            throw new Error('管理员已禁止发送文件');
+          }
+          const audio = p.audio;
+          const audioId = String(audio.id || '');
+          const reg = audioId ? mediaUrlRegistry.get(`document${audioId}`) : undefined;
+          const directUrl = audioId ? directStreamUrlRegistry.get(`document${audioId}`) : undefined;
+          const resolvedUrl = reg?.url || directUrl || String(audio.url || '').trim();
+          if (!resolvedUrl) {
+            throw new Error('音频资源不可用');
+          }
+          payload.type = 3;
+          payload.kind = 'audio';
+          payload.url = resolvedUrl;
+          const mediaIdMatch = resolvedUrl.match(/\/api\/v1\/media\/([^/?#]+)/);
+          if (mediaIdMatch?.[1]) {
+            try {
+              payload.file_id = decodeURIComponent(mediaIdMatch[1]);
+            } catch {
+              payload.file_id = mediaIdMatch[1];
+            }
+          }
+          if (reg?.fallbackUrl) payload.fallback_url = reg.fallbackUrl;
+          payload.mime_type = audio.mimeType || reg?.mimeType || 'audio/mpeg';
+          payload.file_name = audio.fileName || 'audio.mp3';
+          payload.size_bytes = Number(audio.size || 0);
+          payload.duration_ms = Math.round(Number(audio.duration || 0) * 1000);
+          if (audio.title) payload.title = String(audio.title);
+          if (audio.performer) payload.performer = String(audio.performer);
         } else if (attachment) {
           const blobUrl: string = attachment.blobUrl || attachment.compressedBlobUrl;
           let blob: Blob | undefined;
@@ -3450,8 +3835,18 @@ export async function dispatchFdbMethod(
               payload.height = uploaded.height || videoMeta.height || attachment.quick?.height || (isRoundVideo ? 400 : 360);
               payload.duration_ms = Number((uploaded as any).duration_ms || ((videoMeta.duration || attachment.quick?.duration || 5) * 1000));
             } else {
-              // Uncompressed original image OR arbitrary file (1:1 "Send as File" parity!)
+              // Uncompressed original image, audio music file, OR arbitrary file (1:1 "Send as File" parity!)
               payload.type = 3;
+              const isAudioAttachment = rawMime.startsWith('audio/')
+                || /\.(mp3|m4a|flac|wav|aac|opus|ogg)$/i.test(rawName);
+              if (isAudioAttachment) {
+                payload.kind = 'audio';
+                if (attachment.audio?.duration) {
+                  payload.duration_ms = Math.max(1000, Math.round(Number(attachment.audio.duration) * 1000));
+                }
+                if (attachment.audio?.title) payload.title = String(attachment.audio.title);
+                if (attachment.audio?.performer) payload.performer = String(attachment.audio.performer);
+              }
             }
           }
         }
@@ -3796,6 +4191,7 @@ export async function dispatchFdbMethod(
 
     // --- Cloud Drafts & Chat Preferences (Pin / Archive / Mute / Unread) ---
     case 'saveDraft': {
+      if (!fdbFeatureFlags.isAllowed('allow_cloud_drafts')) return false;
       const chat: ApiChat = p?.chat;
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
       if (!peer) return undefined;
@@ -3813,6 +4209,30 @@ export async function dispatchFdbMethod(
         }),
       }).catch(() => undefined);
       return true;
+    }
+
+    case 'clearDraft': {
+      if (!fdbFeatureFlags.isAllowed('allow_cloud_drafts')) return false;
+      const chat: ApiChat = p?.chat;
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      if (!peer) return undefined;
+      await fdbClient.apiFetch('/api/v1/drafts', {
+        method: 'PUT',
+        body: JSON.stringify({
+          channel_id: peer.channelId,
+          channel_type: peer.channelType,
+          text: '',
+          reply_to_msg_id: '',
+        }),
+      }).catch(() => undefined);
+      return true;
+    }
+
+    case 'fetchDrafts':
+    case 'loadAllDrafts': {
+      if (!fdbFeatureFlags.isAllowed('allow_cloud_drafts')) return [];
+      const res = await fdbClient.apiFetch<{ drafts?: any[] }>('/api/v1/drafts').catch(() => ({ drafts: [] }));
+      return res?.drafts || [];
     }
 
     case 'toggleChatPinned': {
@@ -3856,16 +4276,44 @@ export async function dispatchFdbMethod(
     case 'updateChatNotifySettings': {
       const chat: ApiChat = p?.chat;
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
-      const isMuted = Boolean(p?.isSilent || (p?.muteUntil && Number(p.muteUntil) > 0));
+      const settings: Partial<ApiPeerNotifySettings> = p?.settings || {};
+      const rawMutedUntil = settings.mutedUntil ?? p?.mutedUntil ?? p?.muteUntil;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const hasExplicitMuteUntil = typeof rawMutedUntil === 'number' && Number.isFinite(rawMutedUntil);
+      const hasMuteUpdate = hasExplicitMuteUntil || p?.isSilent !== undefined || settings.hasSound !== undefined;
       if (peer) {
-        await fdbClient.apiFetch('/api/v1/channels/prefs', {
-          method: 'PUT',
-          body: JSON.stringify({
-            channel_id: peer.channelId,
-            channel_type: peer.channelType,
-            is_muted: isMuted,
-          }),
-        }).catch(() => undefined);
+        if (hasMuteUpdate) {
+          const isMuted = hasExplicitMuteUntil
+            ? rawMutedUntil > nowSec
+            : Boolean(p?.isSilent || (settings.hasSound === false));
+          const muteUntilPayload = hasExplicitMuteUntil
+            ? (rawMutedUntil > nowSec ? Math.floor(rawMutedUntil) : 0)
+            : (isMuted ? 2147483647 : 0);
+          await fdbClient.apiFetch('/api/v1/channels/prefs', {
+            method: 'PUT',
+            body: JSON.stringify({
+              channel_id: peer.channelId,
+              channel_type: peer.channelType,
+              is_muted: isMuted,
+              mute_until: muteUntilPayload,
+            }),
+          }).catch(() => undefined);
+          fdbClient.emit({
+            '@type': 'updateChatNotifySettings',
+            chatId: chat.id,
+            settings: {
+              ...settings,
+              mutedUntil: isMuted ? muteUntilPayload : 0,
+              hasSound: !isMuted,
+            },
+          });
+        } else {
+          fdbClient.emit({
+            '@type': 'updateChatNotifySettings',
+            chatId: chat.id,
+            settings: { ...settings },
+          });
+        }
       }
       return true;
     }
@@ -3903,29 +4351,214 @@ export async function dispatchFdbMethod(
       const newText = String(p?.text || '');
       const nextEntities = Array.isArray(p?.entities) && p.entities.length > 0 ? p.entities : undefined;
       const serverEntities = apiEntitiesToServerEntities(nextEntities);
+      const attachment = p?.attachment;
       if (!chat?.id || !msg?.id) return undefined;
       const peer = resolveGoPeer(chat.id);
       const goMsgId = tgMsgNumToGoId(chat.id, msg.id);
-      if (peer && goMsgId) {
+      if (!peer || !goMsgId) return undefined;
+
+      const isScheduled = Boolean(msg.isScheduled || goMsgId.startsWith('sched_'));
+      const scheduledId = isScheduled ? goMsgId.replace(/^sched_/, '') : undefined;
+
+      const editBody: Record<string, any> = {
+        message_id: goMsgId,
+        channel_id: peer.channelId,
+        channel_type: peer.channelType,
+        new_text: newText,
+        entities: serverEntities,
+        ...(scheduledId ? { scheduled_id: scheduledId } : {}),
+      };
+
+      let replacementMediaContent: Partial<ApiMessage['content']> | undefined;
+      let hasUploadedReplacement = false;
+      let replacementMsgType = 1;
+      let replacementWidth = 0;
+      let replacementHeight = 0;
+      if (attachment) {
+        const blobUrl: string = attachment.blobUrl || attachment.compressedBlobUrl || '';
+        const blob = blobUrl ? await fetchBlobFromUrl(blobUrl) : undefined;
+        if (!blob || blob.size === 0) {
+          fdbClient.emit({ '@type': 'error', error: { message: '替换媒体内容为空或无法读取', isSlowMode: false } });
+          return undefined;
+        }
+        const rawMime = (attachment.mimeType || blob.type || 'application/octet-stream').toLowerCase();
+        const rawName = (attachment.filename || '').toLowerCase();
+        const isGifFile = rawMime === 'image/gif' || /\.gif$/i.test(rawName) || Boolean(attachment.shouldSendAsGif);
+        const isGif = !attachment.shouldSendAsFile && isGifFile;
+        const isImage = !attachment.shouldSendAsFile && !isGif && rawMime.startsWith('image/');
+        const isVideo = !attachment.shouldSendAsFile && !isGif && rawMime.startsWith('video/');
+        const isAudio = !isImage && !isVideo && !isGif && (rawMime.startsWith('audio/') || /\.(mp3|m4a|flac|wav|aac|opus|ogg)$/i.test(rawName));
+
+        if (isGifFile && !fdbFeatureFlags.isAllowed('allow_stickers_and_gif')) {
+          fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止发送贴纸与动图', isSlowMode: false } });
+          return undefined;
+        }
+        if (isImage && !fdbFeatureFlags.isAllowed('allow_send_image')) {
+          fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止发送图片', isSlowMode: false } });
+          return undefined;
+        }
+        if (isVideo && !fdbFeatureFlags.isAllowed('allow_send_video')) {
+          fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止发送视频', isSlowMode: false } });
+          return undefined;
+        }
+        if (!isImage && !isVideo && !isGif && !fdbFeatureFlags.isAllowed('allow_send_file')) {
+          fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止发送文件', isSlowMode: false } });
+          return undefined;
+        }
+
+        const uploadKind = isGif ? 'gif' : isImage ? 'image' : isVideo ? 'video' : 'file';
+        const fname = attachment.filename || (isGif ? 'animation.gif' : isImage ? 'photo.jpg' : isVideo ? 'video.mp4' : 'file.bin');
+        const uploaded = await fdbClient.uploadFile(
+          blob,
+          fname,
+          uploadKind,
+          0,
+          undefined,
+          (pct) => {
+            if (typeof onProgress === 'function') {
+              onProgress(Math.max(0, Math.min(1, pct)), getMessageKey(msg));
+            }
+          },
+          onProgress?.abortController?.signal,
+        );
+        const dims = isImage
+          ? (attachment.quick
+            || (uploaded.width && uploaded.height ? { width: uploaded.width, height: uploaded.height } : undefined)
+            || await getImageDimensions(blob).catch(() => ({ width: 1280, height: 960 })))
+          : (attachment.quick || { width: 640, height: 360 });
+        replacementWidth = uploaded.width || dims.width || (isImage ? 1280 : 640);
+        replacementHeight = uploaded.height || dims.height || (isImage ? 960 : 360);
+        replacementMsgType = isImage ? 2 : (isVideo || isGif) ? 9 : 3;
+
+        editBody.file_id = uploaded.file_id;
+        editBody.url = uploaded.url;
+        editBody.mime_type = uploaded.mime_type || attachment.mimeType || blob.type || 'application/octet-stream';
+        editBody.file_name = uploaded.file_name || fname;
+        editBody.size_bytes = uploaded.size_bytes || blob.size;
+        editBody.width = replacementWidth;
+        editBody.height = replacementHeight;
+        editBody.msg_type = replacementMsgType;
+        if (isGif) {
+          editBody.kind = 'gif';
+          editBody.is_gif = true;
+          editBody.is_animated = true;
+          editBody.no_sound = true;
+        } else if (isAudio) {
+          editBody.kind = 'audio';
+        }
+        if (uploaded.thumb_url) editBody.thumb_url = uploaded.thumb_url;
+        if (uploaded.preview_url) editBody.preview_url = uploaded.preview_url;
+        if (uploaded.display_url) editBody.display_url = uploaded.display_url;
+        if (uploaded.poster_url) editBody.poster_url = uploaded.poster_url;
+        if (uploaded.thumb_data_uri) editBody.thumb_data_uri = uploaded.thumb_data_uri;
+        if (attachment.shouldSendAsSpoiler) editBody.has_spoiler = true;
+        hasUploadedReplacement = true;
+      }
+
+      try {
         await fdbClient.apiFetch('/api/v1/messages/edit', {
           method: 'POST',
-          body: JSON.stringify({
-            message_id: goMsgId,
-            channel_id: peer.channelId,
-            channel_type: peer.channelType,
-            new_text: newText,
-            entities: serverEntities,
-          }),
+          body: JSON.stringify(editBody),
         });
-        const cached = fdbClient.messagesByChatTgId.get(chat.id)?.get(msg.id);
-        const updatedContent = {
-          ...(cached?.content || msg.content || {}),
-          text: nextEntities ? { text: newText, entities: nextEntities } : { text: newText },
-        };
-        if (cached) {
-          cached.content = updatedContent;
-          cached.isEdited = true;
+      } catch (err) {
+        if (scheduledId && err instanceof FdbApiError && err.status === 404) {
+          await fdbClient.apiFetch(`/api/v1/scheduled/${encodeURIComponent(scheduledId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              send_at: new Date((msg.date || Math.floor(Date.now() / 1000)) * 1000).toISOString(),
+              payload: {
+                text: newText,
+                entities: serverEntities,
+                ...(editBody.file_id ? {
+                  type: editBody.msg_type,
+                  file_id: editBody.file_id,
+                  url: editBody.url,
+                  mime_type: editBody.mime_type,
+                  file_name: editBody.file_name,
+                  size_bytes: editBody.size_bytes,
+                  width: editBody.width,
+                  height: editBody.height,
+                  ...(editBody.kind ? { kind: editBody.kind } : {}),
+                  ...(editBody.is_gif ? { is_gif: true, is_animated: true, no_sound: true } : {}),
+                } : {}),
+              },
+            }),
+          });
+        } else {
+          throw err;
         }
+      }
+
+      // Map replacement media ONLY AFTER the server edit succeeds, using the real `goMsgId`
+      // and a cache-busting `media_cache_key` so `idMap` reverse lookups are never corrupted!
+      if (hasUploadedReplacement) {
+        const mediaCacheKey = editBody.file_id
+          ? `${goMsgId}_${String(editBody.file_id).replace(/[^a-zA-Z0-9_-]/g, '')}`
+          : `${goMsgId}_e${Date.now()}`;
+        const syntheticAudit: GoAuditMessage = {
+          message_id: goMsgId,
+          tg_msg_id: msg.id,
+          channel_id: peer.channelId,
+          channel_type: peer.channelType,
+          from_uid: fdbClient.currentUser?.uid || '',
+          msg_type: replacementMsgType,
+          payload_json: JSON.stringify({
+            type: replacementMsgType,
+            media_cache_key: mediaCacheKey,
+            text: newText,
+            entities: serverEntities,
+            file_id: editBody.file_id,
+            url: editBody.url,
+            mime_type: editBody.mime_type,
+            file_name: editBody.file_name,
+            size_bytes: editBody.size_bytes,
+            width: replacementWidth,
+            height: replacementHeight,
+            kind: editBody.kind,
+            is_gif: editBody.is_gif,
+            is_animated: editBody.is_animated,
+            no_sound: editBody.no_sound,
+            thumb_url: editBody.thumb_url,
+            preview_url: editBody.preview_url,
+            display_url: editBody.display_url,
+            poster_url: editBody.poster_url,
+            thumb_data_uri: editBody.thumb_data_uri,
+            has_spoiler: editBody.has_spoiler,
+          }),
+          is_edited: true,
+        };
+        const mappedReplacement = mapGoAuditMessageToApiMessage(
+          syntheticAudit,
+          chat.id,
+          fdbClient.currentUser?.uid,
+          peer.channelType === 2 ? peer.channelId : undefined,
+        );
+        goMsgIdToTgNum(chat.id, goMsgId, undefined, msg.id);
+        replacementMediaContent = mappedReplacement.content;
+      }
+
+      const cached = fdbClient.messagesByChatTgId.get(chat.id)?.get(msg.id);
+      const baseContent = replacementMediaContent
+        ? { ...replacementMediaContent }
+        : { ...(cached?.content || msg.content || {}) };
+      const updatedContent: ApiMessage['content'] = {
+        ...baseContent,
+        ...(newText || !replacementMediaContent
+          ? { text: nextEntities ? { text: newText, entities: nextEntities } : { text: newText } }
+          : { text: undefined }),
+      };
+      if (cached) {
+        cached.content = updatedContent;
+        cached.isEdited = true;
+      }
+      if (isScheduled) {
+        fdbClient.emit({
+          '@type': 'updateScheduledMessage',
+          chatId: chat.id,
+          id: msg.id,
+          message: { content: updatedContent, isEdited: true },
+        });
+      } else {
         fdbClient.emit({
           '@type': 'updateMessage',
           chatId: chat.id,
@@ -4442,6 +5075,49 @@ export async function dispatchFdbMethod(
         };
       }
 
+      if (url.startsWith('staticMap:')) {
+        const queryPart = url.includes('?') ? url.slice(url.indexOf('?') + 1) : '';
+        const params = new URLSearchParams(queryPart);
+        const parsedLat = Number(params.get('lat'));
+        const parsedLng = Number(params.get('long') ?? params.get('lng'));
+        const parsedW = Number(params.get('w'));
+        const parsedH = Number(params.get('h'));
+        const lat = Number.isFinite(parsedLat) ? Math.max(-90, Math.min(90, parsedLat)) : 0;
+        const lng = Number.isFinite(parsedLng) ? Math.max(-180, Math.min(180, parsedLng)) : 0;
+        const w = Math.max(64, Math.min(2048, Math.round(Number.isFinite(parsedW) && parsedW > 0 ? parsedW : 480)));
+        const h = Math.max(64, Math.min(2048, Math.round(Number.isFinite(parsedH) && parsedH > 0 ? parsedH : 360)));
+        const coordText = `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+        const svg = [
+          `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
+          '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">',
+          '<stop offset="0%" stop-color="#E6F2EC"/><stop offset="55%" stop-color="#EEF5FA"/><stop offset="100%" stop-color="#E4EEF7"/>',
+          '</linearGradient></defs>',
+          `<rect width="${w}" height="${h}" fill="url(#bg)"/>`,
+          `<g stroke="#CFE0EC" stroke-width="1" opacity="0.8">`,
+          `<line x1="0" y1="${Math.round(h * 0.25)}" x2="${w}" y2="${Math.round(h * 0.25)}"/>`,
+          `<line x1="0" y1="${Math.round(h * 0.5)}" x2="${w}" y2="${Math.round(h * 0.5)}"/>`,
+          `<line x1="0" y1="${Math.round(h * 0.75)}" x2="${w}" y2="${Math.round(h * 0.75)}"/>`,
+          `<line x1="${Math.round(w * 0.25)}" y1="0" x2="${Math.round(w * 0.25)}" y2="${h}"/>`,
+          `<line x1="${Math.round(w * 0.5)}" y1="0" x2="${Math.round(w * 0.5)}" y2="${h}"/>`,
+          `<line x1="${Math.round(w * 0.75)}" y1="0" x2="${Math.round(w * 0.75)}" y2="${h}"/>`,
+          '</g>',
+          `<path d="M 0 ${Math.round(h * 0.65)} Q ${Math.round(w * 0.35)} ${Math.round(h * 0.45)} ${w} ${Math.round(h * 0.3)}" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round"/>`,
+          `<path d="M ${Math.round(w * 0.28)} 0 Q ${Math.round(w * 0.48)} ${Math.round(h * 0.55)} ${Math.round(w * 0.68)} ${h}" fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round"/>`,
+          `<circle cx="${Math.round(w * 0.5)}" cy="${Math.round(h * 0.5)}" r="34" fill="#2AABEE" fill-opacity="0.16"/>`,
+          `<rect x="${Math.round(w * 0.5 - 82)}" y="${h - 36}" width="164" height="24" rx="12" fill="#0F172A" fill-opacity="0.62"/>`,
+          `<text x="${Math.round(w * 0.5)}" y="${h - 20}" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="11" fill="#FFFFFF">${coordText}</text>`,
+          '</svg>',
+        ].join('');
+        if (mediaFormat === ApiMediaFormat.Text) {
+          return { dataBlob: svg, mimeType: 'image/svg+xml', fullSize: svg.length };
+        }
+        return {
+          dataBlob: new Blob([svg], { type: 'image/svg+xml' }),
+          mimeType: 'image/svg+xml',
+          fullSize: svg.length,
+        };
+      }
+
       const [baseKey, rawQuery = ''] = url.split('?');
       const isThumbSizeLookup = /(?:^|&)size=(?:m|x|s|a|b|c|v)(?:&|$)/i.test(rawQuery);
       const isVideoAvatarLookup = /(?:^|&)size=(?:u|p)(?:&|$)/i.test(rawQuery);
@@ -4919,16 +5595,14 @@ export async function dispatchFdbMethod(
         }
 
         const controller = new AbortController();
-        let activeTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        let activeTimeoutHandle: ReturnType<typeof setTimeout> | number | undefined;
         const resetAttemptTimeout = (ms: number) => {
-          if (activeTimeoutHandle !== undefined) clearTimeout(activeTimeoutHandle);
-          activeTimeoutHandle = typeof window !== 'undefined'
-            ? window.setTimeout(() => controller.abort(), ms)
-            : setTimeout(() => controller.abort(), ms);
+          if (activeTimeoutHandle !== undefined) globalThis.clearTimeout(activeTimeoutHandle);
+          activeTimeoutHandle = globalThis.setTimeout(() => controller.abort(), ms);
         };
         const clearAttemptTimeout = () => {
           if (activeTimeoutHandle !== undefined) {
-            clearTimeout(activeTimeoutHandle);
+            globalThis.clearTimeout(activeTimeoutHandle);
             activeTimeoutHandle = undefined;
           }
         };
@@ -6342,6 +7016,9 @@ export async function dispatchFdbMethod(
     }
 
     case 'fetchDiscussionMessage': {
+      if (!fdbFeatureFlags.isAllowed('allow_channel_comments')) {
+        return undefined;
+      }
       const chat: ApiChat = p?.chat;
       const messageId = Number(p?.messageId || 0);
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
@@ -6358,7 +7035,25 @@ export async function dispatchFdbMethod(
         isOutgoing: c.from_uid === fdbClient.currentUser?.uid,
         senderId: c.from_uid ? goUserIdToTgId(c.from_uid) : undefined,
       }));
-      return { chatId: chat.id, threadId: messageId, messages, topMessageId: messageId };
+      return {
+        chatId: chat.id,
+        threadId: messageId,
+        messages,
+        topMessages: [],
+        threadInfo: {
+          isCommentsInfo: false,
+          chatId: chat.id,
+          threadId: messageId,
+          fromChannelId: chat.id,
+          fromMessageId: messageId,
+          messagesCount: messages.length,
+        },
+        threadReadState: {
+          unreadCount: 0,
+        },
+        lastMessageId: messages[messages.length - 1]?.id,
+        topMessageId: messageId,
+      };
     }
 
     case 'fetchPeerColors': {
@@ -6473,9 +7168,11 @@ export async function dispatchFdbMethod(
       const res = await fdbClient.apiFetch<{ invites?: any[] }>(
         `/api/v1/groups/${encodeURIComponent(groupId)}/invites?revoked=${isRevoked ? 'true' : 'false'}`,
       ).catch(() => ({ invites: [] }));
-      const baseOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+      const baseOrigin = (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location?.origin || ''))
+        ? window.location.origin.replace(/\/+$/, '')
+        : 'https://aiwl2027.com';
       const invites = (res?.invites || []).map((inv: any) => ({
-        link: `${baseOrigin}/#join/${inv.slug}`,
+        link: `${baseOrigin}/join/${inv.slug}`,
         adminId: inv.creator_uid ? goUserIdToTgId(inv.creator_uid) : '',
         date: isoToUnixSec(inv.created_at),
         expireDate: inv.expires_at ? isoToUnixSec(inv.expires_at) : undefined,
@@ -7042,21 +7739,42 @@ export async function dispatchFdbMethod(
       return true;
     }
 
-    case 'setShareTheme': {
+    case 'setShareTheme':
+    case 'setChatTheme': {
       if (!fdbFeatureFlags.isAllowed('allow_chat_themes')) {
         fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用会话主题设置', isSlowMode: false } });
         return false;
       }
-      const peer = p?.chat?.id ? resolveGoPeer(p.chat.id) : undefined;
+      const targetChatId = String(p?.peer?.id || p?.chat?.id || '').trim();
+      const peer = targetChatId ? resolveGoPeer(targetChatId) : undefined;
+      const emoticon = String(p?.theme?.emoticon ?? p?.emoticon ?? '').trim();
       if (peer) {
-        await fdbClient.apiFetch('/api/v1/channels/theme', {
+        await fdbClient.apiFetch('/api/v1/channels/prefs', {
           method: 'PUT',
           body: JSON.stringify({
             channel_id: peer.channelId,
             channel_type: peer.channelType,
-            theme_emoticon: String(p?.theme?.emoticon || p?.emoticon || ''),
+            theme_emoticon: emoticon,
           }),
-        }).catch(() => undefined);
+        }).catch(() => fdbClient.apiFetch('/api/v1/channels/theme', {
+          method: 'PUT',
+          body: JSON.stringify({
+            channel_id: peer.channelId,
+            channel_type: peer.channelType,
+            theme_emoticon: emoticon,
+          }),
+        }).catch(() => undefined));
+        const peerTheme = emoticon ? { type: 'emoticon' as const, emoticon } : undefined;
+        fdbClient.emit({
+          '@type': 'updateChatFullInfo',
+          id: targetChatId,
+          fullInfo: { peerTheme },
+        });
+        fdbClient.emit({
+          '@type': 'updatePeerTheme',
+          id: targetChatId,
+          peerTheme,
+        });
       }
       return true;
     }
@@ -7234,6 +7952,137 @@ export async function dispatchFdbMethod(
         fdbClient.emit({ '@type': 'updateAttachMenuBots' });
       }
       return true;
+    }
+
+    case 'fetchAnimatedEmojis': {
+      return getBuiltinAnimatedEmojiSet();
+    }
+
+    case 'fetchAnimatedEmojiEffects': {
+      return getBuiltinAnimatedEmojiEffectsSet();
+    }
+
+    case 'fetchDiceStickers': {
+      if (!fdbFeatureFlags.isAllowed('allow_dice_games')) {
+        return undefined;
+      }
+      return getBuiltinDiceStickerSet(String(p?.emoji || ''));
+    }
+
+    case 'invokeWebViewCustomMethod': {
+      if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+        return { error: 'MINI_APPS_DISABLED' };
+      }
+      const botId = String(p?.bot?.id || '').trim();
+      const app = getMiniAppByBotId(botId);
+      const appId = app?.id !== undefined
+        ? String(app.id)
+        : (botId.replace(/^mini_app_/, '') || '0');
+      const customMethod = String(p?.customMethod || p?.method || '').trim();
+      const rawParameters = typeof p?.parameters === 'string'
+        ? p.parameters
+        : JSON.stringify(p?.parameters ?? p?.params ?? {});
+      let parsedParams: Record<string, any> = {};
+      if (rawParameters) {
+        try {
+          const parsed = JSON.parse(rawParameters);
+          if (parsed && typeof parsed === 'object') {
+            parsedParams = parsed;
+          }
+        } catch {
+          return { error: 'INVALID_PARAMETERS' };
+        }
+      }
+      if (!customMethod) {
+        return { error: 'METHOD_REQUIRED' };
+      }
+      try {
+        const res = await fdbClient.apiFetch<{ result?: any; error?: string }>(
+          `/api/v1/mini-apps/${encodeURIComponent(appId)}/custom-method`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              method: customMethod,
+              params: parsedParams,
+              parameters: rawParameters,
+            }),
+          },
+        );
+        if (res && typeof res.error === 'string' && res.error) {
+          return { error: res.error };
+        }
+        return { result: res && 'result' in res ? res.result : (res ?? true) };
+      } catch (err: any) {
+        return { error: err?.message || 'CUSTOM_METHOD_FAILED' };
+      }
+    }
+
+    case 'sendWebViewData': {
+      if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+        return false;
+      }
+      const botId = String(p?.bot?.id || '').trim();
+      const app = getMiniAppByBotId(botId);
+      const appId = app?.id !== undefined
+        ? String(app.id)
+        : (botId.replace(/^mini_app_/, '') || '0');
+      await fdbClient.apiFetch(
+        `/api/v1/mini-apps/${encodeURIComponent(appId)}/web-view-data`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            button_text: String(p?.buttonText || ''),
+            data: String(p?.data || ''),
+          }),
+        },
+      );
+      return true;
+    }
+
+    case 'prolongWebView': {
+      return fdbFeatureFlags.isAllowed('allow_mini_apps');
+    }
+
+    case 'fetchBotCanSendMessage': {
+      if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+        return false;
+      }
+      const botId = String(p?.bot?.id || '').trim();
+      return Boolean(botId && miniAppWriteAccessByBotId.get(botId));
+    }
+
+    case 'allowBotSendMessages': {
+      if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+        return false;
+      }
+      const botId = String(p?.bot?.id || '').trim();
+      if (!botId) return false;
+      miniAppWriteAccessByBotId.set(botId, true);
+      return true;
+    }
+
+    case 'checkBotDownloadFileParams': {
+      if (
+        !fdbFeatureFlags.isAllowed('allow_mini_apps')
+        || !fdbFeatureFlags.isAllowed('allow_media_download')
+        || fdbFeatureFlags.isAllowed('global_protect_content')
+      ) {
+        return false;
+      }
+      const rawUrl = String(p?.url || '').trim();
+      const rawFileName = String(p?.fileName || '').trim();
+      if (!rawUrl || !rawFileName || rawFileName.length > 255) {
+        return false;
+      }
+      if (rawFileName.includes('..') || rawFileName.includes('/') || rawFileName.includes('\\') || /[\x00-\x1f]/.test(rawFileName)) {
+        return false;
+      }
+      try {
+        const parsed = new URL(rawUrl);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch {
+        return false;
+      }
     }
 
     case 'importContactToken': {

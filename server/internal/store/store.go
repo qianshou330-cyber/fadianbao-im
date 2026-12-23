@@ -16,8 +16,11 @@ var (
 	ErrConflict             = errors.New("already exists")
 	ErrForbidden            = errors.New("forbidden")
 	ErrUsernameLocked       = errors.New("username change locked")
-	ErrPollClosed           = errors.New("poll closed")
-	ErrPollRevoteNotAllowed = errors.New("revote not allowed")
+	ErrPollClosed                = errors.New("poll closed")
+	ErrPollRevoteNotAllowed      = errors.New("revote not allowed")
+	ErrInvalidCloudStorageKey    = errors.New("invalid cloud storage key: must match ^[A-Za-z0-9_-]{1,128}$")
+	ErrCloudStorageValueTooLarge = errors.New("cloud storage value exceeds 4096 bytes")
+	ErrCloudStorageQuotaExceeded = errors.New("cloud storage key limit exceeded (max 1024 keys)")
 )
 
 type Store interface {
@@ -526,6 +529,38 @@ type Store interface {
 	ListUnsyncedMediaFilesAfter(ctx context.Context, afterCreatedAt time.Time, afterFileID string, limit int) ([]models.MediaFile, error)
 	GetStoryViewer(ctx context.Context, storyID, viewerUID string) (*models.StoryViewer, bool, error)
 	PredictGroupSuccessor(ctx context.Context, groupID, ownerUID string) (string, error)
+
+	// v4.6.18 (Round 27): Persistent group calls, independent session TTL, Mini App CloudStorage,
+	// burned view-once ttl_read media, saved dialog pins, story pin-to-top, scheduled message edit,
+	// and batched message reactions lookup.
+	SaveGroupCallMeta(ctx context.Context, call *models.GroupCall) error
+	GetGroupCallByIntID(ctx context.Context, intID int64) (*models.GroupCall, error)
+	ListActiveGroupCalls(ctx context.Context) ([]*models.GroupCall, error)
+	UpdateGroupCallTitle(ctx context.Context, callID, title string) error
+	UpdateGroupCallJoinMuted(ctx context.Context, callID string, joinMuted bool) error
+	UpsertGroupCallParticipantMeta(ctx context.Context, p *models.GroupCallParticipant) error
+
+	GetSessionTTL(ctx context.Context, uid string) (int, error)
+	SetSessionTTL(ctx context.Context, uid string, days int) error
+
+	MiniAppCloudStorageSet(ctx context.Context, uid string, appID int64, key, value string) error
+	MiniAppCloudStorageGet(ctx context.Context, uid string, appID int64, keys []string) (map[string]string, error)
+	MiniAppCloudStorageDelete(ctx context.Context, uid string, appID int64, keys []string) error
+	MiniAppCloudStorageKeys(ctx context.Context, uid string, appID int64) ([]string, error)
+
+	MarkTTLMediaBurned(ctx context.Context, fileID, messageID string) error
+	IsTTLMediaBurned(ctx context.Context, fileID string) (bool, error)
+
+	SetSavedDialogPinned(ctx context.Context, uid, peerKey string, pinned bool) error
+	ListPinnedSavedDialogs(ctx context.Context, uid string) ([]string, error)
+
+	SetStoryPinnedToTop(ctx context.Context, uid, storyID string, pinned bool) error
+	ListPinnedToTopStoryIDs(ctx context.Context, uid string) ([]string, error)
+
+	GetScheduledMessage(ctx context.Context, id string) (*models.ScheduledMessage, error)
+	UpdateScheduledMessage(ctx context.Context, id, senderUID, newPayloadJSON string, newSendAt *time.Time) (*models.ScheduledMessage, error)
+
+	GetReactionsForMessages(ctx context.Context, messageIDs []string) (map[string]map[string][]string, error)
 }
 
 func DefaultSettings() models.SystemSettings {

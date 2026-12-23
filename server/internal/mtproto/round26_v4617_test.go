@@ -70,8 +70,8 @@ func TestRound26_AppConfig59FlagsAndDirectUploadAndDefaults(t *testing.T) {
 	})
 
 	kv := appConfigKV(t, gw, sMem)
-	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.17" {
-		t.Fatalf("expected fdb_version=4.6.17, got %#v", kv["fdb_version"])
+	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.18" {
+		t.Fatalf("expected fdb_version=4.6.18, got %#v", kv["fdb_version"])
 	}
 	if v, ok := kv["fdb_allow_voice_transcription"].(*tg.JSONBool); !ok || v.Value {
 		t.Fatalf("expected default fdb_allow_voice_transcription=false, got %#v", kv["fdb_allow_voice_transcription"])
@@ -692,18 +692,20 @@ func TestRound26_FoldersWallpaperThemeBroadcastAndUnsupportedMedia(t *testing.T)
 		t.Fatalf("expected non-empty theme push to peer u2")
 	}
 
-	// 4. Unsupported InputMedia types in handleSendMedia MUST return 400 MEDIA_INVALID (not plain text!).
+	// 4. Default-off location/contact media MUST return exact 403 flags and unsupported media MUST return 400 MEDIA_INVALID (never plain text!).
 	unsupportedCases := []struct {
-		name  string
-		media tg.InputMediaClass
+		name     string
+		media    tg.InputMediaClass
+		wantCode int
+		wantType string
 	}{
-		{"GeoPoint", &tg.InputMediaGeoPoint{GeoPoint: &tg.InputGeoPoint{Lat: 31.23, Long: 121.47}}},
-		{"GeoLive", &tg.InputMediaGeoLive{GeoPoint: &tg.InputGeoPoint{Lat: 31.23, Long: 121.47}}},
-		{"Venue", &tg.InputMediaVenue{GeoPoint: &tg.InputGeoPoint{Lat: 31.23, Long: 121.47}, Title: "HQ", Address: "Main St"}},
-		{"Contact", &tg.InputMediaContact{PhoneNumber: "+8613800000000", FirstName: "Test"}},
-		{"Game", &tg.InputMediaGame{ID: &tg.InputGameShortName{BotID: &tg.InputUserEmpty{}, ShortName: "chess"}}},
-		{"Story", &tg.InputMediaStory{Peer: peerU2, ID: 1}},
-		{"PaidMedia", &tg.InputMediaPaidMedia{StarsAmount: 10, ExtendedMedia: []tg.InputMediaClass{}}},
+		{"GeoPoint", &tg.InputMediaGeoPoint{GeoPoint: &tg.InputGeoPoint{Lat: 31.23, Long: 121.47}}, 403, "LOCATION_SHARE_FORBIDDEN"},
+		{"GeoLive", &tg.InputMediaGeoLive{GeoPoint: &tg.InputGeoPoint{Lat: 31.23, Long: 121.47}}, 403, "LOCATION_SHARE_FORBIDDEN"},
+		{"Venue", &tg.InputMediaVenue{GeoPoint: &tg.InputGeoPoint{Lat: 31.23, Long: 121.47}, Title: "HQ", Address: "Main St"}, 403, "LOCATION_SHARE_FORBIDDEN"},
+		{"Contact", &tg.InputMediaContact{PhoneNumber: "+8613800000000", FirstName: "Test"}, 403, "CONTACT_SHARE_FORBIDDEN"},
+		{"Game", &tg.InputMediaGame{ID: &tg.InputGameShortName{BotID: &tg.InputUserEmpty{}, ShortName: "chess"}}, 400, "MEDIA_INVALID"},
+		{"Story", &tg.InputMediaStory{Peer: peerU2, ID: 1}, 400, "MEDIA_INVALID"},
+		{"PaidMedia", &tg.InputMediaPaidMedia{StarsAmount: 10, ExtendedMedia: []tg.InputMediaClass{}}, 400, "MEDIA_INVALID"},
 	}
 	dmKey := auditChannelKey(u1.UID, u2.UID, models.ChannelTypePerson)
 	beforeMsgs, _ := st.ListChannelMessages(ctx, dmKey, models.ChannelTypePerson, 50)
@@ -714,7 +716,7 @@ func TestRound26_FoldersWallpaperThemeBroadcastAndUnsupportedMedia(t *testing.T)
 			Message:  "should not persist " + tc.name,
 			RandomID: int64(9605900 + idx),
 		})
-		assertTGError(t, "unsupported InputMedia"+tc.name, err, 400, "MEDIA_INVALID")
+		assertTGError(t, "unsupported InputMedia"+tc.name, err, tc.wantCode, tc.wantType)
 	}
 	afterMsgs, _ := st.ListChannelMessages(ctx, dmKey, models.ChannelTypePerson, 50)
 	if len(afterMsgs) != len(beforeMsgs) {

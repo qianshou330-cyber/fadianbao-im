@@ -3,6 +3,7 @@ package mtproto
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -206,14 +207,25 @@ func (g *Gateway) hasGroupAdminRight(ctx context.Context, grp *models.Group, me 
 }
 
 func extractInviteSlug(link string) string {
+	return extractInviteSlugWithDomain(link, "")
+}
+
+func extractInviteSlugWithDomain(link, domain string) string {
 	s := strings.TrimSpace(link)
-	for _, prefix := range []string{
+	prefixes := []string{
 		"https://aiwl2027.com/join/", "http://aiwl2027.com/join/",
 		"https://aiwl2027.com/+", "http://aiwl2027.com/+",
 		"https://fdb.im/+", "http://fdb.im/+",
 		"https://t.me/+", "http://t.me/+",
-		"+",
-	} {
+	}
+	if d := strings.TrimSpace(domain); d != "" {
+		prefixes = append([]string{
+			"https://" + d + "/join/", "http://" + d + "/join/",
+			"https://" + d + "/+", "http://" + d + "/+",
+		}, prefixes...)
+	}
+	prefixes = append(prefixes, "+")
+	for _, prefix := range prefixes {
 		if strings.HasPrefix(s, prefix) {
 			s = strings.TrimPrefix(s, prefix)
 			break
@@ -231,7 +243,7 @@ func (g *Gateway) mapGroupInvite(ctx context.Context, inv *models.GroupInvite) *
 		Revoked:       inv.IsRevoked,
 		Permanent:     inv.IsPermanent,
 		RequestNeeded: inv.RequestNeeded,
-		Link:          "https://aiwl2027.com/join/" + inv.Slug,
+		Link:          "https://" + g.cfg.LinkDomain() + "/join/" + inv.Slug,
 		AdminID:       g.idMap.UserID(ctx, g.store, inv.CreatorUID),
 		Date:          int(inv.CreatedAt.Unix()),
 	}
@@ -1078,9 +1090,30 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				}
 			}
 		}
+		prevInfo, _ := g.store.GetGroupMemberInfo(r.ctx, gid, targetUID)
+		prevRole := "member"
+		var prevRights map[string]bool
+		prevRank := ""
+		if prevInfo != nil {
+			if prevInfo.Role != "" {
+				prevRole = prevInfo.Role
+			}
+			prevRights = prevInfo.AdminRights
+			prevRank = prevInfo.CustomTitle
+		}
 		if err := g.store.SetGroupAdmin(r.ctx, gid, targetUID, me.UID, role, rights, strings.TrimSpace(req.Rank)); err != nil {
 			return nil, true, tgerr.New(500, "ADMIN_EDIT_FAILED")
 		}
+		prevJSON, _ := json.Marshal(map[string]any{"role": prevRole, "rights": prevRights, "rank": prevRank})
+		newJSON, _ := json.Marshal(map[string]any{"role": role, "rights": rights, "rank": strings.TrimSpace(req.Rank)})
+		_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
+			GroupID:   gid,
+			ActorUID:  me.UID,
+			Action:    "edit_admin",
+			TargetUID: targetUID,
+			PrevValue: string(prevJSON),
+			NewValue:  string(newJSON),
+		})
 		g.broadcastChannelUpdateWithTarget(r.ctx, grp, targetUID)
 		ch := g.mapChannel(r.ctx, grp, me.UID)
 		return &tg.Updates{
@@ -1969,6 +2002,20 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				pref := g.loadChannelPref(r.ctx, me.UID, rp.TargetID, rp.ChannelType)
 				pref.IsPinned = req.Pinned
 				_ = g.store.UpsertChannelPref(r.ctx, pref)
+				upd := &tg.UpdateDialogPinned{
+					Pinned: req.Pinned,
+					Peer:   &tg.DialogPeer{Peer: rp.TGPeer},
+				}
+				if pref.IsArchived {
+					upd.SetFolderID(1)
+				}
+				now := int(time.Now().Unix())
+				g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{upd},
+						Date:    now,
+					}
+				})
 			}
 		}
 		return &tg.BoolTrue{}, true, nil
@@ -2377,9 +2424,255 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		return &tg.BoolTrue{}, true, nil
+
+	// Round 27 (P0-SRV-1): Broadcast Channel Linked Discussion Group
+	case tg.ChannelsSetDiscussionGroupRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_channel_comments") {
+			return nil, true, tgerr.New(403, "CHANNEL_COMMENTS_DISABLED_BY_ADMIN")
+		}
+		var req tg.ChannelsSetDiscussionGroupRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		bIC, ok := req.Broadcast.(*tg.InputChannel)
+		if !ok {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		bGID := g.idMap.ResolveGroupID(r.ctx, g.store, bIC.ChannelID)
+		bGrp, err := g.store.GetGroup(r.ctx, bGID)
+		if err != nil || bGrp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if bGrp.Kind != models.GroupKindChannel {
+			return nil, true, tgerr.New(400, "BROADCAST_REQUIRED")
+		}
+		if !g.hasGroupAdminRight(r.ctx, bGrp, me, "change_info") {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+
+		emptyStr := ""
+		switch gIn := req.Group.(type) {
+		case *tg.InputChannelEmpty, nil:
+			prevDiscID := strings.TrimSpace(bGrp.LinkedDiscussionGroupID)
+			updatedB, uErr := g.store.UpdateGroupV34Settings(r.ctx, bGID, nil, nil, &emptyStr, nil, nil)
+			if uErr != nil {
+				return nil, true, tgerr.New(500, "DISCUSSION_UPDATE_FAILED")
+			}
+			if prevDiscID != "" && prevDiscID != bGID {
+				if prevGrp, pErr := g.store.GetGroup(r.ctx, prevDiscID); pErr == nil && prevGrp != nil && prevGrp.LinkedDiscussionGroupID == bGID {
+					if updatedPrev, _ := g.store.UpdateGroupV34Settings(r.ctx, prevDiscID, nil, nil, &emptyStr, nil, nil); updatedPrev != nil {
+						g.broadcastChannelUpdate(r.ctx, updatedPrev)
+					}
+				}
+			}
+			if updatedB != nil {
+				g.broadcastChannelUpdate(r.ctx, updatedB)
+			}
+			return &tg.BoolTrue{}, true, nil
+
+		case *tg.InputChannel:
+			discGID := g.idMap.ResolveGroupID(r.ctx, g.store, gIn.ChannelID)
+			discGrp, dErr := g.store.GetGroup(r.ctx, discGID)
+			if dErr != nil || discGrp == nil {
+				return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+			}
+			if discGrp.GroupID == bGID {
+				return nil, true, tgerr.New(400, "LINK_NOT_MODIFIED")
+			}
+			if discGrp.Kind == models.GroupKindChannel {
+				return nil, true, tgerr.New(400, "MEGAGROUP_REQUIRED")
+			}
+			if !g.hasGroupAdminRight(r.ctx, discGrp, me, "change_info") {
+				return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+			}
+			// Clean up any stale links on previously linked peers before establishing new bidirectional link.
+			if prevDisc := strings.TrimSpace(bGrp.LinkedDiscussionGroupID); prevDisc != "" && prevDisc != discGID {
+				if pg, pErr := g.store.GetGroup(r.ctx, prevDisc); pErr == nil && pg != nil && pg.LinkedDiscussionGroupID == bGID {
+					if upPrev, _ := g.store.UpdateGroupV34Settings(r.ctx, prevDisc, nil, nil, &emptyStr, nil, nil); upPrev != nil {
+						g.broadcastChannelUpdate(r.ctx, upPrev)
+					}
+				}
+			}
+			if prevBroad := strings.TrimSpace(discGrp.LinkedDiscussionGroupID); prevBroad != "" && prevBroad != bGID {
+				if pb, pErr := g.store.GetGroup(r.ctx, prevBroad); pErr == nil && pb != nil && pb.LinkedDiscussionGroupID == discGID {
+					if upPrev, _ := g.store.UpdateGroupV34Settings(r.ctx, prevBroad, nil, nil, &emptyStr, nil, nil); upPrev != nil {
+						g.broadcastChannelUpdate(r.ctx, upPrev)
+					}
+				}
+			}
+			updatedB, uErr := g.store.UpdateGroupV34Settings(r.ctx, bGID, nil, nil, &discGID, nil, nil)
+			if uErr != nil {
+				return nil, true, tgerr.New(500, "DISCUSSION_UPDATE_FAILED")
+			}
+			updatedD, _ := g.store.UpdateGroupV34Settings(r.ctx, discGID, nil, nil, &bGID, nil, nil)
+			if updatedB != nil {
+				g.broadcastChannelUpdate(r.ctx, updatedB)
+			}
+			if updatedD != nil {
+				g.broadcastChannelUpdate(r.ctx, updatedD)
+			}
+			return &tg.BoolTrue{}, true, nil
+
+		default:
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+
+	// Round 27 (P0-SRV-1): Channel Public Username Check & Update
+	case tg.ChannelsCheckUsernameRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChannelsCheckUsernameRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		ic, ok := req.Channel.(*tg.InputChannel)
+		if !ok {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		gid := g.idMap.ResolveGroupID(r.ctx, g.store, ic.ChannelID)
+		grp, err := g.store.GetGroup(r.ctx, gid)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		uname := strings.TrimSpace(req.Username)
+		if !channelPublicUsernameRe.MatchString(uname) {
+			return nil, true, tgerr.New(400, "USERNAME_INVALID")
+		}
+		avail, aErr := g.store.IsGroupUsernameAvailable(r.ctx, uname, grp.GroupID)
+		if aErr != nil || !avail {
+			return nil, true, tgerr.New(400, "USERNAME_OCCUPIED")
+		}
+		if u, uErr := g.store.GetUserByUsername(r.ctx, uname); uErr == nil && u != nil {
+			return nil, true, tgerr.New(400, "USERNAME_OCCUPIED")
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.ChannelsUpdateUsernameRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChannelsUpdateUsernameRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		ic, ok := req.Channel.(*tg.InputChannel)
+		if !ok {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		gid := g.idMap.ResolveGroupID(r.ctx, g.store, ic.ChannelID)
+		grp, err := g.store.GetGroup(r.ctx, gid)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		uname := strings.TrimSpace(req.Username)
+		if uname != "" {
+			if !channelPublicUsernameRe.MatchString(uname) {
+				return nil, true, tgerr.New(400, "USERNAME_INVALID")
+			}
+			avail, aErr := g.store.IsGroupUsernameAvailable(r.ctx, uname, grp.GroupID)
+			if aErr != nil || !avail {
+				return nil, true, tgerr.New(400, "USERNAME_OCCUPIED")
+			}
+			if u, uErr := g.store.GetUserByUsername(r.ctx, uname); uErr == nil && u != nil {
+				return nil, true, tgerr.New(400, "USERNAME_OCCUPIED")
+			}
+		}
+		updated, uErr := g.store.SetGroupPublicUsername(r.ctx, grp.GroupID, uname)
+		if uErr != nil || updated == nil {
+			return nil, true, tgerr.New(400, "USERNAME_OCCUPIED")
+		}
+		g.broadcastChannelUpdate(r.ctx, updated)
+		return &tg.BoolTrue{}, true, nil
+
+	// Round 27 (P0-SRV-1): Channel Join Request & Participants Hidden toggles
+	case tg.ChannelsToggleJoinRequestRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChannelsToggleJoinRequestRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if req.Enabled && !g.isFeatureAllowed(r.ctx, me, "allow_group_join_requests") {
+			return nil, true, tgerr.New(403, "JOIN_REQUESTS_DISABLED_BY_ADMIN")
+		}
+		ic, ok := req.Channel.(*tg.InputChannel)
+		if !ok {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		gid := g.idMap.ResolveGroupID(r.ctx, g.store, ic.ChannelID)
+		grp, err := g.store.GetGroup(r.ctx, gid)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		en := req.Enabled
+		updated, uErr := g.store.UpdateGroupV33Flags(r.ctx, grp.GroupID, nil, nil, &en)
+		if uErr != nil || updated == nil {
+			return nil, true, tgerr.New(500, "GROUP_UPDATE_FAILED")
+		}
+		g.broadcastChannelUpdate(r.ctx, updated)
+		ch := g.mapChannel(r.ctx, updated, me.UID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
+			Chats:   []tg.ChatClass{ch},
+			Date:    int(time.Now().Unix()),
+		}, true, nil
+
+	case tg.ChannelsToggleParticipantsHiddenRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChannelsToggleParticipantsHiddenRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		ic, ok := req.Channel.(*tg.InputChannel)
+		if !ok {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		gid := g.idMap.ResolveGroupID(r.ctx, g.store, ic.ChannelID)
+		grp, err := g.store.GetGroup(r.ctx, gid)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		en := req.Enabled
+		updated, uErr := g.store.UpdateGroupV33Flags(r.ctx, grp.GroupID, &en, nil, nil)
+		if uErr != nil || updated == nil {
+			return nil, true, tgerr.New(500, "GROUP_UPDATE_FAILED")
+		}
+		g.broadcastChannelUpdate(r.ctx, updated)
+		ch := g.mapChannel(r.ctx, updated, me.UID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
+			Chats:   []tg.ChatClass{ch},
+			Date:    int(time.Now().Unix()),
+		}, true, nil
 	}
 	return nil, false, nil
 }
+
+var channelPublicUsernameRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{4,31}$`)
 
 // clearGroupHistoryR25 implements Decision 3A (R25-SRV-02):
 //  1. When forEveryone == false, NEVER clears group history — only advances caller's clear watermark (honoring maxID).

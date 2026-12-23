@@ -24,11 +24,94 @@ export interface GroupCallSfuJoinResponse {
   ice_servers?: RTCIceServer[];
 }
 
+export interface GroupCallSfuOptions {
+  hasVideo?: boolean;
+  hasPresentation?: boolean;
+}
+
 type SignalSender = (callId: string, toUid: string, signalType: string, payload: any) => Promise<void>;
 type IceServerFetcher = () => Promise<RTCIceServer[]>;
 type UidResolver = (tgId: string) => string | undefined;
 type TgIdResolver = (uid: string) => string;
-type SfuJoiner = (groupId: string, sdpOffer: string, callId: string) => Promise<GroupCallSfuJoinResponse | undefined>;
+type SfuJoiner = (
+  groupId: string,
+  sdpOffer: string,
+  callId: string,
+  opts?: GroupCallSfuOptions,
+) => Promise<GroupCallSfuJoinResponse | undefined>;
+type SfuRenegotiator = (
+  groupId: string,
+  sdpOffer: string,
+  callId: string,
+  opts?: GroupCallSfuOptions,
+) => Promise<GroupCallSfuJoinResponse | undefined>;
+
+export interface ParsedSfuTrackAttribution {
+  uid?: string;
+  slot: 'audio' | 'video' | 'presentation';
+}
+
+export function parseSfuTrackAttribution(
+  streamId: string,
+  trackId: string,
+  trackKind: string,
+): ParsedSfuTrackAttribution {
+  const defaultSlot: 'audio' | 'video' = trackKind === 'audio' ? 'audio' : 'video';
+  const candidates = [streamId, trackId].map((s) => String(s || '').trim()).filter(Boolean);
+
+  // Format 1: explicit FaDianBao SFU labels `fdb-u-<uid>-cam` / `fdb-u-<uid>-scr` / `fdb-u-<uid>-aud`
+  for (const raw of candidates) {
+    const fdbMatch = raw.match(/^fdb-u-(.+)-(cam|scr|aud)(?:$|[/:,\s])/i)
+      || raw.match(/fdb-u-(.+?)-(cam|scr|aud)(?:$|[/:,\s])/i);
+    if (fdbMatch) {
+      const uid = fdbMatch[1].trim();
+      const suffix = fdbMatch[2].toLowerCase();
+      const slot = suffix === 'aud' ? 'audio' : (suffix === 'scr' ? 'presentation' : 'video');
+      if (uid) return { uid, slot };
+    }
+  }
+
+  // Format 2: Pion SFU track key `<uid>:<kind>:<origStream>:<origTrack>:<ssrc>`
+  for (const raw of candidates) {
+    const pionMatch = raw.match(/^([^:\s]+):(audio|video|presentation|screen|cam|scr):(.*)$/i);
+    if (pionMatch) {
+      const uid = pionMatch[1].trim();
+      const kindSeg = pionMatch[2].toLowerCase();
+      const restLower = pionMatch[3].toLowerCase();
+      let slot: 'audio' | 'video' | 'presentation' = defaultSlot;
+      if (kindSeg === 'audio') {
+        slot = 'audio';
+      } else if (
+        kindSeg === 'presentation'
+        || kindSeg === 'screen'
+        || kindSeg === 'scr'
+        || /(?:^|[-_:/])(scr|screen|presentation)(?:$|[-_:/])/.test(restLower)
+      ) {
+        slot = 'presentation';
+      } else {
+        slot = 'video';
+      }
+      if (uid && !/^(?:standby|room)$/i.test(uid)) {
+        return { uid, slot };
+      }
+    }
+  }
+
+  // Format 3: Pion SFU streamID equal directly to publisher UID (e.g. `u_alice`)
+  const cleanStream = String(streamId || '').trim();
+  const isOpaque = !cleanStream
+    || /^(?:standby|room|default)[-_]/i.test(cleanStream)
+    || /^\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?$/i.test(cleanStream);
+  if (!isOpaque && /^u_[a-zA-Z0-9_-]+$/.test(cleanStream)) {
+    const isPresentationTrack = /(?:^|[-_:/])(scr|screen|presentation)(?:$|[-_:/])/i.test(trackId);
+    return {
+      uid: cleanStream,
+      slot: trackKind === 'audio' ? 'audio' : (isPresentationTrack ? 'presentation' : 'video'),
+    };
+  }
+
+  return { slot: defaultSlot };
+}
 
 interface PeerMeshSession {
   peerUid: string;
@@ -36,6 +119,14 @@ interface PeerMeshSession {
   pc: RTCPeerConnection;
   remoteStream: MediaStream;
   audioEl?: HTMLAudioElement;
+}
+
+interface RemoteAudioAnalyserEntry {
+  stream: MediaStream;
+  source: MediaStreamAudioSourceNode;
+  analyser: AnalyserNode;
+  buf: Uint8Array<ArrayBuffer>;
+  wasSpeaking: boolean;
 }
 
 const DEFAULT_CN_ICE_SERVERS: RTCIceServer[] = [
@@ -50,6 +141,7 @@ class FdbGroupCallMeshManager {
   private tgToUid?: UidResolver;
   private uidToTg?: TgIdResolver;
   private joinSfu?: SfuJoiner;
+  private renegotiateSfuFn?: SfuRenegotiator;
 
   private activeCallId = '';
   private activeGroupId = '';
@@ -66,12 +158,17 @@ class FdbGroupCallMeshManager {
   private remoteStreamsByTgId = new Map<string, { audio?: MediaStream; video?: MediaStream; presentation?: MediaStream }>();
   private sfuPc?: RTCPeerConnection;
   private sfuAudioEls: HTMLAudioElement[] = [];
+  private sfuAudioElByTgId = new Map<string, HTMLAudioElement>();
+  private volumeByTgId = new Map<string, number>();
   private isSfuMode = false;
   private knownParticipantTgIds: string[] = [];
   private onApiUpdate?: (update: any) => void;
   private speakingInterval?: number;
   private audioCtx?: AudioContext;
   private analyser?: AnalyserNode;
+  private localBuf?: Uint8Array<ArrayBuffer>;
+  private localWasSpeaking = false;
+  private remoteAnalysersByTgId = new Map<string, RemoteAudioAnalyserEntry>();
   private localSourceId = 10001;
 
   public configure(opts: {
@@ -80,12 +177,14 @@ class FdbGroupCallMeshManager {
     tgToUid: UidResolver;
     uidToTg: TgIdResolver;
     joinSfu?: SfuJoiner;
+    renegotiateSfu?: SfuRenegotiator;
   }) {
     this.sendSignal = opts.sendSignal;
     this.fetchIceServers = opts.fetchIceServers;
     this.tgToUid = opts.tgToUid;
     this.uidToTg = opts.uidToTg;
     this.joinSfu = opts.joinSfu;
+    this.renegotiateSfuFn = opts.renegotiateSfu;
   }
 
   public setActiveCallContext(callId: string, localUid: string, localTgId: string, groupId?: string) {
@@ -121,44 +220,197 @@ class FdbGroupCallMeshManager {
     });
   }
 
-  private attachSfuRemoteTrack(ev: RTCTrackEvent) {
-    const incomingStream = ev.streams?.[0] || new MediaStream([ev.track]);
-    if (ev.track.kind === 'audio' && typeof document !== 'undefined') {
-      const el = document.createElement('audio');
-      el.autoplay = true;
-      (el as any).playsInline = true;
-      el.muted = this.isSpeakerMuted;
-      el.srcObject = incomingStream;
-      el.play().catch(() => undefined);
-      this.sfuAudioEls.push(el);
+  private syncLocalTracksOnPc(pc: RTCPeerConnection) {
+    const desired = new Map<string, { track: MediaStreamTrack; stream: MediaStream }>();
+    if (this.localStream) {
+      this.localStream.getTracks().forEach((t) => {
+        if (t.readyState !== 'ended') {
+          desired.set(t.id, { track: t, stream: this.localStream! });
+        }
+      });
     }
-    // Map track/stream ID to participant tgId if encoded (e.g. uid prefix), else attach to first remote participant
-    let targetTgId = '';
-    const streamId = incomingStream.id || '';
-    for (const tgId of this.knownParticipantTgIds) {
-      if (tgId === this.localTgId) continue;
-      const uid = this.tgToUid ? this.tgToUid(tgId) : tgId;
-      if ((uid && streamId.includes(uid)) || streamId.includes(tgId)) {
-        targetTgId = tgId;
-        break;
+    if (this.screenStream) {
+      this.screenStream.getTracks().forEach((t) => {
+        if (t.readyState !== 'ended') {
+          desired.set(t.id, { track: t, stream: this.screenStream! });
+        }
+      });
+    }
+
+    const activeSenderTrackIds = new Set<string>();
+    const senders = typeof pc.getSenders === 'function' ? pc.getSenders() : [];
+    for (const sender of senders) {
+      const track = sender?.track;
+      if (!track) continue;
+      if (!desired.has(track.id)) {
+        try {
+          pc.removeTrack(sender);
+        } catch {
+          // ignore sender removal errors
+        }
+      } else {
+        activeSenderTrackIds.add(track.id);
       }
     }
-    if (!targetTgId) {
-      targetTgId = this.knownParticipantTgIds.find((id) => id && id !== this.localTgId) || streamId;
-    }
-    if (targetTgId) {
-      const bucket = this.remoteStreamsByTgId.get(targetTgId) || {};
-      if (ev.track.kind === 'audio') {
-        bucket.audio = incomingStream;
-      } else if (ev.track.kind === 'video') {
-        if (bucket.video && bucket.video.id !== incomingStream.id) {
-          bucket.presentation = incomingStream;
-        } else {
-          bucket.video = incomingStream;
+
+    desired.forEach(({ track, stream }, trackId) => {
+      if (!activeSenderTrackIds.has(trackId)) {
+        try {
+          pc.addTrack(track, stream);
+        } catch {
+          // ignore duplicate/add track race
         }
       }
-      this.remoteStreamsByTgId.set(targetTgId, bucket);
+    });
+  }
+
+  private resolveSfuTargetTgId(
+    attr: ParsedSfuTrackAttribution,
+    streamId: string,
+    trackId: string,
+    trackKind: string,
+  ): string {
+    if (attr.uid) {
+      return this.uidToTg ? this.uidToTg(attr.uid) : attr.uid;
     }
+
+    // Substring match against known remote participant UIDs / tgIds
+    const combinedIds = `${streamId} ${trackId}`;
+    for (const tgId of this.knownParticipantTgIds) {
+      if (!tgId || tgId === this.localTgId) continue;
+      const uid = this.tgToUid ? this.tgToUid(tgId) : tgId;
+      if ((uid && combinedIds.includes(uid)) || combinedIds.includes(tgId)) {
+        return tgId;
+      }
+    }
+
+    // Fallback ONLY for genuinely opaque/standby IDs: pick an unassigned remote participant
+    // NEVER overwrite or collapse distinct remote video streams onto an already-occupied first user!
+    const remoteParticipants = this.knownParticipantTgIds.filter((id) => id && id !== this.localTgId);
+    if (trackKind === 'video') {
+      const slotKey = attr.slot === 'presentation' ? 'presentation' : 'video';
+      const unassigned = remoteParticipants.find((id) => {
+        const b = this.remoteStreamsByTgId.get(id);
+        return !b || !b[slotKey];
+      });
+      if (unassigned) return unassigned;
+      return streamId || trackId;
+    }
+
+    const unassignedAudio = remoteParticipants.find((id) => !this.remoteStreamsByTgId.get(id)?.audio);
+    if (unassignedAudio) return unassignedAudio;
+    return streamId || trackId || remoteParticipants[0] || '';
+  }
+
+  private removeSfuAudioElement(tgId: string) {
+    const prev = this.sfuAudioElByTgId.get(tgId);
+    if (prev) {
+      try {
+        prev.pause?.();
+        prev.srcObject = null;
+        prev.remove();
+      } catch {
+        // ignore
+      }
+      this.sfuAudioElByTgId.delete(tgId);
+      this.sfuAudioEls = this.sfuAudioEls.filter((el) => el !== prev);
+    }
+  }
+
+  public attachSfuRemoteTrack(ev: RTCTrackEvent) {
+    const incomingStream = ev.streams?.[0] || new MediaStream([ev.track]);
+    const streamId = incomingStream.id || '';
+    const trackId = ev.track?.id || '';
+    const attr = parseSfuTrackAttribution(streamId, trackId, ev.track.kind);
+    const targetTgId = this.resolveSfuTargetTgId(attr, streamId, trackId, ev.track.kind);
+
+    // Ignore loopback/self echo tracks
+    if (!targetTgId || (this.localTgId && targetTgId === this.localTgId)) {
+      return;
+    }
+
+    const bucket = this.remoteStreamsByTgId.get(targetTgId) || {};
+    let assignedSlot: 'audio' | 'video' | 'presentation' = attr.slot;
+
+    if (ev.track.kind === 'audio') {
+      assignedSlot = 'audio';
+      bucket.audio = incomingStream;
+      if (typeof document !== 'undefined') {
+        this.removeSfuAudioElement(targetTgId);
+        const el = document.createElement('audio');
+        el.autoplay = true;
+        (el as any).playsInline = true;
+        el.muted = this.isSpeakerMuted;
+        el.volume = this.volumeByTgId.get(targetTgId) ?? 1;
+        el.srcObject = incomingStream;
+        el.play?.()?.catch(() => undefined);
+        this.sfuAudioElByTgId.set(targetTgId, el);
+        this.sfuAudioEls.push(el);
+      }
+      this.attachRemoteAudioAnalyser(targetTgId, incomingStream);
+    } else if (ev.track.kind === 'video') {
+      if (attr.slot === 'presentation') {
+        assignedSlot = 'presentation';
+        bucket.presentation = incomingStream;
+      } else if (bucket.video && bucket.video.id !== incomingStream.id && !attr.uid) {
+        assignedSlot = 'presentation';
+        bucket.presentation = incomingStream;
+      } else {
+        assignedSlot = 'video';
+        bucket.video = incomingStream;
+      }
+    }
+    this.remoteStreamsByTgId.set(targetTgId, bucket);
+
+    const cleanupSlot = () => {
+      const cur = this.remoteStreamsByTgId.get(targetTgId);
+      if (cur && cur[assignedSlot] === incomingStream) {
+        cur[assignedSlot] = undefined;
+        if (!cur.audio && !cur.video && !cur.presentation) {
+          this.remoteStreamsByTgId.delete(targetTgId);
+        }
+        if (assignedSlot === 'audio') {
+          this.detachRemoteAudioAnalyser(targetTgId);
+          this.removeSfuAudioElement(targetTgId);
+        }
+      }
+    };
+    ev.track.onended = cleanupSlot;
+    ev.track.onmute = () => {
+      // Transient ICE/network mutes happen in real browsers: keep video/presentation buckets intact.
+      if (assignedSlot === 'audio') {
+        const cur = this.remoteStreamsByTgId.get(targetTgId);
+        if (cur?.audio !== incomingStream) return;
+        const entry = this.remoteAnalysersByTgId.get(targetTgId);
+        if (entry?.wasSpeaking) {
+          entry.wasSpeaking = false;
+          if (this.activeCallId && this.onApiUpdate) {
+            this.onApiUpdate({
+              '@type': 'updateGroupCallParticipants',
+              groupCallId: this.activeCallId,
+              participants: [{
+                id: targetTgId,
+                isSelf: false,
+                isMuted: false,
+                amplitude: 0,
+              }],
+            });
+          }
+        }
+      }
+    };
+    ev.track.onunmute = () => {
+      if (ev.track.readyState === 'ended') return;
+      const cur = this.remoteStreamsByTgId.get(targetTgId) || {};
+      if (cur[assignedSlot] && cur[assignedSlot] !== incomingStream) return;
+      cur[assignedSlot] = incomingStream;
+      this.remoteStreamsByTgId.set(targetTgId, cur);
+      if (assignedSlot === 'audio') {
+        if (!this.remoteAnalysersByTgId.has(targetTgId)) {
+          this.attachRemoteAudioAnalyser(targetTgId, incomingStream);
+        }
+      }
+    };
   }
 
   public async tryJoinSfu(groupId?: string): Promise<boolean> {
@@ -203,7 +455,10 @@ class FdbGroupCallMeshManager {
       await pc.setLocalDescription(offer);
       await this.waitForIceGathering(pc, 1200);
       const localSdp = pc.localDescription?.sdp || offer.sdp || '';
-      const res = await this.joinSfu(gid, localSdp, this.activeCallId);
+      const res = await this.joinSfu(gid, localSdp, this.activeCallId, {
+        hasVideo: this.isVideoEnabled,
+        hasPresentation: this.isPresentationEnabled,
+      });
       const answerSdp = String(res?.sdp_answer || res?.answer || res?.sdp || '').trim();
       if (!res || res.sfu_enabled === false || !answerSdp) {
         pc.close();
@@ -225,24 +480,25 @@ class FdbGroupCallMeshManager {
   }
 
   private async renegotiateSfu() {
-    if (!this.isSfuMode || !this.sfuPc || !this.joinSfu || !this.activeGroupId) return;
+    if (!this.isSfuMode || !this.sfuPc || (!this.renegotiateSfuFn && !this.joinSfu) || !this.activeGroupId) return;
     const pc = this.sfuPc;
     try {
-      const existingTrackIds = new Set(pc.getSenders().map((s) => s.track?.id).filter(Boolean));
-      if (this.localStream) {
-        this.localStream.getTracks().forEach((t) => {
-          if (!existingTrackIds.has(t.id)) pc.addTrack(t, this.localStream!);
-        });
-      }
-      if (this.screenStream) {
-        this.screenStream.getTracks().forEach((t) => {
-          if (!existingTrackIds.has(t.id)) pc.addTrack(t, this.screenStream!);
-        });
-      }
+      this.syncLocalTracksOnPc(pc);
       const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
       await pc.setLocalDescription(offer);
       await this.waitForIceGathering(pc, 1000);
-      const res = await this.joinSfu(this.activeGroupId, pc.localDescription?.sdp || offer.sdp || '', this.activeCallId);
+      const localSdp = pc.localDescription?.sdp || offer.sdp || '';
+      const opts: GroupCallSfuOptions = {
+        hasVideo: this.isVideoEnabled,
+        hasPresentation: this.isPresentationEnabled,
+      };
+      let res: GroupCallSfuJoinResponse | undefined;
+      if (this.renegotiateSfuFn) {
+        res = await this.renegotiateSfuFn(this.activeGroupId, localSdp, this.activeCallId, opts).catch(() => undefined);
+      }
+      if ((!res || res.sfu_enabled === false || (!res.sdp_answer && !res.answer && !res.sdp)) && this.joinSfu) {
+        res = await this.joinSfu(this.activeGroupId, localSdp, this.activeCallId, opts).catch(() => undefined);
+      }
       const answerSdp = String(res?.sdp_answer || res?.answer || res?.sdp || '').trim();
       if (answerSdp && pc.signalingState === 'have-local-offer') {
         await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
@@ -321,37 +577,154 @@ class FdbGroupCallMeshManager {
     }
   }
 
-  private startSpeakingMonitor(stream: MediaStream) {
-    this.stopSpeakingMonitor();
+  private ensureAudioContext(): AudioContext | undefined {
+    if (this.audioCtx) return this.audioCtx;
+    if (typeof window === 'undefined') return undefined;
     try {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      if (!AudioCtx) return;
+      if (!AudioCtx) return undefined;
       this.audioCtx = new AudioCtx();
-      const source = this.audioCtx.createMediaStreamSource(stream);
-      this.analyser = this.audioCtx.createAnalyser();
-      this.analyser.fftSize = 256;
-      source.connect(this.analyser);
-      const buf = new Uint8Array(this.analyser.frequencyBinCount);
-      this.speakingInterval = window.setInterval(() => {
-        if (!this.analyser || !this.isAudioEnabled) return;
-        this.analyser.getByteFrequencyData(buf);
+      return this.audioCtx;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private ensureSpeakingInterval() {
+    if (this.speakingInterval || typeof window === 'undefined') return;
+    this.speakingInterval = window.setInterval(() => {
+      if (!this.onApiUpdate || !this.activeCallId) return;
+      const updates: any[] = [];
+
+      if (this.analyser && this.localBuf && this.isAudioEnabled) {
+        this.analyser.getByteFrequencyData(this.localBuf);
         let sum = 0;
-        for (let i = 0; i < buf.length; i += 1) sum += buf[i];
-        const avg = sum / buf.length;
-        if (avg > 14 && this.onApiUpdate && this.activeCallId) {
-          this.onApiUpdate({
-            '@type': 'updateGroupCallParticipants',
-            groupCallId: this.activeCallId,
-            participants: [{
-              id: this.localTgId,
-              isSelf: true,
-              isMuted: false,
-              amplitude: Math.min(1, avg / 90),
-              source: this.localSourceId,
-            }],
+        for (let i = 0; i < this.localBuf.length; i += 1) sum += this.localBuf[i];
+        const avg = sum / this.localBuf.length;
+        if (avg > 14) {
+          this.localWasSpeaking = true;
+          updates.push({
+            id: this.localTgId,
+            isSelf: true,
+            isMuted: false,
+            amplitude: Math.min(1, avg / 90),
+            source: this.localSourceId,
+          });
+        } else if (this.localWasSpeaking) {
+          this.localWasSpeaking = false;
+          updates.push({
+            id: this.localTgId,
+            isSelf: true,
+            isMuted: false,
+            amplitude: 0,
+            source: this.localSourceId,
           });
         }
-      }, 250);
+      }
+
+      this.remoteAnalysersByTgId.forEach((entry, tgId) => {
+        try {
+          entry.analyser.getByteFrequencyData(entry.buf);
+          let sum = 0;
+          for (let i = 0; i < entry.buf.length; i += 1) sum += entry.buf[i];
+          const avg = sum / entry.buf.length;
+          if (avg > 14) {
+            entry.wasSpeaking = true;
+            updates.push({
+              id: tgId,
+              isSelf: false,
+              isMuted: false,
+              amplitude: Math.min(1, avg / 90),
+            });
+          } else if (entry.wasSpeaking) {
+            entry.wasSpeaking = false;
+            updates.push({
+              id: tgId,
+              isSelf: false,
+              isMuted: false,
+              amplitude: 0,
+            });
+          }
+        } catch {
+          // ignore transient analyser read errors
+        }
+      });
+
+      if (updates.length > 0) {
+        this.onApiUpdate({
+          '@type': 'updateGroupCallParticipants',
+          groupCallId: this.activeCallId,
+          participants: updates,
+        });
+      }
+    }, 250);
+  }
+
+  private attachRemoteAudioAnalyser(tgId: string, stream: MediaStream) {
+    if (!tgId || tgId === this.localTgId) return;
+    this.detachRemoteAudioAnalyser(tgId);
+    const ctx = this.ensureAudioContext();
+    if (!ctx || typeof ctx.createMediaStreamSource !== 'function') return;
+    try {
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const buf = new Uint8Array(analyser.frequencyBinCount);
+      this.remoteAnalysersByTgId.set(tgId, {
+        stream,
+        source,
+        analyser,
+        buf,
+        wasSpeaking: false,
+      });
+      this.ensureSpeakingInterval();
+    } catch {
+      // ignore audio context errors in restricted environments
+    }
+  }
+
+  private detachRemoteAudioAnalyser(tgId: string) {
+    const entry = this.remoteAnalysersByTgId.get(tgId);
+    if (!entry) return;
+    const wasSpeaking = entry.wasSpeaking;
+    entry.wasSpeaking = false;
+    try {
+      entry.source.disconnect();
+      entry.analyser.disconnect();
+    } catch {
+      // ignore
+    }
+    this.remoteAnalysersByTgId.delete(tgId);
+    if (wasSpeaking && this.activeCallId && this.onApiUpdate) {
+      this.onApiUpdate({
+        '@type': 'updateGroupCallParticipants',
+        groupCallId: this.activeCallId,
+        participants: [{
+          id: tgId,
+          isSelf: false,
+          isMuted: false,
+          amplitude: 0,
+        }],
+      });
+    }
+    if (!this.analyser && this.remoteAnalysersByTgId.size === 0 && this.speakingInterval) {
+      window.clearInterval(this.speakingInterval);
+      this.speakingInterval = undefined;
+    }
+  }
+
+  private startSpeakingMonitor(stream: MediaStream) {
+    const ctx = this.ensureAudioContext();
+    if (!ctx) return;
+    try {
+      const source = ctx.createMediaStreamSource(stream);
+      this.analyser = ctx.createAnalyser();
+      this.analyser.fftSize = 256;
+      source.connect(this.analyser);
+      this.localBuf = new Uint8Array(this.analyser.frequencyBinCount);
+      this.localWasSpeaking = false;
+      this.ensureSpeakingInterval();
     } catch {
       // ignore audio context errors in restricted environments
     }
@@ -362,18 +735,48 @@ class FdbGroupCallMeshManager {
       window.clearInterval(this.speakingInterval);
       this.speakingInterval = undefined;
     }
+    this.remoteAnalysersByTgId.forEach((entry) => {
+      try {
+        entry.source.disconnect();
+        entry.analyser.disconnect();
+      } catch {
+        // ignore
+      }
+    });
+    this.remoteAnalysersByTgId.clear();
     if (this.audioCtx) {
       this.audioCtx.close().catch(() => undefined);
       this.audioCtx = undefined;
     }
     this.analyser = undefined;
+    this.localBuf = undefined;
+    this.localWasSpeaking = false;
   }
 
   public async syncParticipants(participants: GroupCallParticipant[]) {
     if (!this.activeCallId || !this.localUid) return;
-    this.knownParticipantTgIds = participants
-      .filter((p) => p.id && !p.isLeft)
-      .map((p) => p.id);
+    const activeTgIds = new Set<string>(
+      participants
+        .filter((p) => p.id && !p.isLeft)
+        .map((p) => p.id),
+    );
+    this.knownParticipantTgIds = Array.from(activeTgIds);
+
+    // Prune departed remote participants in both SFU and P2P modes (Pion standby tracks can outlive peer leave)
+    const trackedRemoteTgIds = new Set<string>([
+      ...this.remoteStreamsByTgId.keys(),
+      ...this.remoteAnalysersByTgId.keys(),
+      ...this.sfuAudioElByTgId.keys(),
+    ]);
+    for (const tgId of trackedRemoteTgIds) {
+      if (!tgId || tgId === this.localTgId) continue;
+      if (!activeTgIds.has(tgId)) {
+        this.detachRemoteAudioAnalyser(tgId);
+        this.removeSfuAudioElement(tgId);
+        this.remoteStreamsByTgId.delete(tgId);
+      }
+    }
+
     // When connected to unified fadianbao-sfu, media flows via single SFU PeerConnection (no P2P mesh glare)
     if (this.isSfuMode && this.sfuPc) return;
 
@@ -440,11 +843,13 @@ class FdbGroupCallMeshManager {
             el.autoplay = true;
             (el as any).playsInline = true;
             el.muted = this.isSpeakerMuted;
+            el.volume = this.volumeByTgId.get(peerTgId) ?? 1;
             sess.audioEl = el;
           }
           sess.audioEl.srcObject = incomingStream;
-          sess.audioEl.play().catch(() => undefined);
+          sess.audioEl.play?.()?.catch(() => undefined);
         }
+        this.attachRemoteAudioAnalyser(peerTgId, incomingStream);
       } else if (ev.track.kind === 'video') {
         if (bucket.video && bucket.video.id !== incomingStream.id) {
           bucket.presentation = incomingStream;
@@ -541,6 +946,7 @@ class FdbGroupCallMeshManager {
         });
         const bucket = this.remoteStreamsByTgId.get(this.localTgId);
         if (bucket) bucket.video = undefined;
+        this.renegotiateAllPeers();
       }
       return this.isVideoEnabled;
     }
@@ -548,7 +954,7 @@ class FdbGroupCallMeshManager {
     if (streamType === 'presentation') {
       const next = value !== undefined ? value : !this.isPresentationEnabled;
       if (!next) {
-        this.stopScreenShare();
+        this.stopScreenShare(true);
       }
       return this.isPresentationEnabled;
     }
@@ -571,7 +977,7 @@ class FdbGroupCallMeshManager {
 
       const track = stream.getVideoTracks()[0];
       if (track) {
-        track.onended = () => this.stopScreenShare();
+        track.onended = () => this.stopScreenShare(true);
       }
       this.renegotiateAllPeers();
 
@@ -587,7 +993,8 @@ class FdbGroupCallMeshManager {
     }
   }
 
-  private stopScreenShare() {
+  private stopScreenShare(shouldRenegotiate = true) {
+    const hadScreen = Boolean(this.screenStream || this.isPresentationEnabled);
     this.isPresentationEnabled = false;
     if (this.screenStream) {
       this.screenStream.getTracks().forEach((t) => t.stop());
@@ -595,6 +1002,9 @@ class FdbGroupCallMeshManager {
     }
     const bucket = this.remoteStreamsByTgId.get(this.localTgId);
     if (bucket) bucket.presentation = undefined;
+    if (shouldRenegotiate && hadScreen && this.activeCallId) {
+      this.renegotiateAllPeers();
+    }
   }
 
   private renegotiateAllPeers() {
@@ -605,17 +1015,7 @@ class FdbGroupCallMeshManager {
     if (!this.sendSignal || !this.activeCallId) return;
     this.peers.forEach(async (sess, peerUid) => {
       try {
-        const existingTrackIds = new Set(sess.pc.getSenders().map((s) => s.track?.id).filter(Boolean));
-        if (this.localStream) {
-          this.localStream.getTracks().forEach((t) => {
-            if (!existingTrackIds.has(t.id)) sess.pc.addTrack(t, this.localStream!);
-          });
-        }
-        if (this.screenStream) {
-          this.screenStream.getTracks().forEach((t) => {
-            if (!existingTrackIds.has(t.id)) sess.pc.addTrack(t, this.screenStream!);
-          });
-        }
+        this.syncLocalTracksOnPc(sess.pc);
         const offer = await sess.pc.createOffer();
         await sess.pc.setLocalDescription(offer);
         await this.sendSignal!(this.activeCallId, peerUid, 'offer', offer);
@@ -641,17 +1041,30 @@ class FdbGroupCallMeshManager {
   }
 
   public setVolume(userId: string, volume: number) {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 1));
+    this.volumeByTgId.set(userId, clamped);
+    const sfuAudioEl = this.sfuAudioElByTgId.get(userId);
+    if (sfuAudioEl) {
+      sfuAudioEl.volume = clamped;
+    }
     const uid = this.tgToUid ? this.tgToUid(userId) : userId;
     const sess = uid ? this.peers.get(uid) : undefined;
     if (sess?.audioEl) {
-      sess.audioEl.volume = Math.max(0, Math.min(1, volume));
+      sess.audioEl.volume = clamped;
     }
+  }
+
+  public getSfuAudioElement(userId: string): HTMLAudioElement | undefined {
+    return this.sfuAudioElByTgId.get(userId);
   }
 
   public toggleSpeaker(): boolean {
     this.isSpeakerMuted = !this.isSpeakerMuted;
     this.peers.forEach((sess) => {
       if (sess.audioEl) sess.audioEl.muted = this.isSpeakerMuted;
+    });
+    this.sfuAudioElByTgId.forEach((el) => {
+      el.muted = this.isSpeakerMuted;
     });
     this.sfuAudioEls.forEach((el) => {
       el.muted = this.isSpeakerMuted;
@@ -664,6 +1077,7 @@ class FdbGroupCallMeshManager {
   }
 
   private closePeer(uid: string, sess: PeerMeshSession) {
+    this.detachRemoteAudioAnalyser(sess.peerTgId);
     try {
       sess.pc.close();
     } catch {
@@ -679,7 +1093,7 @@ class FdbGroupCallMeshManager {
 
   public leave() {
     this.stopSpeakingMonitor();
-    this.stopScreenShare();
+    this.stopScreenShare(false);
     if (this.localStream) {
       this.localStream.getTracks().forEach((t) => t.stop());
       this.localStream = undefined;
@@ -688,11 +1102,17 @@ class FdbGroupCallMeshManager {
       try { this.sfuPc.close(); } catch { /* ignore */ }
       this.sfuPc = undefined;
     }
+    this.sfuAudioElByTgId.forEach((el) => {
+      el.srcObject = null;
+      el.remove();
+    });
+    this.sfuAudioElByTgId.clear();
     this.sfuAudioEls.forEach((el) => {
       el.srcObject = null;
       el.remove();
     });
     this.sfuAudioEls = [];
+    this.volumeByTgId.clear();
     this.isSfuMode = false;
     this.activeGroupId = '';
     this.knownParticipantTgIds = [];

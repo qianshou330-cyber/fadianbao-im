@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.17';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.18';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.17：官方 Web A 动效与核心特性对齐（表情回应与发送特效、圆形短视频、媒体剧透、问答投票、语音转文字、SFU 多人群通话）、+721 条中文补齐及 59 项功能开关零绕过与多标签实时同步',
+          changelog: 'v4.6.18：Round 27 全链路深度对齐（历史回应/定时免打扰持久化、官方渐变聊天主题、转发头与 282 套内置大动态表情及 3D 骰子、内部深链与媒体/定时编辑、小程序 CloudStorage 桥接、SFU 多路视频与单人音量、64 项布尔总控零绕过）',
         }, null, 2),
       });
     },

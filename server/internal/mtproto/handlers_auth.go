@@ -863,21 +863,24 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if !createdAt.IsZero() {
 			createdTS = int(createdAt.Unix())
 		}
+		curAuthSettings := g.loadSessionAuthSettings(r.ctx, u.UID, curDBSid)
 		auths := []tg.Authorization{
 			{
-				Current:       true,
-				OfficialApp:   true,
-				Hash:          0,
-				DeviceModel:   curBrandedDev,
-				Platform:      cleanCurPlat,
-				SystemVersion: curSysVer,
-				APIID:         curAPIID,
-				AppName:       curAppName,
-				AppVersion:    curAppVer,
-				DateCreated:   createdTS,
-				DateActive:    now,
-				IP:            "安全加密连接",
-				Country:       "安全加密连接",
+				Current:                   true,
+				OfficialApp:               true,
+				EncryptedRequestsDisabled: curAuthSettings.EncryptedRequestsDisabled,
+				CallRequestsDisabled:      curAuthSettings.CallRequestsDisabled,
+				Hash:                      0,
+				DeviceModel:               curBrandedDev,
+				Platform:                  cleanCurPlat,
+				SystemVersion:             curSysVer,
+				APIID:                     curAPIID,
+				AppName:                   curAppName,
+				AppVersion:                curAppVer,
+				DateCreated:               createdTS,
+				DateActive:                now,
+				IP:                        "安全加密连接",
+				Country:                   "安全加密连接",
 			},
 		}
 		staleCutoff := nowTime.Add(-30 * 24 * time.Hour)
@@ -918,20 +921,23 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				sv = cleanPlat
 			}
 			sAPIID, sAppName, sAppVer, sBrandedDev := resolveAuthorizationBranding(0, cleanPlat, cleanDev, s.AppVersion)
+			sAuthSettings := g.loadSessionAuthSettings(r.ctx, u.UID, s.SessionID)
 			auths = append(auths, tg.Authorization{
-				Hash:          g.sessionHash(s.SessionID),
-				OfficialApp:   true,
-				Unconfirmed:   s.Unconfirmed,
-				DeviceModel:   sBrandedDev,
-				Platform:      cleanPlat,
-				SystemVersion: sv,
-				APIID:         sAPIID,
-				AppName:       sAppName,
-				AppVersion:    sAppVer,
-				DateCreated:   int(s.CreatedAt.Unix()),
-				DateActive:    int(lastAct.Unix()),
-				IP:            "安全加密连接",
-				Country:       "安全加密连接",
+				Hash:                      g.sessionHash(s.SessionID),
+				OfficialApp:               true,
+				Unconfirmed:               s.Unconfirmed,
+				EncryptedRequestsDisabled: sAuthSettings.EncryptedRequestsDisabled,
+				CallRequestsDisabled:      sAuthSettings.CallRequestsDisabled,
+				DeviceModel:               sBrandedDev,
+				Platform:                  cleanPlat,
+				SystemVersion:             sv,
+				APIID:                     sAPIID,
+				AppName:                   sAppName,
+				AppVersion:                sAppVer,
+				DateCreated:               int(s.CreatedAt.Unix()),
+				DateActive:                int(lastAct.Unix()),
+				IP:                        "安全加密连接",
+				Country:                   "安全加密连接",
 			})
 		}
 		if len(toRevoke) > 0 {
@@ -945,8 +951,12 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				}
 			}()
 		}
+		ttlDays := 365
+		if d, err := g.store.GetSessionTTL(r.ctx, u.UID); err == nil && d > 0 {
+			ttlDays = d
+		}
 		return &tg.AccountAuthorizations{
-			AuthorizationTTLDays: 365,
+			AuthorizationTTLDays: ttlDays,
 			Authorizations:       auths,
 		}, true, nil
 
@@ -1038,6 +1048,42 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				}
 			}
 		}
+		encVal, hasEnc := req.GetEncryptedRequestsDisabled()
+		callVal, hasCall := req.GetCallRequestsDisabled()
+		if hasEnc || hasCall {
+			targetSID := ""
+			if req.Hash == 0 {
+				_, _, _, _, _, _, curDBSid := r.session.getClientMeta()
+				if curDBSid == "" {
+					curDBSid = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
+				}
+				targetSID = curDBSid
+			} else {
+				sessions, _ := g.store.ListSessions(r.ctx, u.UID)
+				for _, s := range sessions {
+					if s.RevokedAt != nil {
+						continue
+					}
+					if g.sessionHash(s.SessionID) == req.Hash {
+						targetSID = s.SessionID
+						break
+					}
+				}
+			}
+			if targetSID == "" {
+				return nil, true, tgerr.New(400, "HASH_INVALID")
+			}
+			st := g.loadSessionAuthSettings(r.ctx, u.UID, targetSID)
+			if hasEnc {
+				st.EncryptedRequestsDisabled = encVal
+			}
+			if hasCall {
+				st.CallRequestsDisabled = callVal
+			}
+			if err := g.saveSessionAuthSettings(r.ctx, u.UID, targetSID, st); err != nil {
+				return nil, true, tgerr.New(500, "AUTH_SETTINGS_SAVE_FAILED")
+			}
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.AccountSetAuthorizationTTLRequestTypeID:
@@ -1049,14 +1095,36 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		days := req.AuthorizationTTLDays
-		if days <= 0 {
-			days = 365
+		if err := g.store.SetSessionTTL(r.ctx, u.UID, req.AuthorizationTTLDays); err != nil {
+			return nil, true, tgerr.New(500, "SESSION_TTL_SAVE_FAILED")
 		}
-		_ = g.store.SetAccountTTL(r.ctx, u.UID, days)
 		return &tg.BoolTrue{}, true, nil
 	}
 	return nil, false, nil
+}
+
+type storedSessionAuthSettings struct {
+	CallRequestsDisabled      bool `json:"call_requests_disabled,omitempty"`
+	EncryptedRequestsDisabled bool `json:"encrypted_requests_disabled,omitempty"`
+}
+
+func (g *Gateway) loadSessionAuthSettings(ctx context.Context, uid, sid string) storedSessionAuthSettings {
+	var out storedSessionAuthSettings
+	if g.store == nil || uid == "" || sid == "" {
+		return out
+	}
+	if raw, err := g.store.GetSystemKV(ctx, "auth_settings:"+uid+":"+sid); err == nil && strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	return out
+}
+
+func (g *Gateway) saveSessionAuthSettings(ctx context.Context, uid, sid string, st storedSessionAuthSettings) error {
+	if g.store == nil || uid == "" || sid == "" {
+		return nil
+	}
+	raw, _ := json.Marshal(st)
+	return g.store.SetSystemKV(ctx, "auth_settings:"+uid+":"+sid, string(raw))
 }
 
 const maxQRLoginTokens = 5000

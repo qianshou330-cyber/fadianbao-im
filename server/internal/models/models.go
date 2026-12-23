@@ -65,10 +65,10 @@ func IsSystemUser(uid, role string) bool {
 }
 
 // IsGlobalNonBypassFlag reports whether flagKey applies globally to ALL users including admins
-// (never bypassed by admin_bypass_flags). Call & voice-transcription toggles apply globally to everyone.
+// (never bypassed by admin_bypass_flags). Call, voice-transcription, and custom-proxy toggles apply globally to everyone.
 func IsGlobalNonBypassFlag(flagKey string) bool {
 	switch flagKey {
-	case "allow_voice_call", "allow_video_call", "allow_group_call", "allow_voice_transcription":
+	case "allow_voice_call", "allow_video_call", "allow_group_call", "allow_voice_transcription", "allow_custom_proxy":
 		return true
 	default:
 		return false
@@ -96,6 +96,7 @@ type User struct {
 	DisabledReason       string     `json:"disabled_reason,omitempty"`
 	OnlinePrivacy        string     `json:"online_privacy"` // everyone | contacts | nobody
 	AccountTTLDays       int        `json:"account_ttl_days,omitempty"`
+	SessionTTLDays       int        `json:"session_ttl_days,omitempty"`
 	DefaultHistoryTTLSec int        `json:"default_history_ttl_sec,omitempty"`
 	DefaultReaction      string     `json:"default_reaction,omitempty"`
 	LastSeenAt           *time.Time `json:"last_seen_at,omitempty"`
@@ -263,8 +264,14 @@ type FeatureFlags struct {
 	AllowChatFolders        bool   `json:"allow_chat_folders"`
 	AllowChatThemes         bool   `json:"allow_chat_themes"`
 	AllowQRLogin            bool   `json:"allow_qr_login"`
-	VoiceCallPolicy         string `json:"voice_call_policy,omitempty"`
-	AntiRecallMode          string `json:"anti_recall_mode,omitempty"`
+	// v4.6.18 (Round 27): Full 64-Flag Enterprise Matrix (+5 -> Total 64 boolean + 2 policies = 66 keys)
+	AllowLocationShare   bool   `json:"allow_location_share"`
+	AllowContactShare    bool   `json:"allow_contact_share"`
+	AllowCustomProxy     bool   `json:"allow_custom_proxy"`
+	AllowCloudDrafts     bool   `json:"allow_cloud_drafts"`
+	AllowChannelComments bool   `json:"allow_channel_comments"`
+	VoiceCallPolicy      string `json:"voice_call_policy,omitempty"`
+	AntiRecallMode       string `json:"anti_recall_mode,omitempty"`
 }
 
 func DefaultFeatureFlags() FeatureFlags {
@@ -328,14 +335,19 @@ func DefaultFeatureFlags() FeatureFlags {
 		AllowChatFolders:        true,
 		AllowChatThemes:         true,
 		AllowQRLogin:            true,
+		AllowLocationShare:      false,
+		AllowContactShare:       false,
+		AllowCustomProxy:        false,
+		AllowCloudDrafts:        true,
+		AllowChannelComments:    true,
 		VoiceCallPolicy:         VoiceCallPolicyAdminToMember,
 		AntiRecallMode:          AntiRecallModeHideMemberRevoke,
 	}
 }
 
 // UnmarshalFeatureFlagsWithDefaults unmarshals stored features_json on top of DefaultFeatureFlags()
-// so legacy 49-key production JSON retains all 49 persisted flags untouched while missing new keys
-// safely inherit their v4.6.17 defaults (zero production override).
+// so legacy 59-key production JSON retains all 59 persisted flags untouched while missing new keys
+// safely inherit their v4.6.18 defaults (zero production override).
 func UnmarshalFeatureFlagsWithDefaults(raw []byte) (FeatureFlags, error) {
 	f := DefaultFeatureFlags()
 	if len(strings.TrimSpace(string(raw))) == 0 {
@@ -347,10 +359,10 @@ func UnmarshalFeatureFlagsWithDefaults(raw []byte) (FeatureFlags, error) {
 	return f, nil
 }
 
-// EffectiveFeatureFlagsForRole computes the role-resolved 59-flag view matching MTProto help.getAppConfig,
+// EffectiveFeatureFlagsForRole computes the role-resolved 64-flag view matching MTProto help.getAppConfig,
 // REST /api/v1/config/public, /api/v1/features, and WS config.updated.
-// Global non-bypass flags (voice/video/group calls, voice transcription), registration, and screenshot notify
-// are NEVER blindly overridden by admin_bypass_flags.
+// Global non-bypass flags (voice/video/group calls, voice transcription, custom proxy), registration,
+// and screenshot notify are NEVER blindly overridden by admin_bypass_flags.
 func EffectiveFeatureFlagsForRole(s SystemSettings, role string) FeatureFlags {
 	f := s.Features
 	isAdmin := IsAdminRole(role)
@@ -418,6 +430,11 @@ func EffectiveFeatureFlagsForRole(s SystemSettings, role string) FeatureFlags {
 	f.AllowChatFolders = flagBool(f.AllowChatFolders)
 	f.AllowChatThemes = flagBool(f.AllowChatThemes)
 	f.AllowQRLogin = flagBool(f.AllowQRLogin)
+	f.AllowLocationShare = flagBool(f.AllowLocationShare)
+	f.AllowContactShare = flagBool(f.AllowContactShare)
+	// AllowCustomProxy is a global non-bypass flag (never overridden by admin_bypass_flags).
+	f.AllowCloudDrafts = flagBool(f.AllowCloudDrafts)
+	f.AllowChannelComments = flagBool(f.AllowChannelComments)
 	f.VoiceCallPolicy = EffectiveVoiceCallPolicy(s)
 	f.AntiRecallMode = EffectiveAntiRecallMode(s)
 	return f
@@ -543,6 +560,16 @@ func (f FeatureFlags) IsEnabled(key string) bool {
 		return f.AllowChatThemes
 	case "allow_qr_login":
 		return f.AllowQRLogin
+	case "allow_location_share":
+		return f.AllowLocationShare
+	case "allow_contact_share":
+		return f.AllowContactShare
+	case "allow_custom_proxy":
+		return f.AllowCustomProxy
+	case "allow_cloud_drafts":
+		return f.AllowCloudDrafts
+	case "allow_channel_comments":
+		return f.AllowChannelComments
 	default:
 		return true
 	}
@@ -798,12 +825,14 @@ type DialogSummary struct {
 	LastReadInboxMsgAt    *time.Time    `json:"last_read_inbox_msg_at,omitempty"`
 	IsPinned            bool          `json:"is_pinned"`
 	IsArchived          bool          `json:"is_archived"`
-	IsMuted             bool          `json:"is_muted"`
-	MuteUntil           *time.Time    `json:"mute_until,omitempty"`
-	MarkedUnread        bool          `json:"marked_unread"`
-	ProtectContent      bool          `json:"protect_content"`
-	DraftText           string        `json:"draft_text,omitempty"`
-	DraftReplyTo        string        `json:"draft_reply_to,omitempty"`
+	IsMuted              bool          `json:"is_muted"`
+	MuteUntil            *time.Time    `json:"mute_until,omitempty"`
+	UnreadMentionsCount  int           `json:"unread_mentions_count,omitempty"`
+	UnreadReactionsCount int           `json:"unread_reactions_count,omitempty"`
+	MarkedUnread         bool          `json:"marked_unread"`
+	ProtectContent       bool          `json:"protect_content"`
+	DraftText            string        `json:"draft_text,omitempty"`
+	DraftReplyTo         string        `json:"draft_reply_to,omitempty"`
 }
 
 type ChannelReadState struct {
@@ -850,9 +879,10 @@ type AuditMessage struct {
 	ExpiresAt          *time.Time `json:"expires_at,omitempty"`
 	ViewsCount         int        `json:"views_count"`
 	CommentCount       int        `json:"comment_count"`
-	LinkPreviewJSON    string     `json:"link_preview_json,omitempty"`
-	TGMsgID            int        `json:"tg_msg_id,omitempty"`
-	CreatedAt          time.Time  `json:"created_at"`
+	LinkPreviewJSON    string              `json:"link_preview_json,omitempty"`
+	Reactions          map[string][]string `json:"reactions,omitempty"`
+	TGMsgID            int                 `json:"tg_msg_id,omitempty"`
+	CreatedAt          time.Time           `json:"created_at"`
 }
 
 type ChannelComment struct {
@@ -1344,6 +1374,7 @@ type UserStory struct {
 	AllowUserIDs   []string   `json:"allow_user_ids,omitempty"`
 	BlockUserIDs   []string   `json:"block_user_ids,omitempty"`
 	IsPinned       bool       `json:"is_pinned"`
+	IsPinnedToTop  bool       `json:"is_pinned_to_top,omitempty"`
 	IsEdited       bool       `json:"is_edited,omitempty"`
 	EditedAt       *time.Time `json:"edited_at,omitempty"`
 	ViewsCount     int        `json:"views_count"`
@@ -1366,11 +1397,14 @@ type StoryViewer struct {
 
 type GroupCall struct {
 	CallID           string                 `json:"call_id"`
+	IntID            int64                  `json:"int_id,omitempty"`
 	GroupID          string                 `json:"group_id"`
 	CreatorUID       string                 `json:"creator_uid"`
 	Title            string                 `json:"title"`
 	IsActive         bool                   `json:"is_active"`
 	IsVideo          bool                   `json:"is_video"`
+	JoinMuted        bool                   `json:"join_muted"`
+	Version          int                    `json:"version,omitempty"`
 	ParticipantCount int                    `json:"participant_count"`
 	Participants     []GroupCallParticipant `json:"participants,omitempty"`
 	CreatedAt        time.Time              `json:"created_at"`
@@ -1378,16 +1412,24 @@ type GroupCall struct {
 }
 
 type GroupCallParticipant struct {
-	CallID       string    `json:"call_id"`
-	UID          string    `json:"uid"`
-	Username     string    `json:"username,omitempty"`
-	Nickname     string    `json:"nickname,omitempty"`
-	AvatarURL    string    `json:"avatar_url,omitempty"`
-	IsMuted      bool      `json:"is_muted"`
-	IsHandRaised bool      `json:"is_hand_raised"`
-	IsPresenting bool      `json:"is_presenting"`
-	IsVideoOn    bool      `json:"is_video_on"`
-	JoinedAt     time.Time `json:"joined_at"`
+	CallID             string    `json:"call_id"`
+	UID                string    `json:"uid"`
+	Username           string    `json:"username,omitempty"`
+	Nickname           string    `json:"nickname,omitempty"`
+	AvatarURL          string    `json:"avatar_url,omitempty"`
+	IsMuted            bool      `json:"is_muted"`
+	IsHandRaised       bool      `json:"is_hand_raised"`
+	IsPresenting       bool      `json:"is_presenting"`
+	IsVideoOn          bool      `json:"is_video_on"`
+	Source             int       `json:"source,omitempty"`
+	VideoSSRCsJSON     string    `json:"video_ssrcs_json,omitempty"`
+	PresentationSource int       `json:"presentation_source,omitempty"`
+	VideoPaused        bool      `json:"video_paused"`
+	PresentationPaused bool      `json:"presentation_paused"`
+	CanSelfUnmute      bool      `json:"can_self_unmute"`
+	RaiseHandRating    int64     `json:"raise_hand_rating,omitempty"`
+	Volume             int       `json:"volume,omitempty"`
+	JoinedAt           time.Time `json:"joined_at"`
 }
 
 type ChannelStatsPoint struct {
@@ -1422,7 +1464,7 @@ type MessageSearchFilter struct {
 	ChannelKey  string
 	ChannelType uint8
 	Query       string
-	MediaFilter string // "" | media | photo | video | document | link | audio | voice | round
+	MediaFilter string // "" | media | photo | video | document | link | audio | voice | round | round_video | gif | polls
 	FromUID     string
 	MinDate     *time.Time
 	MaxDate     *time.Time

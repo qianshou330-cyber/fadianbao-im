@@ -37,6 +37,7 @@ type storedDialogFilterMeta struct {
 	IsChatlist      bool                `json:"is_chatlist,omitempty"`
 	HasMyInvites    bool                `json:"has_my_invites,omitempty"`
 	ChatlistSlug    string              `json:"chatlist_slug,omitempty"`
+	HiddenUpdateSig string              `json:"hidden_update_sig,omitempty"`
 	PinnedPeers     []models.FolderItem `json:"pinned_peers,omitempty"`
 	ExcludePeers    []models.FolderItem `json:"exclude_peers,omitempty"`
 }
@@ -133,12 +134,22 @@ func (g *Gateway) buildDialogFilterClass(ctx context.Context, f models.Folder, f
 }
 
 func extractChatlistSlug(raw string) string {
+	return extractChatlistSlugWithDomain(raw, "")
+}
+
+func extractChatlistSlugWithDomain(raw, domain string) string {
 	s := strings.TrimSpace(raw)
-	for _, p := range []string{
+	prefixes := []string{
 		"https://aiwl2027.com/addlist/", "http://aiwl2027.com/addlist/",
 		"https://fdb.im/addlist/", "http://fdb.im/addlist/",
 		"https://t.me/addlist/", "http://t.me/addlist/",
-	} {
+	}
+	if d := strings.TrimSpace(domain); d != "" {
+		prefixes = append([]string{
+			"https://" + d + "/addlist/", "http://" + d + "/addlist/",
+		}, prefixes...)
+	}
+	for _, p := range prefixes {
 		if strings.HasPrefix(s, p) {
 			s = strings.TrimPrefix(s, p)
 			break
@@ -148,6 +159,17 @@ func extractChatlistSlug(raw string) string {
 		s = s[idx+1:]
 	}
 	return strings.TrimSpace(s)
+}
+
+// decodeReactionKeyR27 decodes "ce:<id>", legacy "custom:<id>", and standard emoji strings.
+func decodeReactionKeyR27(key string) tg.ReactionClass {
+	trimmed := strings.TrimSpace(key)
+	if strings.HasPrefix(trimmed, "custom:") {
+		if docID, err := strconv.ParseInt(strings.TrimPrefix(trimmed, "custom:"), 10, 64); err == nil && docID != 0 {
+			return &tg.ReactionCustomEmoji{DocumentID: docID}
+		}
+	}
+	return decodeReactionKey(trimmed)
 }
 
 type builtinWallpaperDef struct {
@@ -596,6 +618,9 @@ func (g *Gateway) commitStoryMediaInput(ctx context.Context, me *models.User, me
 		if err != nil || mf == nil || (mf.UploaderUID != me.UID && !models.IsAdminRole(me.Role)) {
 			return nil, tgerr.New(403, "STORY_MEDIA_INVALID")
 		}
+		if err := g.checkTTLMediaReuseBlocked(ctx, goFID); err != nil {
+			return nil, err
+		}
 		res.MediaFileID = goFID
 		res.MediaURL = "/api/v1/media/" + goFID
 		res.MediaType = "photo"
@@ -613,6 +638,9 @@ func (g *Gateway) commitStoryMediaInput(ctx context.Context, me *models.User, me
 		mf, err := g.store.GetMediaFile(ctx, goFID)
 		if err != nil || mf == nil || (mf.UploaderUID != me.UID && !models.IsAdminRole(me.Role)) {
 			return nil, tgerr.New(403, "STORY_MEDIA_INVALID")
+		}
+		if err := g.checkTTLMediaReuseBlocked(ctx, goFID); err != nil {
+			return nil, err
 		}
 		res.MediaFileID = goFID
 		res.MediaURL = "/api/v1/media/" + goFID
@@ -919,7 +947,7 @@ func (g *Gateway) mapStoryItem(ctx context.Context, st models.UserStory, viewerU
 	}
 
 	item := &tg.StoryItem{
-		Pinned:           st.IsPinned,
+		Pinned:           st.IsPinned || st.IsPinnedToTop,
 		Public:           st.Privacy == "everybody" || st.Privacy == "",
 		Contacts:         st.Privacy == "contacts",
 		CloseFriends:     st.Privacy == "close_friends",
@@ -953,7 +981,7 @@ func (g *Gateway) mapStoryItem(ctx context.Context, st models.UserStory, viewerU
 		item.SetViews(sv)
 	}
 	if strings.TrimSpace(st.MyReaction) != "" {
-		item.SetSentReaction(&tg.ReactionEmoji{Emoticon: strings.TrimSpace(st.MyReaction)})
+		item.SetSentReaction(decodeReactionKeyR27(st.MyReaction))
 	}
 	return item
 }
@@ -1077,7 +1105,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Filter: g.buildDialogFilterClass(r.ctx, *folder, filterID, true),
 			Invite: tg.ExportedChatlistInvite{
 				Title: title,
-				URL:   "https://aiwl2027.com/addlist/" + slug,
+				URL:   "https://" + g.cfg.LinkDomain() + "/addlist/" + slug,
 				Peers: tgPeers,
 			},
 		}, true, nil
@@ -1091,7 +1119,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		slug := extractChatlistSlug(req.Slug)
+		slug := extractChatlistSlugWithDomain(req.Slug, g.cfg.LinkDomain())
 		inv, err := g.store.GetChatlistInvite(r.ctx, slug)
 		if err != nil || inv == nil {
 			return nil, true, tgerr.New(400, "INVITE_SLUG_EXPIRED")
@@ -1149,7 +1177,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		slug := extractChatlistSlug(req.Slug)
+		slug := extractChatlistSlugWithDomain(req.Slug, g.cfg.LinkDomain())
 		inv, err := g.store.GetChatlistInvite(r.ctx, slug)
 		if err != nil || inv == nil {
 			return nil, true, tgerr.New(400, "INVITE_SLUG_EXPIRED")
@@ -1247,11 +1275,16 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		upd := &tg.UpdateDialogFilter{ID: nextFID}
 		upd.SetFilter(g.buildDialogFilterClass(r.ctx, *f, nextFID, false))
-		return &tg.Updates{
+		nowSec := int(time.Now().Unix())
+		resp := &tg.Updates{
 			Updates: []tg.UpdateClass{upd},
 			Chats:   chats,
-			Date:    int(time.Now().Unix()),
-		}, true, nil
+			Date:    nowSec,
+		}
+		g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return resp
+		})
+		return resp, true, nil
 
 	case tg.ChatlistsGetExportedInvitesRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -1267,6 +1300,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		all, _ := g.store.ListChatlistInvites(r.ctx, me.UID)
 		var out []tg.ExportedChatlistInvite
 		chatMap := map[int64]tg.ChatClass{}
+		linkDomain := g.cfg.LinkDomain()
 		for _, inv := range all {
 			if req.Chatlist.FilterID > 0 && inv.FolderID != "" && inv.FolderID != folderID && inv.FolderID != legacyFolderID {
 				continue
@@ -1281,7 +1315,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}
 			out = append(out, tg.ExportedChatlistInvite{
 				Title: inv.Title,
-				URL:   "https://aiwl2027.com/addlist/" + inv.Slug,
+				URL:   "https://" + linkDomain + "/addlist/" + inv.Slug,
 				Peers: peers,
 			})
 		}
@@ -1303,8 +1337,42 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		slug := extractChatlistSlug(req.Slug)
+		slug := extractChatlistSlugWithDomain(req.Slug, g.cfg.LinkDomain())
+		existing, gErr := g.store.GetChatlistInvite(r.ctx, slug)
+		if gErr != nil || existing == nil || existing.OwnerUID != me.UID {
+			return nil, true, tgerr.New(400, "INVITE_SLUG_INVALID")
+		}
 		_ = g.store.DeleteChatlistInvite(r.ctx, me.UID, slug)
+		// Clear HasMyInvites if no invites remain for this folder.
+		folderID := mtprotoFolderID(me.UID, req.Chatlist.FilterID)
+		legacyFolderID := legacyMTProtoFolderID(req.Chatlist.FilterID)
+		remaining, _ := g.store.ListChatlistInvites(r.ctx, me.UID)
+		stillHas := false
+		for _, inv := range remaining {
+			if inv.FolderID == folderID || inv.FolderID == legacyFolderID {
+				stillHas = true
+				break
+			}
+		}
+		if !stillHas {
+			if folders, fErr := g.store.ListFolders(r.ctx, me.UID); fErr == nil {
+				for _, f := range folders {
+					if f.ID == folderID || f.ID == legacyFolderID {
+						var meta storedDialogFilterMeta
+						if strings.TrimSpace(f.FilterJSON) != "" {
+							_ = json.Unmarshal([]byte(f.FilterJSON), &meta)
+						}
+						if meta.HasMyInvites {
+							meta.HasMyInvites = false
+							if rawMeta, mErr := json.Marshal(meta); mErr == nil {
+								_ = g.store.UpdateFolderFilterJSON(r.ctx, me.UID, f.ID, string(rawMeta))
+							}
+						}
+						break
+					}
+				}
+			}
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.ChatlistsLeaveChatlistRequestTypeID:
@@ -1325,10 +1393,311 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				_ = g.store.RemoveGroupMember(r.ctx, rp.TargetID, me.UID)
 			}
 		}
-		return &tg.Updates{
+		leaveResp := &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateDialogFilter{ID: req.Chatlist.FilterID}},
 			Date:    int(time.Now().Unix()),
+		}
+		g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return leaveResp
+		})
+		return leaveResp, true, nil
+
+	case tg.ChatlistsEditExportedInviteRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_shared_folders") {
+			return nil, true, tgerr.New(403, "CHATLISTS_DISABLED_BY_ADMIN")
+		}
+		var req tg.ChatlistsEditExportedInviteRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		slug := extractChatlistSlugWithDomain(req.Slug, g.cfg.LinkDomain())
+		existing, err := g.store.GetChatlistInvite(r.ctx, slug)
+		if err != nil || existing == nil || existing.OwnerUID != me.UID {
+			return nil, true, tgerr.New(400, "INVITE_SLUG_INVALID")
+		}
+		newTitle := existing.Title
+		if t, ok := req.GetTitle(); ok {
+			trimmed := strings.TrimSpace(t)
+			if trimmed != "" {
+				newTitle = trimmed
+			}
+		}
+		newGroupIDs := existing.GroupIDs
+		if inPeers, ok := req.GetPeers(); ok {
+			nextGIDs := make([]string, 0, len(inPeers))
+			seen := make(map[string]struct{}, len(inPeers))
+			for _, ip := range inPeers {
+				rp, pErr := g.resolveInputPeer(r.ctx, me, ip)
+				if pErr != nil || rp.ChannelType != models.ChannelTypeGroup {
+					continue
+				}
+				gid := rp.TargetID
+				if _, dup := seen[gid]; dup {
+					continue
+				}
+				grp, gErr := g.store.GetGroup(r.ctx, gid)
+				if gErr != nil || grp == nil || !g.store.IsGroupMember(r.ctx, gid, me.UID) {
+					return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+				}
+				if strings.TrimSpace(grp.PublicUsername) == "" && !g.hasGroupAdminRight(r.ctx, grp, me, "invite_users") {
+					return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+				}
+				seen[gid] = struct{}{}
+				nextGIDs = append(nextGIDs, gid)
+			}
+			if len(nextGIDs) == 0 {
+				return nil, true, tgerr.New(400, "PEERS_LIST_EMPTY")
+			}
+			newGroupIDs = nextGIDs
+		}
+		updatedInv := &models.ChatlistInvite{
+			Slug:      existing.Slug,
+			OwnerUID:  existing.OwnerUID,
+			FolderID:  existing.FolderID,
+			Title:     newTitle,
+			GroupIDs:  newGroupIDs,
+			CreatedAt: existing.CreatedAt,
+		}
+		if updatedInv.CreatedAt.IsZero() {
+			updatedInv.CreatedAt = time.Now()
+		}
+		if err := g.store.DeleteChatlistInvite(r.ctx, me.UID, slug); err != nil {
+			return nil, true, tgerr.New(500, "CHATLIST_EDIT_FAILED")
+		}
+		if err := g.store.CreateChatlistInvite(r.ctx, updatedInv); err != nil {
+			_ = g.store.CreateChatlistInvite(r.ctx, existing)
+			return nil, true, tgerr.New(500, "CHATLIST_EDIT_FAILED")
+		}
+		tgPeers := make([]tg.PeerClass, 0, len(newGroupIDs))
+		for _, gid := range newGroupIDs {
+			tgPeers = append(tgPeers, &tg.PeerChannel{ChannelID: g.idMap.GroupID(r.ctx, g.store, gid)})
+		}
+		return &tg.ExportedChatlistInvite{
+			Title: newTitle,
+			URL:   "https://" + g.cfg.LinkDomain() + "/addlist/" + slug,
+			Peers: tgPeers,
 		}, true, nil
+
+	case tg.ChatlistsGetLeaveChatlistSuggestionsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChatlistsGetLeaveChatlistSuggestionsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		folder := g.findMTProtoFolder(r.ctx, me.UID, req.Chatlist.FilterID)
+		if folder == nil {
+			return &tg.PeerClassVector{Elems: []tg.PeerClass{}}, true, nil
+		}
+		elems := make([]tg.PeerClass, 0, len(folder.Items))
+		seen := make(map[string]struct{}, len(folder.Items))
+		for _, it := range folder.Items {
+			if it.ChannelType != models.ChannelTypeGroup || it.ChannelID == "" {
+				continue
+			}
+			if _, dup := seen[it.ChannelID]; dup {
+				continue
+			}
+			if !g.store.IsGroupMember(r.ctx, it.ChannelID, me.UID) {
+				continue
+			}
+			seen[it.ChannelID] = struct{}{}
+			elems = append(elems, &tg.PeerChannel{ChannelID: g.idMap.GroupID(r.ctx, g.store, it.ChannelID)})
+		}
+		return &tg.PeerClassVector{Elems: elems}, true, nil
+
+	case tg.ChatlistsGetChatlistUpdatesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChatlistsGetChatlistUpdatesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_shared_folders") {
+			return &tg.ChatlistsChatlistUpdates{}, true, nil
+		}
+		folder := g.findMTProtoFolder(r.ctx, me.UID, req.Chatlist.FilterID)
+		if folder == nil {
+			return &tg.ChatlistsChatlistUpdates{}, true, nil
+		}
+		var meta storedDialogFilterMeta
+		if strings.TrimSpace(folder.FilterJSON) != "" {
+			_ = json.Unmarshal([]byte(folder.FilterJSON), &meta)
+		}
+		if strings.TrimSpace(meta.ChatlistSlug) == "" {
+			return &tg.ChatlistsChatlistUpdates{}, true, nil
+		}
+		inv, err := g.store.GetChatlistInvite(r.ctx, meta.ChatlistSlug)
+		if err != nil || inv == nil {
+			return &tg.ChatlistsChatlistUpdates{}, true, nil
+		}
+		missingGIDs := g.computeChatlistMissingGIDs(r.ctx, me.UID, folder, inv)
+		if len(missingGIDs) == 0 {
+			return &tg.ChatlistsChatlistUpdates{}, true, nil
+		}
+		sig := chatlistMissingSignature(missingGIDs)
+		if meta.HiddenUpdateSig != "" && meta.HiddenUpdateSig == sig {
+			return &tg.ChatlistsChatlistUpdates{}, true, nil
+		}
+		missingPeers := make([]tg.PeerClass, 0, len(missingGIDs))
+		chats := make([]tg.ChatClass, 0, len(missingGIDs))
+		for _, gid := range missingGIDs {
+			if grp, gErr := g.store.GetGroup(r.ctx, gid); gErr == nil && grp != nil {
+				ch := g.mapChannel(r.ctx, grp, me.UID)
+				chats = append(chats, ch)
+				missingPeers = append(missingPeers, &tg.PeerChannel{ChannelID: ch.ID})
+			}
+		}
+		return &tg.ChatlistsChatlistUpdates{
+			MissingPeers: missingPeers,
+			Chats:        chats,
+			Users:        []tg.UserClass{},
+		}, true, nil
+
+	case tg.ChatlistsJoinChatlistUpdatesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_shared_folders") {
+			return nil, true, tgerr.New(403, "CHATLISTS_DISABLED_BY_ADMIN")
+		}
+		var req tg.ChatlistsJoinChatlistUpdatesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		folder := g.findMTProtoFolder(r.ctx, me.UID, req.Chatlist.FilterID)
+		if folder == nil {
+			return nil, true, tgerr.New(400, "FILTER_ID_INVALID")
+		}
+		var meta storedDialogFilterMeta
+		if strings.TrimSpace(folder.FilterJSON) != "" {
+			_ = json.Unmarshal([]byte(folder.FilterJSON), &meta)
+		}
+		if strings.TrimSpace(meta.ChatlistSlug) == "" {
+			return nil, true, tgerr.New(400, "FILTER_NOT_SUPPORTED")
+		}
+		inv, err := g.store.GetChatlistInvite(r.ctx, meta.ChatlistSlug)
+		if err != nil || inv == nil {
+			return nil, true, tgerr.New(400, "INVITE_SLUG_EXPIRED")
+		}
+		allowedSet := make(map[string]bool, len(inv.GroupIDs))
+		for _, gid := range inv.GroupIDs {
+			allowedSet[gid] = true
+		}
+		var targetGIDs []string
+		if len(req.Peers) > 0 {
+			for _, ip := range req.Peers {
+				if rp, pErr := g.resolveInputPeer(r.ctx, me, ip); pErr == nil && rp.ChannelType == models.ChannelTypeGroup && allowedSet[rp.TargetID] {
+					targetGIDs = append(targetGIDs, rp.TargetID)
+				}
+			}
+		} else {
+			targetGIDs = g.computeChatlistMissingGIDs(r.ctx, me.UID, folder, inv)
+		}
+		existingItems := make(map[string]bool, len(folder.Items))
+		mergedItems := append([]models.FolderItem(nil), folder.Items...)
+		for _, it := range folder.Items {
+			if it.ChannelType == models.ChannelTypeGroup {
+				existingItems[it.ChannelID] = true
+			}
+		}
+		var chats []tg.ChatClass
+		for _, gid := range targetGIDs {
+			grp, gErr := g.store.GetGroup(r.ctx, gid)
+			if gErr != nil || grp == nil {
+				continue
+			}
+			if !g.store.IsGroupMember(r.ctx, gid, me.UID) {
+				if !models.IsAdminRole(me.Role) && g.store.IsGroupBanned(r.ctx, gid, me.UID) {
+					continue
+				}
+				if grp.JoinRequestRequired && !g.isGroupManager(r.ctx, grp, me) {
+					_ = g.store.CreateGroupJoinRequest(r.ctx, &models.GroupJoinRequest{
+						GroupID:    gid,
+						UserUID:    me.UID,
+						InviteSlug: meta.ChatlistSlug,
+						Status:     "pending",
+						CreatedAt:  time.Now(),
+					})
+					continue
+				}
+				_ = g.store.AddGroupMembers(r.ctx, gid, []string{me.UID})
+				if g.hub != nil {
+					g.hub.JoinGroupOnline(me.UID, gid)
+				}
+				if refreshed, rErr := g.store.GetGroup(r.ctx, gid); rErr == nil && refreshed != nil {
+					grp = refreshed
+				}
+			}
+			chats = append(chats, g.mapChannel(r.ctx, grp, me.UID))
+			if !existingItems[gid] {
+				existingItems[gid] = true
+				mergedItems = append(mergedItems, models.FolderItem{ChannelID: gid, ChannelType: models.ChannelTypeGroup})
+			}
+		}
+		if err := g.store.SetFolderItems(r.ctx, me.UID, folder.ID, mergedItems); err != nil {
+			return nil, true, tgerr.New(500, "FILTER_ITEMS_SAVE_FAILED")
+		}
+		folder.Items = mergedItems
+		if meta.HiddenUpdateSig != "" {
+			meta.HiddenUpdateSig = ""
+			if rawMeta, mErr := json.Marshal(meta); mErr == nil {
+				folder.FilterJSON = string(rawMeta)
+				_ = g.store.UpdateFolderFilterJSON(r.ctx, me.UID, folder.ID, folder.FilterJSON)
+			}
+		}
+		upd := &tg.UpdateDialogFilter{ID: req.Chatlist.FilterID}
+		upd.SetFilter(g.buildDialogFilterClass(r.ctx, *folder, req.Chatlist.FilterID, meta.HasMyInvites))
+		resp := &tg.Updates{
+			Updates: []tg.UpdateClass{upd},
+			Chats:   chats,
+			Date:    int(time.Now().Unix()),
+		}
+		g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return resp
+		})
+		return resp, true, nil
+
+	case tg.ChatlistsHideChatlistUpdatesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChatlistsHideChatlistUpdatesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		folder := g.findMTProtoFolder(r.ctx, me.UID, req.Chatlist.FilterID)
+		if folder == nil {
+			return &tg.BoolTrue{}, true, nil
+		}
+		var meta storedDialogFilterMeta
+		if strings.TrimSpace(folder.FilterJSON) != "" {
+			_ = json.Unmarshal([]byte(folder.FilterJSON), &meta)
+		}
+		if strings.TrimSpace(meta.ChatlistSlug) != "" {
+			if inv, iErr := g.store.GetChatlistInvite(r.ctx, meta.ChatlistSlug); iErr == nil && inv != nil {
+				missingGIDs := g.computeChatlistMissingGIDs(r.ctx, me.UID, folder, inv)
+				sig := chatlistMissingSignature(missingGIDs)
+				if sig == "" {
+					sig = "dismissed"
+				}
+				meta.HiddenUpdateSig = sig
+				if rawMeta, mErr := json.Marshal(meta); mErr == nil {
+					_ = g.store.UpdateFolderFilterJSON(r.ctx, me.UID, folder.ID, string(rawMeta))
+				}
+			}
+		}
+		return &tg.BoolTrue{}, true, nil
 
 	// ==================== 2. Forum Topics ====================
 
@@ -1401,20 +1770,26 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.canAccessChannel(r.ctx, me.UID, grp.GroupID, models.ChannelTypeGroup) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		isMgr := g.isGroupManager(r.ctx, grp, me)
+		if !isMgr {
 			if grp.Kind != models.GroupKindForum {
 				return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 			}
 			if me.IsMuted(time.Now()) {
 				return nil, true, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
 			}
-			if err := g.checkCanSend(r.ctx, me, rp); err != nil {
+			if err := g.checkCanSendBase(r.ctx, me, rp); err != nil {
 				return nil, true, err
 			}
 		}
 		title := strings.TrimSpace(req.Title)
 		if title == "" {
 			return nil, true, tgerr.New(400, "TOPIC_TITLE_EMPTY")
+		}
+		if !isMgr {
+			if err := g.checkAndConsumeSlowMode(r.ctx, me, rp); err != nil {
+				return nil, true, err
+			}
 		}
 		iconColor := req.IconColor
 		if iconColor == 0 {
@@ -1954,13 +2329,10 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			return nil, true, tgerr.New(403, "STORY_NOT_FOUND")
 		}
 		emoji := ""
-		switch rx := req.Reaction.(type) {
-		case *tg.ReactionEmoji:
-			emoji = strings.TrimSpace(rx.Emoticon)
-		case *tg.ReactionCustomEmoji:
-			emoji = strconv.FormatInt(rx.DocumentID, 10)
-		case *tg.ReactionEmpty, nil:
-			emoji = ""
+		if req.Reaction != nil {
+			if rk, ok := encodeReactionKey(req.Reaction); ok {
+				emoji = rk
+			}
 		}
 		if err := g.store.ReactStory(r.ctx, goID, me.UID, emoji); err != nil {
 			return nil, true, tgerr.New(500, "STORY_REACT_FAILED")
@@ -2140,7 +2512,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		storyIntID := g.idMap.MsgID(st.StoryID)
 		return &tg.ExportedStoryLink{
-			Link: fmt.Sprintf("https://aiwl2027.com/u/%s/s/%d", handle, storyIntID),
+			Link: fmt.Sprintf("https://%s/u/%s/s/%d", g.cfg.LinkDomain(), handle, storyIntID),
 		}, true, nil
 
 	case tg.StoriesDeleteStoriesRequestTypeID:
@@ -2346,17 +2718,36 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			return &tg.StoriesStories{Count: 0, Stories: []tg.StoryItemClass{}, Users: users}, true, nil
 		}
 		list, _ := g.store.ListPinnedUserStories(r.ctx, targetUID, me.UID)
+		visibleGoIDs := make(map[string]bool, len(list))
+		for _, st := range list {
+			visibleGoIDs[st.StoryID] = true
+		}
 		total := len(list)
 		page := g.paginateStoriesByOffsetID(list, req.OffsetID, req.Limit)
 		items := make([]tg.StoryItemClass, 0, len(page))
 		for _, st := range page {
 			items = append(items, g.mapStoryItem(r.ctx, st, me.UID))
 		}
-		return &tg.StoriesStories{
+		res := &tg.StoriesStories{
 			Count:   total,
 			Stories: items,
 			Users:   users,
-		}, true, nil
+		}
+		if topGoIDs, err := g.store.ListPinnedToTopStoryIDs(r.ctx, targetUID); err == nil && len(topGoIDs) > 0 {
+			topIntIDs := make([]int, 0, len(topGoIDs))
+			for _, goID := range topGoIDs {
+				if !visibleGoIDs[goID] {
+					continue
+				}
+				if sid := g.idMap.MsgID(goID); sid > 0 {
+					topIntIDs = append(topIntIDs, sid)
+				}
+			}
+			if len(topIntIDs) > 0 {
+				res.SetPinnedToTop(topIntIDs)
+			}
+		}
+		return res, true, nil
 
 	case tg.StoriesGetStoriesArchiveRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -2475,7 +2866,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				Date:   int(v.ViewedAt.Unix()),
 			}
 			if strings.TrimSpace(v.Reaction) != "" {
-				sv.SetReaction(&tg.ReactionEmoji{Emoticon: v.Reaction})
+				sv.SetReaction(decodeReactionKeyR27(v.Reaction))
 				reactCount++
 			}
 			views = append(views, sv)
@@ -2518,11 +2909,53 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.StoriesTogglePinnedToTopRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return nil, true, tgerr.New(403, "STORIES_DISABLED_BY_ADMIN")
+		}
 		var req tg.StoriesTogglePinnedToTopRequest
-		_ = req.Decode(r.buf)
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		targetUID := me.UID
+		if req.Peer != nil {
+			rp, pErr := g.resolveInputPeer(r.ctx, me, req.Peer)
+			if pErr != nil || rp.ChannelType != models.ChannelTypePerson || rp.TargetID == "" {
+				return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+			}
+			if rp.TargetID != me.UID && !models.IsAdminRole(me.Role) {
+				return nil, true, tgerr.New(403, "STORY_NOT_FOUND")
+			}
+			targetUID = rp.TargetID
+		}
+		desiredInts := capDedupIntIDs(req.ID, 3)
+		desiredSet := make(map[string]bool, len(desiredInts))
+		desiredGoIDs := make([]string, 0, len(desiredInts))
+		for _, sid := range desiredInts {
+			goID := g.idMap.ResolveGoMsgID(sid)
+			if goID == "" {
+				continue
+			}
+			st, sErr := g.store.GetStory(r.ctx, goID)
+			if sErr != nil || st == nil || st.UserUID != targetUID {
+				continue
+			}
+			desiredSet[goID] = true
+			desiredGoIDs = append(desiredGoIDs, goID)
+		}
+		existingTop, _ := g.store.ListPinnedToTopStoryIDs(r.ctx, targetUID)
+		for _, oldID := range existingTop {
+			if !desiredSet[oldID] {
+				_ = g.store.SetStoryPinnedToTop(r.ctx, targetUID, oldID, false)
+			}
+		}
+		for _, goID := range desiredGoIDs {
+			_ = g.store.SetStoryPinned(r.ctx, targetUID, goID, true)
+			_ = g.store.SetStoryPinnedToTop(r.ctx, targetUID, goID, true)
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.StoriesGetStoryReactionsListRequestTypeID:
@@ -2803,6 +3236,11 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
+		if rp.ChannelType == models.ChannelTypeGroup {
+			if grp, _ := g.store.GetGroup(r.ctx, rp.TargetID); grp != nil && grp.Kind == models.GroupKindChannel && !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
+				return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+			}
+		}
 		emoticon := ""
 		switch t := req.Theme.(type) {
 		case *tg.InputChatTheme:
@@ -3021,6 +3459,8 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				return evFilter.Info || evFilter.Settings
 			case "toggle_forum":
 				return evFilter.Forums || evFilter.Settings
+			case "slow_mode":
+				return evFilter.Settings || evFilter.Info
 			case "edit_admin":
 				return evFilter.Promote || evFilter.Demote
 			default:
@@ -3143,6 +3583,59 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			case "toggle_forum":
 				action = &tg.ChannelAdminLogEventActionToggleForum{
 					NewValue: entry.NewValue == "true",
+				}
+			case "slow_mode":
+				prevSec, _ := strconv.Atoi(strings.TrimSpace(entry.PrevValue))
+				newSec, _ := strconv.Atoi(strings.TrimSpace(entry.NewValue))
+				action = &tg.ChannelAdminLogEventActionToggleSlowMode{
+					PrevValue: prevSec,
+					NewValue:  newSec,
+				}
+			case "edit_admin":
+				targetTGID := addUser(entry.TargetUID)
+				allowGroupCall := g.isFeatureAllowed(r.ctx, me, "allow_group_call")
+				buildPart := func(rawJSON string) tg.ChannelParticipantClass {
+					var st struct {
+						Role   string          `json:"role"`
+						Rights map[string]bool `json:"rights"`
+						Rank   string          `json:"rank"`
+					}
+					_ = json.Unmarshal([]byte(rawJSON), &st)
+					switch st.Role {
+					case "owner":
+						p := &tg.ChannelParticipantCreator{
+							UserID:      targetTGID,
+							AdminRights: adminRightsFromMap(nil, true, allowGroupCall),
+						}
+						if st.Rank != "" {
+							p.SetRank(st.Rank)
+						}
+						return p
+					case "admin":
+						p := &tg.ChannelParticipantAdmin{
+							UserID:      targetTGID,
+							PromotedBy:  actorTGID,
+							Date:        int(entry.CreatedAt.Unix()),
+							AdminRights: adminRightsFromMap(st.Rights, false, allowGroupCall),
+						}
+						if st.Rank != "" {
+							p.SetRank(st.Rank)
+						}
+						return p
+					default:
+						p := &tg.ChannelParticipant{
+							UserID: targetTGID,
+							Date:   int(entry.CreatedAt.Unix()),
+						}
+						if st.Rank != "" {
+							p.SetRank(st.Rank)
+						}
+						return p
+					}
+				}
+				action = &tg.ChannelAdminLogEventActionParticipantToggleAdmin{
+					PrevParticipant: buildPart(entry.PrevValue),
+					NewParticipant:  buildPart(entry.NewValue),
 				}
 			default:
 				action = &tg.ChannelAdminLogEventActionChangeAbout{
@@ -3468,3 +3961,63 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 
 	return nil, false, nil
 }
+
+func (g *Gateway) findMTProtoFolder(ctx context.Context, uid string, filterID int) *models.Folder {
+	if g.store == nil || uid == "" || filterID <= 0 {
+		return nil
+	}
+	folders, err := g.store.ListFolders(ctx, uid)
+	if err != nil {
+		return nil
+	}
+	folderID := mtprotoFolderID(uid, filterID)
+	legacyFolderID := legacyMTProtoFolderID(filterID)
+	var fallback *models.Folder
+	for i := range folders {
+		if folders[i].ID == folderID {
+			f := folders[i]
+			return &f
+		}
+		if folders[i].ID == legacyFolderID && fallback == nil {
+			f := folders[i]
+			fallback = &f
+		}
+	}
+	return fallback
+}
+
+func (g *Gateway) computeChatlistMissingGIDs(ctx context.Context, uid string, folder *models.Folder, inv *models.ChatlistInvite) []string {
+	if inv == nil {
+		return nil
+	}
+	inFolder := make(map[string]bool)
+	if folder != nil {
+		for _, it := range folder.Items {
+			if it.ChannelType == models.ChannelTypeGroup && it.ChannelID != "" {
+				inFolder[it.ChannelID] = true
+			}
+		}
+	}
+	missing := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, gid := range inv.GroupIDs {
+		if gid == "" || seen[gid] {
+			continue
+		}
+		seen[gid] = true
+		if !inFolder[gid] || !g.store.IsGroupMember(ctx, gid, uid) {
+			missing = append(missing, gid)
+		}
+	}
+	return missing
+}
+
+func chatlistMissingSignature(gids []string) string {
+	if len(gids) == 0 {
+		return ""
+	}
+	cp := append([]string(nil), gids...)
+	sort.Strings(cp)
+	return strings.Join(cp, ",")
+}
+

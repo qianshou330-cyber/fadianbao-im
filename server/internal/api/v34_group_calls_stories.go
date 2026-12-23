@@ -216,6 +216,17 @@ func (s *Server) authorizeStoryMediaRef(
 		}
 		return nil, fid, uTrim, 0, ""
 	}
+	if s.store != nil {
+		if burned, bErr := s.store.IsTTLMediaBurned(ctx, mf.FileID); bErr != nil || burned {
+			if bErr != nil {
+				return nil, "", "", http.StatusInternalServerError, "媒体状态校验失败"
+			}
+			return nil, "", "", http.StatusGone, "该阅后即焚媒体已销毁，无法使用"
+		}
+		if s.isActiveTTLMediaFile(ctx, mf.FileID) {
+			return nil, "", "", http.StatusForbidden, "阅后即焚媒体禁止转发或复用"
+		}
+	}
 	if mf.UploaderUID != claims.UID && !isAdmin {
 		okAccess, _ := s.store.CanUserAccessMediaFile(ctx, claims.UID, mf.FileID)
 		if !okAccess {

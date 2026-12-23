@@ -51,6 +51,7 @@ func NewHTTPServer(engine *Engine, cfg HTTPServerConfig) *HTTPServer {
 		ir.Post("/rooms/{roomId}/renegotiate", s.handleRenegotiateSDPPeer)
 		ir.Post("/rooms/{roomId}/leave", s.handleLeavePeer)
 		ir.Post("/rooms/{roomId}/mute", s.handleSetPeerMute)
+		ir.Post("/rooms/{roomId}/media", s.handleUpdatePeerMedia)
 		ir.Post("/rooms/{roomId}/presentation", s.handlePresentation)
 		ir.Delete("/rooms/{roomId}/presentation", s.handleLeavePresentation)
 	})
@@ -184,6 +185,21 @@ func (s *HTTPServer) handleSetPeerMute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := s.engine.SetPeerMute(roomID, req.PeerID, req.Muted)
+	if err != nil {
+		writeSFUError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *HTTPServer) handleUpdatePeerMedia(w http.ResponseWriter, r *http.Request) {
+	roomID := chi.URLParam(r, "roomId")
+	var req UpdatePeerMediaRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeSFUError(w, err)
+		return
+	}
+	resp, err := s.engine.UpdatePeerMedia(roomID, req)
 	if err != nil {
 		writeSFUError(w, err)
 		return

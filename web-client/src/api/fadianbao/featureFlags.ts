@@ -73,6 +73,12 @@ export interface FdbFeatureFlags {
   allow_chat_folders: boolean;
   allow_chat_themes: boolean;
   allow_qr_login: boolean;
+  // v4.6.18 (Round 27 -> 64 total boolean flags + 2 policies = 66 keys)
+  allow_location_share: boolean;
+  allow_contact_share: boolean;
+  allow_custom_proxy: boolean;
+  allow_cloud_drafts: boolean;
+  allow_channel_comments: boolean;
 }
 
 export interface FdbAvailableEffectConfig {
@@ -145,15 +151,22 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_chat_folders: true,
   allow_chat_themes: true,
   allow_qr_login: true,
+  allow_location_share: false,
+  allow_contact_share: false,
+  allow_custom_proxy: false,
+  allow_cloud_drafts: true,
+  allow_channel_comments: true,
 };
 
 // Call & global policy flags are governed explicitly instead of generic admin_bypass_flags.
-const NO_ADMIN_BYPASS_FLAGS = new Set<keyof FdbFeatureFlags>([
+export const NO_ADMIN_BYPASS_FLAGS = new Set<keyof FdbFeatureFlags>([
   'allow_voice_call',
   'allow_video_call',
   'allow_group_call',
+  'allow_user_register',
   'enable_screenshot_notify',
   'allow_voice_transcription',
+  'allow_custom_proxy',
 ]);
 
 function normalizeVoiceCallPolicy(raw?: string): VoiceCallPolicy | undefined {

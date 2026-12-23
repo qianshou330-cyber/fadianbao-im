@@ -34,6 +34,7 @@ import type {
 import { MAIN_THREAD_ID, MESSAGE_DELETED } from '../../../api/types';
 import { LoadMoreDirection } from '../../../types';
 
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import {
   GIF_MIME_TYPE,
   MAX_MEDIA_FILES_FOR_ALBUM,
@@ -1318,7 +1319,7 @@ async function saveDraft<T extends GlobalState>({
 
   setGlobal(global);
 
-  if (isLocalOnly || draft?.replyInfo?.type === 'ephemeral') return;
+  if (isLocalOnly || draft?.replyInfo?.type === 'ephemeral' || !fdbFeatureFlags.isAllowed('allow_cloud_drafts')) return;
 
   const result = await callApi('saveDraft', {
     chat,
