@@ -6944,6 +6944,11 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	// Explicit download (?download=1 or ?dl=1) enforces allow_media_download, global_protect_content,
 	// active view-once protection, and per-chat/group/story protect_content (fail-closed on store errors).
 	isExplicitDownload := r.URL.Query().Get("download") == "1" || r.URL.Query().Get("dl") == "1"
+	var activeTTL bool
+	var ttlErr error
+	if hasValidSig {
+		activeTTL, ttlErr = s.isActiveTTLMediaFileErr(r.Context(), fileID)
+	}
 	if isExplicitDownload {
 		settings, sErr := s.store.GetSettings(r.Context())
 		if sErr != nil {
@@ -6961,7 +6966,9 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "管理员已关闭媒体文件下载保存")
 			return
 		}
-		activeTTL, ttlErr := s.isActiveTTLMediaFileErr(r.Context(), fileID)
+		if !hasValidSig {
+			activeTTL, ttlErr = s.isActiveTTLMediaFileErr(r.Context(), fileID)
+		}
 		if ttlErr != nil {
 			w.Header().Set("Cache-Control", "no-store")
 			writeErr(w, http.StatusServiceUnavailable, "media state unavailable")
@@ -7306,20 +7313,24 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	etag := fmt.Sprintf("\"%s-%s\"", etagHash, etagSuffix)
 
 	// Layer 3B: CDN-compliant Cache-Control:
+	// - private, no-store (+ Pragma: no-cache) for token-only requests, active view-once (TTL) media,
+	//   TTL lookup errors (fail-closed against CDN caching), and policy-gated explicit downloads (?download=1/?dl=1)
+	//   so ESA CDN and browser caches never retain burned view-once media or policy-revoked attachments.
 	// - Short 30s TTL for >4MB videos on default/orig variant while async FastStart transcode is pending
 	//   so ESA CDN never poisons a 7-day immutable cache with pre-transcode moov-at-end bytes!
-	// - 7d immutable for all other signed URLs (including explicit variant="raw" which is immutable forever).
-	// - private, no-store for token-only requests to prevent CDN cross-user cache leakage.
-	if hasValidSig {
-		if variant == "" && isVideoMedia && !mf.FastStartReady && mf.SizeBytes > 4<<20 {
-			w.Header().Set("Cache-Control", "public, max-age=30")
-		} else {
-			w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
-		}
-	} else {
+	// - 7d immutable strictly for normal non-TTL inline signed URLs (including explicit variant="raw").
+	noStore := !hasValidSig || activeTTL || ttlErr != nil || isExplicitDownload
+	if noStore {
 		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("Pragma", "no-cache")
+	} else if variant == "" && isVideoMedia && !mf.FastStartReady && mf.SizeBytes > 4<<20 {
+		w.Header().Set("Cache-Control", "public, max-age=30")
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
 	}
-	w.Header().Set("ETag", etag)
+	if !noStore {
+		w.Header().Set("ETag", etag)
+	}
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -7334,9 +7345,11 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", BuildContentDisposition("inline", mf.FileName))
 	}
 
-	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && (inm == etag || inm == "W/"+etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
+	if !noStore {
+		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && (inm == etag || inm == "W/"+etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 
 	// Layer 3C: Optional Nginx X-Accel-Redirect kernel sendfile() zero-copy offloading
@@ -7371,12 +7384,16 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Layer 2: Direct HTTP 206 Partial Content Range streaming via http.ServeContent
-	st, err := f.Stat()
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+	modTime := time.Time{}
+	if !noStore {
+		st, err := f.Stat()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		modTime = st.ModTime()
 	}
-	http.ServeContent(w, r, SanitizeFilename(mf.FileName), st.ModTime(), f)
+	http.ServeContent(w, r, SanitizeFilename(mf.FileName), modTime, f)
 }
 
 func init() {

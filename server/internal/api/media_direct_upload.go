@@ -541,7 +541,7 @@ func (s *Server) requireMediaKindFeature(w http.ResponseWriter, r *http.Request,
 	case "video":
 		return s.requireFeature(w, r, "allow_send_video")
 	case "video_note", "round_video", "roundvideo":
-		return s.requireFeature(w, r, "allow_send_video") && s.requireFeature(w, r, "allow_video_notes")
+		return s.requireFeature(w, r, "allow_video_notes")
 	case "sticker", "gif":
 		return s.requireFeature(w, r, "allow_stickers_and_gif")
 	case "avatar":

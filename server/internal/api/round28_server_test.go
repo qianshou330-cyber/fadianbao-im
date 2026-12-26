@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -4197,6 +4198,281 @@ func TestRound28_SRV16_ChannelCommentLinkedDiscussionGroupEnforcement(t *testing
 	}
 }
 
+func TestRound28_T5_P101_ViewOnceAndExplicitDownloadCacheControlNoStore(t *testing.T) {
+	srv, baseSt, _, aliceTok, bobTok := newRound6APITestServer(t)
+	failSt := &r28FailInjectStore{Store: baseSt}
+	srv.store = failSt
+	h := srv.Handler()
 
+	uploadPNG := func(w, hh int, fname string) models.MediaFile {
+		t.Helper()
+		pngBytes := makeSyntheticPNG(t, w, hh)
+		var mp bytes.Buffer
+		mw := multipart.NewWriter(&mp)
+		part, err := mw.CreateFormFile("file", fname)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		if _, err := part.Write(pngBytes); err != nil {
+			t.Fatalf("write png: %v", err)
+		}
+		_ = mw.WriteField("kind", "image")
+		_ = mw.Close()
 
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/media/upload", &mp)
+		req.Header.Set("Authorization", "Bearer "+aliceTok)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("upload %s expected 201, got %d: %s", fname, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			File models.MediaFile `json:"file"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.File.FileID == "" || out.File.URL == "" {
+			t.Fatalf("decode upload %s failed: err=%v body=%s", fname, err, rec.Body.String())
+		}
+		return out.File
+	}
 
+	assertNoStoreHeaders := func(label string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		cc := strings.ToLower(rec.Header().Get("Cache-Control"))
+		if !strings.Contains(cc, "private") || !strings.Contains(cc, "no-store") {
+			t.Fatalf("%s expected Cache-Control containing private & no-store, got %q", label, rec.Header().Get("Cache-Control"))
+		}
+		if strings.Contains(cc, "public") || strings.Contains(cc, "immutable") {
+			t.Fatalf("%s MUST NOT contain public or immutable in Cache-Control, got %q", label, rec.Header().Get("Cache-Control"))
+		}
+		if pragma := strings.ToLower(rec.Header().Get("Pragma")); pragma != "no-cache" {
+			t.Fatalf("%s expected Pragma: no-cache, got %q", label, rec.Header().Get("Pragma"))
+		}
+	}
+
+	voPrimary := uploadPNG(64, 64, "vo_primary.png")
+	voThumb := uploadPNG(48, 48, "vo_thumb.png")
+	normalImg := uploadPNG(80, 80, "normal.png")
+
+	// Send view-once DM containing primary + derivative thumb file IDs.
+	sendRec := doReq(t, h, http.MethodPost, "/api/v1/messages/send", aliceTok, map[string]any{
+		"channel_id":   "u_r6_bob",
+		"channel_type": 1,
+		"ttl_seconds":  15,
+		"payload": map[string]any{
+			"type":          models.MsgTypeImage,
+			"file_id":       voPrimary.FileID,
+			"thumb_file_id": voThumb.FileID,
+			"url":           voPrimary.URL,
+			"thumb_url":     voThumb.URL,
+			"ttl_seconds":   15,
+		},
+	})
+	if sendRec.Code != http.StatusOK {
+		t.Fatalf("send view-once expected 200, got %d: %s", sendRec.Code, sendRec.Body.String())
+	}
+	var sendOut struct {
+		Message struct {
+			MessageID string `json:"message_id"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(sendRec.Body.Bytes(), &sendOut); err != nil || sendOut.Message.MessageID == "" {
+		t.Fatalf("decode send view-once: err=%v body=%s", err, sendRec.Body.String())
+	}
+
+	// 1. Pre-burn signed view-once GET (primary + derivative thumb, no Bearer): 200 with private, no-store (never public/immutable).
+	for label, signedURL := range map[string]string{
+		"pre-burn view-once primary":    voPrimary.URL,
+		"pre-burn view-once derivative": voThumb.URL,
+	} {
+		rec := doReq(t, h, http.MethodGet, signedURL, "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s expected 200, got %d: %s", label, rec.Code, rec.Body.String())
+		}
+		assertNoStoreHeaders(label, rec)
+		if etag := rec.Header().Get("ETag"); etag != "" {
+			t.Fatalf("%s expected empty ETag on no-store view-once media, got %q", label, etag)
+		}
+
+		// Conditional request must not return 304 Not Modified on active view-once media.
+		reqCond := httptest.NewRequest(http.MethodGet, signedURL, nil)
+		reqCond.Header.Set("If-None-Match", `"fake-etag-orig"`)
+		recCond := httptest.NewRecorder()
+		h.ServeHTTP(recCond, reqCond)
+		if recCond.Code != http.StatusOK {
+			t.Fatalf("%s with If-None-Match expected 200 (not 304), got %d", label, recCond.Code)
+		}
+		assertNoStoreHeaders(label+" (INM)", recCond)
+	}
+
+	// 2. Post-burn signed view-once GET: 410 Gone with Cache-Control: no-store.
+	burnRec := doReq(t, h, http.MethodPost, "/api/v1/messages/"+sendOut.Message.MessageID+"/read-contents", bobTok, map[string]any{})
+	if burnRec.Code != http.StatusOK {
+		t.Fatalf("read-contents expected 200, got %d: %s", burnRec.Code, burnRec.Body.String())
+	}
+	for label, signedURL := range map[string]string{
+		"post-burn view-once primary":    voPrimary.URL,
+		"post-burn view-once derivative": voThumb.URL,
+	} {
+		rec := doReq(t, h, http.MethodGet, signedURL, "", nil)
+		if rec.Code != http.StatusGone {
+			t.Fatalf("%s expected 410 Gone, got %d: %s", label, rec.Code, rec.Body.String())
+		}
+		if cc := strings.ToLower(rec.Header().Get("Cache-Control")); !strings.Contains(cc, "no-store") {
+			t.Fatalf("%s expected Cache-Control containing no-store, got %q", label, rec.Header().Get("Cache-Control"))
+		}
+	}
+
+	// 3. Normal signed ?download=1 and ?dl=1 GET: 200 + attachment + private, no-store (never public/immutable).
+	sep := "&"
+	if !strings.Contains(normalImg.URL, "?") {
+		sep = "?"
+	}
+	for _, q := range []string{"download=1", "dl=1"} {
+		rec := doReq(t, h, http.MethodGet, normalImg.URL+sep+q, "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("normal signed ?%s expected 200, got %d: %s", q, rec.Code, rec.Body.String())
+		}
+		if cd := strings.ToLower(rec.Header().Get("Content-Disposition")); !strings.Contains(cd, "attachment") {
+			t.Fatalf("normal signed ?%s expected attachment Content-Disposition, got %q", q, rec.Header().Get("Content-Disposition"))
+		}
+		assertNoStoreHeaders("normal signed ?"+q, rec)
+	}
+
+	// 4. Normal signed inline GET retains public, max-age=604800, immutable.
+	inlineRec := doReq(t, h, http.MethodGet, normalImg.URL, "", nil)
+	if inlineRec.Code != http.StatusOK {
+		t.Fatalf("normal signed inline expected 200, got %d: %s", inlineRec.Code, inlineRec.Body.String())
+	}
+	if cc := inlineRec.Header().Get("Cache-Control"); cc != "public, max-age=604800, immutable" {
+		t.Fatalf("normal signed inline expected 'public, max-age=604800, immutable', got %q", cc)
+	}
+	if pragma := inlineRec.Header().Get("Pragma"); pragma != "" {
+		t.Fatalf("normal signed inline expected empty Pragma, got %q", pragma)
+	}
+
+	// 5. Inline signed GET under KV outage (ttlErr != nil) fails closed against caching (private, no-store).
+	failSt.failGetSystemKV.Store(true)
+	kvErrRec := doReq(t, h, http.MethodGet, normalImg.URL, "", nil)
+	failSt.failGetSystemKV.Store(false)
+	if kvErrRec.Code != http.StatusOK {
+		t.Fatalf("inline signed GET under KV outage expected 200, got %d: %s", kvErrRec.Code, kvErrRec.Body.String())
+	}
+	assertNoStoreHeaders("inline signed GET under KV outage", kvErrRec)
+}
+
+func TestRound28_T5_P102_RoundVideoUploadDecoupledFromSendVideo(t *testing.T) {
+	srv, st, adminTok, aliceTok, _ := newRound6APITestServer(t)
+	ctx := context.Background()
+	h := srv.Handler()
+
+	mp4Bytes := []byte("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\x00\x00\x08free")
+
+	uploadKind := func(tok, kind, fname string) *httptest.ResponseRecorder {
+		t.Helper()
+		var mp bytes.Buffer
+		mw := multipart.NewWriter(&mp)
+		part, err := mw.CreateFormFile("file", fname)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		if _, err := part.Write(mp4Bytes); err != nil {
+			t.Fatalf("write mp4: %v", err)
+		}
+		_ = mw.WriteField("kind", kind)
+		_ = mw.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/media/upload", &mp)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	initKind := func(tok, kind, fname string) *httptest.ResponseRecorder {
+		t.Helper()
+		return doReq(t, h, http.MethodPost, "/api/v1/media/upload/init", tok, map[string]any{
+			"kind":       kind,
+			"file_name":  fname,
+			"mime_type":  "video/mp4",
+			"size_bytes": 1024,
+		})
+	}
+
+	// 1. allow_send_video=false, allow_video_notes=true, admin_bypass_flags=false:
+	//    BOTH /media/upload (kind=video_note) AND /media/upload/init (kind=video_note) SUCCEED,
+	//    while kind=video returns 403 on BOTH endpoints!
+	sys, err := st.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	sys.AdminBypassFlags = false
+	sys.Features.AllowSendVideo = false
+	sys.Features.AllowVideoNotes = true
+	if err := st.UpdateSettings(ctx, sys); err != nil {
+		t.Fatalf("UpdateSettings(1): %v", err)
+	}
+
+	for _, actor := range []struct {
+		name string
+		tok  string
+	}{
+		{"member_alice", aliceTok},
+		{"admin_no_bypass", adminTok},
+	} {
+		upVN := uploadKind(actor.tok, "video_note", "round_"+actor.name+".mp4")
+		if upVN.Code != http.StatusCreated {
+			t.Fatalf("P1-02 [%s] POST /media/upload kind=video_note expected 201 under allow_send_video=false && allow_video_notes=true, got %d: %s", actor.name, upVN.Code, upVN.Body.String())
+		}
+		initVN := initKind(actor.tok, "video_note", "round_init_"+actor.name+".mp4")
+		if initVN.Code != http.StatusOK {
+			t.Fatalf("P1-02 [%s] POST /media/upload/init kind=video_note expected 200 under allow_send_video=false && allow_video_notes=true, got %d: %s", actor.name, initVN.Code, initVN.Body.String())
+		}
+		var initOut struct {
+			UploadID string `json:"upload_id"`
+		}
+		_ = json.Unmarshal(initVN.Body.Bytes(), &initOut)
+		if initOut.UploadID != "" {
+			_ = doReq(t, h, http.MethodPost, "/api/v1/media/upload/abort", actor.tok, map[string]any{"upload_id": initOut.UploadID})
+		}
+
+		upVid := uploadKind(actor.tok, "video", "regular_"+actor.name+".mp4")
+		if upVid.Code != http.StatusForbidden {
+			t.Fatalf("P1-02 [%s] POST /media/upload kind=video expected 403 under allow_send_video=false, got %d: %s", actor.name, upVid.Code, upVid.Body.String())
+		}
+		initVid := initKind(actor.tok, "video", "regular_init_"+actor.name+".mp4")
+		if initVid.Code != http.StatusForbidden {
+			t.Fatalf("P1-02 [%s] POST /media/upload/init kind=video expected 403 under allow_send_video=false, got %d: %s", actor.name, initVid.Code, initVid.Body.String())
+		}
+	}
+
+	// 2. allow_send_video=true, allow_video_notes=false, admin_bypass_flags=false:
+	//    BOTH kind=video_note endpoints return 403, while kind=video succeeds!
+	sys.Features.AllowSendVideo = true
+	sys.Features.AllowVideoNotes = false
+	if err := st.UpdateSettings(ctx, sys); err != nil {
+		t.Fatalf("UpdateSettings(2): %v", err)
+	}
+
+	if rec := uploadKind(aliceTok, "video_note", "blocked_round.mp4"); rec.Code != http.StatusForbidden {
+		t.Fatalf("P1-02 POST /media/upload kind=video_note expected 403 under allow_video_notes=false, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := initKind(aliceTok, "video_note", "blocked_round_init.mp4"); rec.Code != http.StatusForbidden {
+		t.Fatalf("P1-02 POST /media/upload/init kind=video_note expected 403 under allow_video_notes=false, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := uploadKind(aliceTok, "video", "allowed_regular.mp4"); rec.Code != http.StatusCreated {
+		t.Fatalf("P1-02 POST /media/upload kind=video expected 201 under allow_send_video=true, got %d: %s", rec.Code, rec.Body.String())
+	}
+	initAllowedVid := initKind(aliceTok, "video", "allowed_regular_init.mp4")
+	if initAllowedVid.Code != http.StatusOK {
+		t.Fatalf("P1-02 POST /media/upload/init kind=video expected 200 under allow_send_video=true, got %d: %s", initAllowedVid.Code, initAllowedVid.Body.String())
+	}
+	var allowedOut struct {
+		UploadID string `json:"upload_id"`
+	}
+	_ = json.Unmarshal(initAllowedVid.Body.Bytes(), &allowedOut)
+	if allowedOut.UploadID != "" {
+		_ = doReq(t, h, http.MethodPost, "/api/v1/media/upload/abort", aliceTok, map[string]any{"upload_id": allowedOut.UploadID})
+	}
+}
