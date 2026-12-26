@@ -2799,5 +2799,36 @@ describe('Round 28 Web A v4.6.19 Deep Audit & Parity Suite (WEB-01..WEB-17)', ()
       })).not.toThrow();
       expect(apiSpy).toHaveBeenCalledTimes(4);
     });
+
+    it('parses canonical Go REST quick_replies array ({ id, title, content, created_at }) in fetchQuickReplies', async () => {
+      fdbFeatureFlags.applyServerSettings({ features: { allow_quick_replies: true } });
+      const apiSpy = vi.spyOn(fdbClient, 'apiFetch').mockResolvedValueOnce({
+        quick_replies: [
+          {
+            id: 'qr_r28_live_1',
+            owner_uid: 'u_test01',
+            category: '常用',
+            title: 'r28hello',
+            content: 'r28 quick reply body',
+            created_at: '2026-12-26T01:00:00Z',
+          },
+        ],
+      });
+
+      const fetched = await dispatchFdbV34Method('fetchQuickReplies', [{}]);
+      expect(fetched.handled).toBe(true);
+      expect(fetched.value.quickReplies[1]).toEqual({
+        id: 1,
+        shortcut: 'r28hello',
+        topMessageId: 900001,
+      });
+      expect(fetched.value.messages).toHaveLength(1);
+      expect(fetched.value.messages[0]).toMatchObject({
+        id: 900001,
+        content: { text: { text: 'r28 quick reply body' } },
+        quickReplyShortcutId: 1,
+      });
+      expect(apiSpy).toHaveBeenCalledWith('/api/v1/quick-replies');
+    });
   });
 });

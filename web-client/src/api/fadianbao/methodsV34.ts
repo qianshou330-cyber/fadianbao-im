@@ -1404,12 +1404,14 @@ export async function dispatchFdbV34Method(
       if (!fdbFeatureFlags.isAllowed('allow_quick_replies')) {
         return { handled: true, value: { quickReplies: {}, messages: [] } };
       }
-      const res = await fdbClient.apiFetch<{ replies?: any[] }>('/api/v1/quick-replies').catch(() => ({ replies: [] }));
+      const res = await fdbClient.apiFetch<{ quick_replies?: any[]; replies?: any[] }>('/api/v1/quick-replies')
+        .catch(() => ({ quick_replies: [], replies: [] }));
       const quickReplies: Record<number, any> = {};
       const messages: ApiMessage[] = [];
       quickReplyCache.clear();
       const myTgId = meUid ? goUserIdToTgId(meUid) : '1';
-      (res?.replies || []).forEach((qr: any, idx: number) => {
+      const rawReplies = Array.isArray(res?.quick_replies) ? res.quick_replies : (res?.replies || []);
+      rawReplies.forEach((qr: any, idx: number) => {
         const numId = idx + 1;
         const msgId = 900000 + numId;
         const shortcut = String(qr.shortcut || qr.title || `reply${numId}`);
