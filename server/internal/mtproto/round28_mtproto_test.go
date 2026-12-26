@@ -4082,3 +4082,296 @@ func TestRound28_T5_P103_MTProtoVideoNoteDefenseInDepth(t *testing.T) {
 		}
 	}
 }
+
+// TestRound28_T5_P104_MTProtoWritePathsStampCanonicalRoundVideo verifies that ALL 4 MTProto media
+// write paths (+ scheduled edit) under allow_send_video=false && allow_video_notes=true &&
+// admin_bypass_flags=false stamp canonical is_round=true, round_message=true, AND kind="video_note"
+// in persisted PayloadJSON (closing the MTProto->Web A P1-04 bypass), store MediaFile.Kind="video_note",
+// and strictly block regular non-round videos (403 CHAT_SEND_VIDEOS_FORBIDDEN).
+func TestRound28_T5_P104_MTProtoWritePathsStampCanonicalRoundVideo(t *testing.T) {
+	gw, memSt, _, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	s1, u1 := signInTestSession(t, gw, 928911, "test01", "Test123456!")
+	_, u2 := signInTestSession(t, gw, 928912, "test02", "Test123456!")
+	chKey := auditChannelKey(u1.UID, u2.UID, models.ChannelTypePerson)
+
+	tgU2 := gw.idMap.UserID(ctx, memSt, u2.UID)
+	peerU2 := &tg.InputPeerUser{UserID: tgU2, AccessHash: gw.idMap.AccessHash("user", tgU2)}
+
+	sys, err := memSt.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	sys.AdminBypassFlags = false
+	sys.Features.AllowSendVideo = false
+	sys.Features.AllowVideoNotes = true
+	sys.Features.AllowMessageEdit = true
+	if err := memSt.UpdateSettings(ctx, sys); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	makeMP4 := func(tag string) []byte {
+		base := []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 2, 0, 'i', 's', 'o', 'm', 'a', 'v', 'c', '1'}
+		return append(base, []byte("P104_"+tag)...)
+	}
+	uploadRoundDoc := func(fid int64, name, tag string, round bool) *tg.InputMediaUploadedDocument {
+		if _, err := callRPC(t, gw, s1, &tg.UploadSaveFilePartRequest{
+			FileID:   fid,
+			FilePart: 0,
+			Bytes:    makeMP4(tag),
+		}); err != nil {
+			t.Fatalf("UploadSaveFilePart(%s): %v", tag, err)
+		}
+		return &tg.InputMediaUploadedDocument{
+			File:     &tg.InputFile{ID: fid, Parts: 1, Name: name},
+			MimeType: "video/mp4",
+			Attributes: []tg.DocumentAttributeClass{
+				&tg.DocumentAttributeVideo{RoundMessage: round, Duration: 4, W: 1920, H: 1080},
+				&tg.DocumentAttributeFilename{FileName: name},
+			},
+		}
+	}
+	assertCanonicalRoundPayload := func(label, rawJSON string) map[string]any {
+		t.Helper()
+		var pm map[string]any
+		if err := json.Unmarshal([]byte(rawJSON), &pm); err != nil {
+			t.Fatalf("%s invalid PayloadJSON: %v (raw=%s)", label, err, rawJSON)
+		}
+		if b, _ := pm["is_round"].(bool); !b {
+			t.Fatalf("%s expected is_round==true, got %#v (payload=%s)", label, pm["is_round"], rawJSON)
+		}
+		if b, _ := pm["round_message"].(bool); !b {
+			t.Fatalf("%s expected round_message==true, got %#v (payload=%s)", label, pm["round_message"], rawJSON)
+		}
+		if k, _ := pm["kind"].(string); k != "video_note" {
+			t.Fatalf("%s expected kind==\"video_note\", got %#v (payload=%s)", label, pm["kind"], rawJSON)
+		}
+		if anim, _ := pm["is_animated"].(bool); anim {
+			t.Fatalf("%s round video MUST NOT set is_animated=true (payload=%s)", label, rawJSON)
+		}
+		return pm
+	}
+	findAuditByCaption := func(caption string) *models.AuditMessage {
+		t.Helper()
+		msgs, err := memSt.ListChannelMessages(ctx, chKey, models.ChannelTypePerson, 100)
+		if err != nil {
+			t.Fatalf("ListChannelMessages: %v", err)
+		}
+		for i := range msgs {
+			var pm map[string]any
+			if json.Unmarshal([]byte(msgs[i].PayloadJSON), &pm) == nil {
+				if txt, _ := pm["text"].(string); txt == caption {
+					return &msgs[i]
+				}
+			}
+		}
+		t.Fatalf("audit message with caption %q not found in channel %s", caption, chKey)
+		return nil
+	}
+
+	// 1. M1: MessagesSendMedia with InputMediaUploadedDocument (RoundMessage: true, 1920x1080)
+	m1Doc := uploadRoundDoc(9289201, "mt_m1_1080p.mp4", "M1", true)
+	if _, err := callRPC(t, gw, s1, &tg.MessagesSendMediaRequest{
+		Peer:     peerU2,
+		Media:    m1Doc,
+		Message:  "P104_M1_UPLOADED_ROUND",
+		RandomID: 9289301,
+	}); err != nil {
+		t.Fatalf("P1-04 M1 MessagesSendMedia(InputMediaUploadedDocument): %v", err)
+	}
+	m1Audit := findAuditByCaption("P104_M1_UPLOADED_ROUND")
+	m1PM := assertCanonicalRoundPayload("P1-04 M1", m1Audit.PayloadJSON)
+	if fid, _ := m1PM["file_id"].(string); fid == "" {
+		t.Fatalf("P1-04 M1 missing file_id in payload=%s", m1Audit.PayloadJSON)
+	} else if mf, mErr := memSt.GetMediaFile(ctx, fid); mErr != nil || mf == nil || mf.Kind != "video_note" {
+		t.Fatalf("P1-04 M1 expected stored MediaFile.Kind==\"video_note\", got mf=%+v err=%v", mf, mErr)
+	}
+
+	// 2. M2: MessagesUploadMedia (RoundMessage: true) -> MessagesSendMedia with InputMediaDocument
+	m2Upload := uploadRoundDoc(9289202, "mt_m2_1080p.mp4", "M2", true)
+	upRes, err := callRPC(t, gw, s1, &tg.MessagesUploadMediaRequest{
+		Peer:  peerU2,
+		Media: m2Upload,
+	})
+	if err != nil {
+		t.Fatalf("P1-04 M2 MessagesUploadMedia: %v", err)
+	}
+	upMMDoc, ok := upRes.(*tg.MessageMediaDocument)
+	if !ok || upMMDoc == nil {
+		t.Fatalf("P1-04 M2 expected *tg.MessageMediaDocument, got %T", upRes)
+	}
+	upDoc, ok := upMMDoc.Document.(*tg.Document)
+	if !ok || upDoc == nil {
+		t.Fatalf("P1-04 M2 expected *tg.Document, got %T", upMMDoc.Document)
+	}
+	m2InDoc := &tg.InputMediaDocument{
+		ID: &tg.InputDocument{
+			ID:            upDoc.ID,
+			AccessHash:    upDoc.AccessHash,
+			FileReference: upDoc.FileReference,
+		},
+	}
+	if _, err := callRPC(t, gw, s1, &tg.MessagesSendMediaRequest{
+		Peer:     peerU2,
+		Media:    m2InDoc,
+		Message:  "P104_M2_INPUT_DOC_ROUND",
+		RandomID: 9289302,
+	}); err != nil {
+		t.Fatalf("P1-04 M2 MessagesSendMedia(InputMediaDocument): %v", err)
+	}
+	m2Audit := findAuditByCaption("P104_M2_INPUT_DOC_ROUND")
+	m2PM := assertCanonicalRoundPayload("P1-04 M2", m2Audit.PayloadJSON)
+	if fid, _ := m2PM["file_id"].(string); fid == "" {
+		t.Fatalf("P1-04 M2 missing file_id in payload=%s", m2Audit.PayloadJSON)
+	} else if mf, mErr := memSt.GetMediaFile(ctx, fid); mErr != nil || mf == nil || mf.Kind != "video_note" {
+		t.Fatalf("P1-04 M2 expected stored MediaFile.Kind==\"video_note\", got mf=%+v err=%v", mf, mErr)
+	}
+
+	// 2b. M2-alias: Legacy MediaFile{Kind:"round_video"} via InputMediaDocument also stamps canonical fields
+	aliasMF := &models.MediaFile{
+		FileID: "f_p104_legacy_rv_alias", UploaderUID: u1.UID, Kind: "round_video",
+		FileName: "legacy_rv.mp4", MimeType: "video/mp4", SizeBytes: 1024,
+		StorageKey: "blobs/p104_legacy_rv.mp4", Width: 400, Height: 400, DurationMS: 3000, CreatedAt: time.Now().UTC(),
+	}
+	if err := memSt.SaveMediaFile(ctx, aliasMF); err != nil {
+		t.Fatalf("SaveMediaFile(aliasMF): %v", err)
+	}
+	aliasDocID := gw.idMap.FileID(aliasMF.FileID)
+	if _, err := callRPC(t, gw, s1, &tg.MessagesSendMediaRequest{
+		Peer: peerU2,
+		Media: &tg.InputMediaDocument{
+			ID: &tg.InputDocument{ID: aliasDocID, AccessHash: gw.idMap.AccessHash("doc", aliasDocID)},
+		},
+		Message:  "P104_M2B_LEGACY_ALIAS",
+		RandomID: 9289303,
+	}); err != nil {
+		t.Fatalf("P1-04 M2b legacy round_video InputMediaDocument: %v", err)
+	}
+	m2bAudit := findAuditByCaption("P104_M2B_LEGACY_ALIAS")
+	assertCanonicalRoundPayload("P1-04 M2b legacy alias", m2bAudit.PayloadJSON)
+
+	// 3. M3: MessagesSendMultiMedia with InputMediaUploadedDocument (RoundMessage: true, 1920x1080)
+	m3Doc := uploadRoundDoc(9289203, "mt_m3_1080p.mp4", "M3", true)
+	if _, err := callRPC(t, gw, s1, &tg.MessagesSendMultiMediaRequest{
+		Peer: peerU2,
+		MultiMedia: []tg.InputSingleMedia{
+			{Media: m3Doc, Message: "P104_M3_MULTIMEDIA_ROUND", RandomID: 9289304},
+		},
+	}); err != nil {
+		t.Fatalf("P1-04 M3 MessagesSendMultiMedia: %v", err)
+	}
+	m3Audit := findAuditByCaption("P104_M3_MULTIMEDIA_ROUND")
+	assertCanonicalRoundPayload("P1-04 M3", m3Audit.PayloadJSON)
+
+	// 4. M4: MessagesEditMessage replacing media with InputMediaUploadedDocument (RoundMessage: true, 1920x1080)
+	if _, err := callRPC(t, gw, s1, &tg.MessagesSendMessageRequest{
+		Peer:     peerU2,
+		Message:  "P104_M4_SEED_TEXT",
+		RandomID: 9289305,
+	}); err != nil {
+		t.Fatalf("P1-04 M4 seed text send: %v", err)
+	}
+	m4Seed := findAuditByCaption("P104_M4_SEED_TEXT")
+	m4TGID := m4Seed.TGMsgID
+	if m4TGID <= 0 {
+		m4TGID = gw.idMap.MsgID(m4Seed.MessageID)
+	}
+	m4Doc := uploadRoundDoc(9289204, "mt_m4_1080p.mp4", "M4", true)
+	editReq := &tg.MessagesEditMessageRequest{Peer: peerU2, ID: m4TGID}
+	editReq.SetMessage("P104_M4_EDITED_ROUND")
+	editReq.SetMedia(m4Doc)
+	if _, err := callRPC(t, gw, s1, editReq); err != nil {
+		t.Fatalf("P1-04 M4 MessagesEditMessage: %v", err)
+	}
+	m4After, err := memSt.GetAuditMessage(ctx, m4Seed.MessageID)
+	if err != nil || m4After == nil {
+		t.Fatalf("P1-04 M4 GetAuditMessage(%s): %v", m4Seed.MessageID, err)
+	}
+	assertCanonicalRoundPayload("P1-04 M4 editMessage", m4After.PayloadJSON)
+
+	// 4b. M4b: handleEditScheduledMessage replacing media with InputMediaUploadedDocument (RoundMessage: true)
+	schedAt := time.Now().UTC().Add(2 * time.Hour)
+	schMsg := &models.ScheduledMessage{
+		ID:          "sched_p104_edit_round",
+		OwnerUID:    u1.UID,
+		ChannelID:   u2.UID,
+		ChannelType: models.ChannelTypePerson,
+		PayloadJSON: `{"type":1,"text":"P104_M4B_SCHED_SEED"}`,
+		Status:      "pending",
+		SendAt:      schedAt,
+		CreatedAt:   time.Now().UTC(),
+	}
+	if err := memSt.CreateScheduledMessage(ctx, schMsg); err != nil {
+		t.Fatalf("CreateScheduledMessage: %v", err)
+	}
+	schTGID := gw.idMap.MsgID(schMsg.ID)
+	m4bDoc := uploadRoundDoc(9289205, "mt_m4b_1080p.mp4", "M4B", true)
+	editSchReq := &tg.MessagesEditMessageRequest{Peer: peerU2, ID: schTGID}
+	editSchReq.SetMessage("P104_M4B_SCHED_EDITED_ROUND")
+	editSchReq.SetMedia(m4bDoc)
+	editSchReq.SetScheduleDate(int(schedAt.Unix()))
+	if _, err := callRPC(t, gw, s1, editSchReq); err != nil {
+		t.Fatalf("P1-04 M4b handleEditScheduledMessage: %v", err)
+	}
+	schAfter, err := memSt.GetScheduledMessage(ctx, schMsg.ID)
+	if err != nil || schAfter == nil {
+		t.Fatalf("P1-04 M4b GetScheduledMessage: %v", err)
+	}
+	assertCanonicalRoundPayload("P1-04 M4b editScheduled", schAfter.PayloadJSON)
+
+	// 5. Control M5: MessagesSendMedia with RoundMessage: false MUST be blocked 403 CHAT_SEND_VIDEOS_FORBIDDEN
+	m5RegDoc := uploadRoundDoc(9289206, "mt_m5_regular_1080p.mp4", "M5", false)
+	_, errM5 := callRPC(t, gw, s1, &tg.MessagesSendMediaRequest{
+		Peer:     peerU2,
+		Media:    m5RegDoc,
+		Message:  "P104_M5_REGULAR_BLOCKED",
+		RandomID: 9289306,
+	})
+	assertTGError(t, "P1-04 M5 control regular video blocked when allow_send_video=false", errM5, 403, "CHAT_SEND_VIDEOS_FORBIDDEN")
+
+	// 6. Flipped-flag control: allow_video_notes=false, allow_send_video=true blocks round videos
+	//    while allowing regular non-round videos WITHOUT stamping round metadata.
+	sys.Features.AllowVideoNotes = false
+	sys.Features.AllowSendVideo = true
+	if err := memSt.UpdateSettings(ctx, sys); err != nil {
+		t.Fatalf("UpdateSettings(flipped): %v", err)
+	}
+	m6RoundDoc := uploadRoundDoc(9289207, "mt_m6_round_blocked.mp4", "M6", true)
+	_, errM6Round := callRPC(t, gw, s1, &tg.MessagesSendMediaRequest{
+		Peer:     peerU2,
+		Media:    m6RoundDoc,
+		Message:  "P104_M6_ROUND_BLOCKED",
+		RandomID: 9289307,
+	})
+	assertTGError(t, "P1-04 M6 round video blocked when allow_video_notes=false", errM6Round, 403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
+
+	_, errM6InDoc := callRPC(t, gw, s1, &tg.MessagesSendMediaRequest{
+		Peer:     peerU2,
+		Media:    m2InDoc,
+		Message:  "P104_M6_INDOC_BLOCKED",
+		RandomID: 9289308,
+	})
+	assertTGError(t, "P1-04 M6 InputMediaDocument video_note blocked when allow_video_notes=false", errM6InDoc, 403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
+
+	m6RegDoc := uploadRoundDoc(9289208, "mt_m6_regular_ok.mp4", "M6REG", false)
+	if _, err := callRPC(t, gw, s1, &tg.MessagesSendMediaRequest{
+		Peer:     peerU2,
+		Media:    m6RegDoc,
+		Message:  "P104_M6_REGULAR_ALLOWED",
+		RandomID: 9289309,
+	}); err != nil {
+		t.Fatalf("P1-04 M6 regular video allowed when allow_send_video=true: %v", err)
+	}
+	m6RegAudit := findAuditByCaption("P104_M6_REGULAR_ALLOWED")
+	var m6PM map[string]any
+	if err := json.Unmarshal([]byte(m6RegAudit.PayloadJSON), &m6PM); err != nil {
+		t.Fatalf("P1-04 M6 regular unmarshal: %v", err)
+	}
+	kStr, _ := m6PM["kind"].(string)
+	if boolFromAny(m6PM["is_round"]) || boolFromAny(m6PM["round_message"]) || kStr == "video_note" {
+		t.Fatalf("P1-04 M6 regular video MUST NOT stamp round metadata, got payload=%s", m6RegAudit.PayloadJSON)
+	}
+}
+

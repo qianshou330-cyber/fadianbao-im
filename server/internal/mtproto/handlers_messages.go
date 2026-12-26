@@ -6465,8 +6465,10 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		if isAnimated {
 			payload["is_animated"] = true
 		}
-		if roundMessage {
+		if roundMessage || (msgType == models.MsgTypeVideoNote && isRoundVideoMediaFileKindMT(mf)) {
+			payload["is_round"] = true
 			payload["round_message"] = true
+			payload["kind"] = "video_note"
 		}
 		if media.Spoiler {
 			payload["spoiler"] = true
@@ -6699,8 +6701,10 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		if isAnimatedGIF {
 			payload["is_animated"] = true
 		}
-		if kind == "roundvideo" {
+		if kind == "roundvideo" || isRoundVideoMediaFileKindMT(mf) {
+			payload["is_round"] = true
 			payload["round_message"] = true
+			payload["kind"] = "video_note"
 		}
 		if media.Spoiler {
 			payload["spoiler"] = true
