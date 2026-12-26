@@ -7565,13 +7565,13 @@ export async function dispatchFdbMethod(
     case 'fetchUnreadMentions': {
       const chat: ApiChat = p?.chat;
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
-      if (!peer) return { messages: [] };
+      if (!peer) return { messages: [], topics: [], totalCount: 0 };
       const res = await fdbClient.apiFetch<{ messages?: GoAuditMessage[] }>(
         `/api/v1/channels/unread-mentions?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}`,
       ).catch(() => ({ messages: [] }));
       const groupId = peer.channelType === 2 ? peer.channelId : undefined;
       const messages = (res?.messages || []).map((m) => mapGoAuditMessageToApiMessage(m, chat.id, fdbClient.currentUser?.uid, groupId));
-      return { messages };
+      return { messages, topics: [], totalCount: messages.length };
     }
 
     case 'readAllMentions': {
@@ -7588,13 +7588,13 @@ export async function dispatchFdbMethod(
     case 'fetchUnreadReactions': {
       const chat: ApiChat = p?.chat;
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
-      if (!peer) return { messages: [] };
+      if (!peer) return { messages: [], topics: [], totalCount: 0 };
       const res = await fdbClient.apiFetch<{ messages?: GoAuditMessage[] }>(
         `/api/v1/channels/unread-reactions?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}`,
       ).catch(() => ({ messages: [] }));
       const groupId = peer.channelType === 2 ? peer.channelId : undefined;
       const messages = (res?.messages || []).map((m) => mapGoAuditMessageToApiMessage(m, chat.id, fdbClient.currentUser?.uid, groupId));
-      return { messages };
+      return { messages, topics: [], totalCount: messages.length };
     }
 
     case 'readAllReactions': {

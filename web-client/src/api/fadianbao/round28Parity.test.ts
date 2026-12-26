@@ -7,6 +7,7 @@ import {
 import type { ApiMessage } from '../types';
 import { SettingsScreens } from '../../types';
 import { updateChatMessage } from '../../global/reducers/messages';
+import { updateUnreadCounters } from '../../global/reducers/unreadCounters';
 import {
   selectDefaultReaction,
   selectHasProtectedMessage,
@@ -2701,6 +2702,102 @@ describe('Round 28 Web A v4.6.19 Deep Audit & Parity Suite (WEB-01..WEB-17)', ()
       expect(isValidCoordPair('31.2304', '121.4737')).toBe(true);
       expect(isValidCoordPair('91', '0')).toBe(false);
       expect(isValidCoordPair('0', '-181')).toBe(false);
+    });
+  });
+
+  describe('W1-E Integration Fix: fetchUnreadReactions & fetchUnreadMentions Contract', () => {
+    it('always returns topics[] and totalCount matching messages.length so updateUnreadCounters never throws', async () => {
+      const grpChatId = goGroupIdToTgId('g_fdb_test_room');
+      const apiSpy = vi.spyOn(fdbClient, 'apiFetch').mockResolvedValueOnce({ messages: [] })
+        .mockResolvedValueOnce({ messages: [] })
+        .mockResolvedValueOnce({
+          messages: [
+            {
+              message_id: 'm_unread_react_1',
+              tg_msg_id: 9001,
+              channel_id: 'g_fdb_test_room',
+              channel_type: 2,
+              from_uid: 'u_test01',
+              msg_type: 1,
+              payload_json: JSON.stringify({ type: 1, text: 'hello reaction' }),
+              reactions: { '🔥': ['u_test01'] },
+              created_at: '2026-12-26T00:00:00Z',
+            },
+          ],
+        })
+        .mockResolvedValueOnce({
+          messages: [
+            {
+              message_id: 'm_unread_mention_1',
+              tg_msg_id: 9002,
+              channel_id: 'g_fdb_test_room',
+              channel_type: 2,
+              from_uid: 'u_test02',
+              msg_type: 1,
+              payload_json: JSON.stringify({ type: 1, text: '@test01 ping' }),
+              created_at: '2026-12-26T00:00:01Z',
+            },
+          ],
+        });
+
+      // 1. Unresolvable peer early-return branch
+      const badPeerReact = await dispatchFdbMethod('fetchUnreadReactions', [{ chat: { id: '' } }]) as any;
+      expect(Array.isArray(badPeerReact.topics)).toBe(true);
+      expect(badPeerReact.topics).toEqual([]);
+      expect(badPeerReact.messages).toEqual([]);
+      expect(badPeerReact.totalCount).toBe(0);
+
+      const badPeerMention = await dispatchFdbMethod('fetchUnreadMentions', [{ chat: { id: '' } }]) as any;
+      expect(Array.isArray(badPeerMention.topics)).toBe(true);
+      expect(badPeerMention.topics).toEqual([]);
+      expect(badPeerMention.messages).toEqual([]);
+      expect(badPeerMention.totalCount).toBe(0);
+
+      // 2. Empty server response branch
+      const emptyReact = await dispatchFdbMethod('fetchUnreadReactions', [{ chat: { id: grpChatId } }]) as any;
+      expect(Array.isArray(emptyReact.topics)).toBe(true);
+      expect(emptyReact.topics).toEqual([]);
+      expect(emptyReact.totalCount).toBe(0);
+
+      const emptyMention = await dispatchFdbMethod('fetchUnreadMentions', [{ chat: { id: grpChatId } }]) as any;
+      expect(Array.isArray(emptyMention.topics)).toBe(true);
+      expect(emptyMention.topics).toEqual([]);
+      expect(emptyMention.totalCount).toBe(0);
+
+      // 3. Non-empty server response branch + real updateUnreadCounters reducer integration
+      const nonEmptyReact = await dispatchFdbMethod('fetchUnreadReactions', [{ chat: { id: grpChatId } }]) as any;
+      expect(nonEmptyReact.messages).toHaveLength(1);
+      expect(Array.isArray(nonEmptyReact.topics)).toBe(true);
+      expect(nonEmptyReact.totalCount).toBe(nonEmptyReact.messages.length);
+
+      const nonEmptyMention = await dispatchFdbMethod('fetchUnreadMentions', [{ chat: { id: grpChatId } }]) as any;
+      expect(nonEmptyMention.messages).toHaveLength(1);
+      expect(Array.isArray(nonEmptyMention.topics)).toBe(true);
+      expect(nonEmptyMention.totalCount).toBe(nonEmptyMention.messages.length);
+
+      const mockGlobal: any = {
+        messages: { byChatId: {} },
+        chats: { byId: { [grpChatId]: { id: grpChatId } } },
+      };
+      expect(() => updateUnreadCounters({
+        global: mockGlobal,
+        chatId: grpChatId,
+        threadId: -1,
+        messages: nonEmptyReact.messages,
+        topics: nonEmptyReact.topics,
+        totalCount: nonEmptyReact.totalCount,
+        unreadCountKey: 'unreadReactionsCount',
+      })).not.toThrow();
+      expect(() => updateUnreadCounters({
+        global: mockGlobal,
+        chatId: grpChatId,
+        threadId: -1,
+        messages: nonEmptyMention.messages,
+        topics: nonEmptyMention.topics,
+        totalCount: nonEmptyMention.totalCount,
+        unreadCountKey: 'unreadMentionsCount',
+      })).not.toThrow();
+      expect(apiSpy).toHaveBeenCalledTimes(4);
     });
   });
 });
