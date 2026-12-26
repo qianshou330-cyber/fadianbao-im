@@ -38,8 +38,11 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 	}
 	zhLang := langsVec.Elems[0]
 	enLang := langsVec.Elems[1]
-	if zhLang.LangCode != "zh-hans" || zhLang.StringsCount < 6511 || zhLang.TranslatedCount != zhLang.StringsCount {
-		t.Fatalf("unexpected zh-hans LangPackLanguage: %+v", zhLang)
+	if zhLang.LangCode != "zh-hans" || zhLang.StringsCount != 6511 || zhLang.TranslatedCount != zhLang.StringsCount {
+		t.Fatalf("unexpected zh-hans LangPackLanguage (expected exact 6511): %+v", zhLang)
+	}
+	if langPackZhCount != 6511 || len(langPackZhAll) != 6511 {
+		t.Fatalf("expected exact 1:1 langpack wire count 6511, got count=%d all=%d", langPackZhCount, len(langPackZhAll))
 	}
 	if zhLang.TranslationsURL != "https://"+config.DefaultPublicLinkDomain+"/lang/zh-hans" {
 		t.Fatalf("unexpected zh-hans TranslationsURL: %q", zhLang.TranslationsURL)
@@ -81,8 +84,8 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 	if lpDiff.Version != 11 || lpDiff.FromVersion != 0 || lpDiff.LangCode != "zh-hans" {
 		t.Fatalf("unexpected tdesktop getLangPack metadata: from=%d ver=%d code=%q", lpDiff.FromVersion, lpDiff.Version, lpDiff.LangCode)
 	}
-	if len(lpDiff.Strings) < 6511 {
-		t.Fatalf("expected >= 6511 strings in tdesktop v11 pack, got %d", len(lpDiff.Strings))
+	if len(lpDiff.Strings) != 6511 {
+		t.Fatalf("expected exact 6511 strings in tdesktop v11 pack, got %d", len(lpDiff.Strings))
 	}
 	pluralCount := 0
 	for _, item := range lpDiff.Strings {
@@ -94,8 +97,8 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 			}
 		}
 	}
-	if pluralCount < 376 {
-		t.Fatalf("expected >= 376 LangPackStringPluralized entries, got %d", pluralCount)
+	if pluralCount != 376 {
+		t.Fatalf("expected exact 376 LangPackStringPluralized entries, got %d", pluralCount)
 	}
 
 	for _, mobPack := range []string{"android", "ios"} {

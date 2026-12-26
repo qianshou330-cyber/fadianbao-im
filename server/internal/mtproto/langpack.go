@@ -60,7 +60,6 @@ func initLangPack() {
 			"lng_quit_from_tray":               {ZH: "退出发电报", Plural: false},
 			"lng_selected_forward":             {ZH: "转发", Plural: false},
 			"lng_selected_delete":              {ZH: "删除", Plural: false},
-			"lng_selected_cancel":              {ZH: "取消", Plural: false},
 			"lng_ttl_about_tooltip":            {ZH: "此会话中的新消息将在 {duration} 后自动删除。", Plural: false},
 			"lng_ttl_about_tooltip_channel":    {ZH: "此频道中的新消息将在 {duration} 后自动删除。", Plural: false},
 			"lng_ttl_about_tooltip_off":        {ZH: "已关闭消息自动删除。", Plural: false},

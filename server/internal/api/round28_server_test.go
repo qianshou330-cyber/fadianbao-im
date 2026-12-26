@@ -3958,6 +3958,245 @@ func TestRound28_Iter9_SRV_P0_03_CrossUserBurnIDORAndPublicTTLGuard(t *testing.T
 	}
 }
 
+func TestRound28_SRV16_ChannelCommentLinkedDiscussionGroupEnforcement(t *testing.T) {
+	srv, st, adminTok, aliceTok, bobTok := newRound6APITestServer(t)
+	ctx := context.Background()
+	h := srv.Handler()
+
+	// Seed additional users:
+	// - charlie: broadcast channel subscriber ONLY (NOT a member of discussion group)
+	// - dave: discussion group promoted admin (member of both channel and discussion group)
+	// - eve: member of both, tested for ban/mute/per-member banned_rights in discussion group
+	seedMember := func(uid, username string) string {
+		t.Helper()
+		u := &models.User{UID: uid, Username: username, Nickname: username, Role: models.RoleMember, Status: "active"}
+		if err := st.CreateUser(ctx, u); err != nil {
+			t.Fatalf("CreateUser(%s): %v", uid, err)
+		}
+		sessID := "sess_" + uid
+		if err := st.CreateSession(ctx, &models.UserSession{SessionID: sessID, UID: uid, Platform: "web", LastActiveAt: time.Now()}); err != nil {
+			t.Fatalf("CreateSession(%s): %v", uid, err)
+		}
+		tok, err := srv.signJWTWithSession(u, sessID)
+		if err != nil {
+			t.Fatalf("signJWTWithSession(%s): %v", uid, err)
+		}
+		return tok
+	}
+	charlieTok := seedMember("u_r28_w3_charlie", "charlie_w3")
+	daveTok := seedMember("u_r28_w3_dave", "dave_w3")
+	eveTok := seedMember("u_r28_w3_eve", "eve_w3")
+
+	sys, _ := st.GetSettings(ctx)
+	sys.Features.AllowChannelComments = true
+	_ = st.UpdateSettings(ctx, sys)
+
+	const (
+		bcID   = "ch_r28_w3_bc"
+		discID = "g_r28_w3_disc"
+		postID = "m_r28_w3_bc_post"
+	)
+	_ = st.CreateGroup(ctx, &models.Group{
+		GroupID:  bcID,
+		Name:     "Broadcast Channel",
+		OwnerUID: "u_r6_alice",
+		Kind:     models.GroupKindChannel,
+	})
+	_ = st.AddGroupMembers(ctx, bcID, []string{"u_r6_alice", "u_r6_bob", "u_r28_w3_charlie", "u_r28_w3_dave", "u_r28_w3_eve"})
+
+	_ = st.CreateGroup(ctx, &models.Group{
+		GroupID:                 discID,
+		Name:                    "Linked Discussion Group",
+		OwnerUID:                "u_r6_alice",
+		Kind:                    models.GroupKindGroup,
+		DefaultBannedRightsJSON: `{"embed_links":true}`,
+	})
+	// Note: charlie is intentionally NOT a member of discID.
+	_ = st.AddGroupMembers(ctx, discID, []string{"u_r6_alice", "u_r6_bob", "u_r28_w3_dave", "u_r28_w3_eve"})
+	if err := st.SetGroupAdmin(ctx, discID, "u_r28_w3_dave", "u_r6_alice", "admin", map[string]bool{"post_messages": true}, "Mod"); err != nil {
+		t.Fatalf("SetGroupAdmin(dave): %v", err)
+	}
+
+	// Bidirectionally link bcID <-> discID via REST v34-settings.
+	linkRec := doReq(t, h, http.MethodPatch, "/api/v1/groups/"+bcID+"/v34-settings", aliceTok, map[string]any{
+		"linked_discussion_group_id": discID,
+	})
+	if linkRec.Code != http.StatusOK {
+		t.Fatalf("link broadcast channel to discussion group expected 200, got %d: %s", linkRec.Code, linkRec.Body.String())
+	}
+
+	_ = st.SaveAuditMessage(ctx, &models.AuditMessage{
+		MessageID:   postID,
+		ChannelID:   bcID,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     "u_r6_alice",
+		MsgType:     models.MsgTypeText,
+		PayloadJSON: `{"type":1,"text":"official broadcast announcement"}`,
+	})
+	cmtURL := "/api/v1/channels/" + bcID + "/posts/" + postID + "/comments"
+
+	// 1. Linked discussion group default_banned_rights.embed_links=true:
+	//    - non-admin member (bob) URL comment -> 403
+	//    - non-admin member (bob) plain-text comment -> 201
+	//    - discussion-group owner (alice), promoted admin (dave), and system admin -> 201 on URL comment
+	if rec := doReq(t, h, http.MethodPost, cmtURL, bobTok, map[string]any{
+		"text": "comment https://example.org/c",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("SRV-16 linked discussion group non-admin URL comment expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h, http.MethodPost, cmtURL, bobTok, map[string]any{
+		"text": "plain text comment from bob",
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("SRV-16 linked discussion group non-admin plain comment expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	for _, tc := range []struct {
+		name string
+		tok  string
+	}{
+		{"disc_owner_alice", aliceTok},
+		{"disc_admin_dave", daveTok},
+		{"sys_admin", adminTok},
+	} {
+		if rec := doReq(t, h, http.MethodPost, cmtURL, tc.tok, map[string]any{
+			"text": "allowed link https://example.org/" + tc.name,
+		}); rec.Code != http.StatusCreated {
+			t.Fatalf("SRV-16 linked discussion group %s URL comment expected 201, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Non-member broadcast channel subscriber (charlie):
+	//    - JoinToSend=false: plain text -> 201 (no regression!), URL -> 403 (default_banned_rights.embed_links enforced!)
+	//    - JoinToSend=true: plain text -> 403, while disc member bob -> 201!
+	if rec := doReq(t, h, http.MethodPost, cmtURL, charlieTok, map[string]any{
+		"text": "non-member subscriber clean comment when JoinToSend=false",
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("non-member subscriber plain comment (JoinToSend=false) expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h, http.MethodPost, cmtURL, charlieTok, map[string]any{
+		"text": "non-member subscriber url https://example.org/sub",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-member subscriber URL comment (embed_links=true) expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	joinTrue := true
+	if _, err := st.UpdateGroupV34Settings(ctx, discID, nil, nil, nil, &joinTrue, nil); err != nil {
+		t.Fatalf("UpdateGroupV34Settings(JoinToSend=true): %v", err)
+	}
+	if rec := doReq(t, h, http.MethodPost, cmtURL, charlieTok, map[string]any{
+		"text": "non-member blocked when JoinToSend=true",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-member subscriber comment (JoinToSend=true) expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h, http.MethodPost, cmtURL, bobTok, map[string]any{
+		"text": "discussion member still allowed when JoinToSend=true",
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("discussion member comment (JoinToSend=true) expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	joinFalse := false
+	_, _ = st.UpdateGroupV34Settings(ctx, discID, nil, nil, nil, &joinFalse, nil)
+
+	// 3. Banned user in linked discussion group -> 403 even when still subscribed to broadcast channel & JoinToSend=false.
+	if err := st.AddGroupBan(ctx, discID, "u_r28_w3_eve"); err != nil {
+		t.Fatalf("AddGroupBan(eve): %v", err)
+	}
+	if rec := doReq(t, h, http.MethodPost, cmtURL, eveTok, map[string]any{
+		"text": "banned user trying to comment",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("banned discussion user comment expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	_ = st.RemoveGroupBan(ctx, discID, "u_r28_w3_eve")
+
+	// 4. Muted user in linked discussion group -> 403; per-member embed_links & send_plain -> 403; IsMutedAll -> 403.
+	if err := st.UpdateGroupMemberBannedRights(ctx, discID, "u_r28_w3_eve", true, "{}", nil); err != nil {
+		t.Fatalf("UpdateGroupMemberBannedRights(eve muted): %v", err)
+	}
+	if rec := doReq(t, h, http.MethodPost, cmtURL, eveTok, map[string]any{
+		"text": "muted user trying to comment",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("muted discussion user comment expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	_ = st.UpdateGroupMemberBannedRights(ctx, discID, "u_r28_w3_eve", false, "{}", nil)
+
+	// Per-member embed_links restriction when default_banned_rights is cleared.
+	if _, err := st.UpdateGroupDefaultBannedRights(ctx, discID, false, "{}"); err != nil {
+		t.Fatalf("UpdateGroupDefaultBannedRights(clear): %v", err)
+	}
+	if err := st.UpdateGroupMemberBannedRights(ctx, discID, "u_r28_w3_eve", false, `{"embed_links":true}`, nil); err != nil {
+		t.Fatalf("UpdateGroupMemberBannedRights(eve embed_links): %v", err)
+	}
+	if rec := doReq(t, h, http.MethodPost, cmtURL, eveTok, map[string]any{
+		"text": "per-member link https://example.org/eve",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("per-member embed_links URL comment expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h, http.MethodPost, cmtURL, eveTok, map[string]any{
+		"text": "per-member clean text still allowed",
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("per-member embed_links plain comment expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := st.UpdateGroupMemberBannedRights(ctx, discID, "u_r28_w3_eve", false, `{"send_plain":true}`, nil); err != nil {
+		t.Fatalf("UpdateGroupMemberBannedRights(eve send_plain): %v", err)
+	}
+	if rec := doReq(t, h, http.MethodPost, cmtURL, eveTok, map[string]any{
+		"text": "per-member send_plain blocked",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("per-member send_plain comment expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	_ = st.UpdateGroupMemberBannedRights(ctx, discID, "u_r28_w3_eve", false, "{}", nil)
+
+	// IsMutedAll on linked discussion group blocks non-admin bob -> 403, allows disc admin dave -> 201.
+	if _, err := st.UpdateGroupDefaultBannedRights(ctx, discID, true, "{}"); err != nil {
+		t.Fatalf("UpdateGroupDefaultBannedRights(isMutedAll=true): %v", err)
+	}
+	if rec := doReq(t, h, http.MethodPost, cmtURL, bobTok, map[string]any{
+		"text": "muted-all discussion group comment",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("IsMutedAll linked discussion group non-admin expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h, http.MethodPost, cmtURL, daveTok, map[string]any{
+		"text": "muted-all discussion group admin comment",
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("IsMutedAll linked discussion group admin expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	_, _ = st.UpdateGroupDefaultBannedRights(ctx, discID, false, "{}")
+
+	// 5. Unidirectional / stale link (channel points to group, group does NOT point back) is ignored.
+	const (
+		uniBC   = "ch_r28_w3_unibc"
+		uniDisc = "g_r28_w3_unidisc"
+		uniPost = "m_r28_w3_unipost"
+	)
+	_ = st.CreateGroup(ctx, &models.Group{
+		GroupID:                 uniBC,
+		Name:                    "Unidirectional Channel",
+		OwnerUID:                "u_r6_alice",
+		Kind:                    models.GroupKindChannel,
+		LinkedDiscussionGroupID: uniDisc,
+	})
+	_ = st.AddGroupMembers(ctx, uniBC, []string{"u_r6_alice", "u_r6_bob"})
+	_ = st.CreateGroup(ctx, &models.Group{
+		GroupID:                 uniDisc,
+		Name:                    "Unlinked Group With Restrictions",
+		OwnerUID:                "u_r6_alice",
+		Kind:                    models.GroupKindGroup,
+		DefaultBannedRightsJSON: `{"embed_links":true}`,
+		IsMutedAll:              true,
+	})
+	_ = st.AddGroupMembers(ctx, uniDisc, []string{"u_r6_alice", "u_r6_bob"})
+	_ = st.SaveAuditMessage(ctx, &models.AuditMessage{
+		MessageID:   uniPost,
+		ChannelID:   uniBC,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     "u_r6_alice",
+		MsgType:     models.MsgTypeText,
+		PayloadJSON: `{"type":1,"text":"uni post"}`,
+	})
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/channels/"+uniBC+"/posts/"+uniPost+"/comments", bobTok, map[string]any{
+		"text": "unidirectional link ignored https://example.org/uni",
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("unidirectional stale linked_discussion_group_id should be ignored (201), got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
 
 
 

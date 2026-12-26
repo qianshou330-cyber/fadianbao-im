@@ -2875,9 +2875,16 @@ func (s *Server) handleAddChannelComment(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, "频道或群组不存在")
 		return
 	}
+	discGrp := s.resolveValidLinkedDiscussionGroup(r.Context(), grp)
 	if code, errMsg := s.checkGroupSendRestrictionsEx(r.Context(), claims, grp, models.MsgTypeText, false, true, true); code != 0 {
 		writeErr(w, code, errMsg)
 		return
+	}
+	if discGrp != nil {
+		if code, errMsg := s.checkLinkedDiscussionGroupCommentRestrictions(r.Context(), claims, discGrp, false); code != 0 {
+			writeErr(w, code, errMsg)
+			return
+		}
 	}
 	postMsg, err := s.store.GetMessageByID(r.Context(), postID)
 	if err != nil || postMsg == nil {
@@ -2899,9 +2906,23 @@ func (s *Server) handleAddChannelComment(w http.ResponseWriter, r *http.Request)
 		writeValidationErr(w, code, msg)
 		return
 	}
-	if code, errMsg := s.checkGroupStructuredMediaAndLinksAllowed(r.Context(), claims, grp, false, textOrEntitiesContainURL(req.Text, nil)); code != 0 {
+	hasURL := textOrEntitiesContainURL(req.Text, nil)
+	if code, errMsg := s.checkGroupStructuredMediaAndLinksAllowed(r.Context(), claims, grp, false, hasURL); code != 0 {
 		writeErr(w, code, errMsg)
 		return
+	}
+	if discGrp != nil {
+		if code, errMsg := s.checkGroupStructuredMediaAndLinksAllowed(r.Context(), claims, discGrp, false, hasURL); code != 0 {
+			writeErr(w, code, errMsg)
+			return
+		}
+		if discGrp.SlowModeSec > 0 && !models.IsAdminRole(claims.Role) &&
+			discGrp.OwnerUID != claims.UID && !s.store.IsGroupAdminOrOwner(r.Context(), discGrp.GroupID, claims.UID) {
+			if ok, remain := s.CheckAndRecordSlowMode(discGrp.GroupID, claims.UID, discGrp.SlowModeSec); !ok {
+				writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("群组慢速模式开启中，请 %d 秒后再发送", remain))
+				return
+			}
+		}
 	}
 	u, _ := s.store.GetUserByUID(r.Context(), claims.UID)
 	fromName := claims.Username

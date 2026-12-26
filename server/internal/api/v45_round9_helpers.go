@@ -889,6 +889,73 @@ func (s *Server) checkGroupStructuredMediaAndLinksAllowed(ctx context.Context, c
 	return 0, ""
 }
 
+// resolveValidLinkedDiscussionGroup resolves the bidirectionally linked non-channel
+// discussion group for a broadcast channel, returning nil for non-channels, unlinked,
+// self-linked, same-kind, missing, or unidirectional pointers.
+func (s *Server) resolveValidLinkedDiscussionGroup(ctx context.Context, grp *models.Group) *models.Group {
+	if s == nil || s.store == nil || grp == nil || grp.Kind != models.GroupKindChannel {
+		return nil
+	}
+	linkedID := strings.TrimSpace(grp.LinkedDiscussionGroupID)
+	if linkedID == "" || linkedID == grp.GroupID {
+		return nil
+	}
+	discGrp, err := s.store.GetGroup(ctx, linkedID)
+	if err != nil || discGrp == nil || discGrp.Kind == models.GroupKindChannel {
+		return nil
+	}
+	if strings.TrimSpace(discGrp.LinkedDiscussionGroupID) != grp.GroupID {
+		return nil
+	}
+	return discGrp
+}
+
+// checkLinkedDiscussionGroupCommentRestrictions enforces a linked discussion group's
+// ban, JoinToSend, mute, text banned-rights, and optional slow-mode rules for channel
+// post comments without blocking legitimate non-member broadcast channel subscribers
+// when JoinToSend is false.
+func (s *Server) checkLinkedDiscussionGroupCommentRestrictions(ctx context.Context, claims *Claims, discGrp *models.Group, recordSlowMode bool) (int, string) {
+	if discGrp == nil || claims == nil {
+		return 0, ""
+	}
+	if models.IsAdminRole(claims.Role) {
+		return 0, ""
+	}
+	if s.store.IsGroupBanned(ctx, discGrp.GroupID, claims.UID) {
+		return http.StatusForbidden, "您已被该讨论群组封禁"
+	}
+	if discGrp.OwnerUID == claims.UID || s.store.IsGroupAdminOrOwner(ctx, discGrp.GroupID, claims.UID) {
+		return 0, ""
+	}
+	if discGrp.JoinToSend && !s.store.IsGroupMember(ctx, discGrp.GroupID, claims.UID) {
+		return http.StatusForbidden, "仅讨论群组成员可发表评论"
+	}
+	if discGrp.IsMutedAll {
+		return http.StatusForbidden, "当前讨论群组已开启全员禁言"
+	}
+	if s.store.IsGroupMemberMuted(ctx, discGrp.GroupID, claims.UID) {
+		return http.StatusForbidden, "您在该讨论群组中已被禁言"
+	}
+	if defBR, ok := decodeAPIBannedRights(discGrp.DefaultBannedRightsJSON, discGrp.IsMutedAll, nil); ok {
+		if allowed, reason := checkBannedRightsForMsg(defBR, models.MsgTypeText, false); !allowed {
+			return http.StatusForbidden, reason
+		}
+	}
+	if info, err := s.store.GetGroupMemberInfo(ctx, discGrp.GroupID, claims.UID); err == nil && info != nil {
+		if mbr, ok := decodeAPIBannedRights(info.BannedRightsJSON, info.IsMuted, info.BannedUntil); ok {
+			if allowed, reason := checkBannedRightsForMsg(mbr, models.MsgTypeText, false); !allowed {
+				return http.StatusForbidden, reason
+			}
+		}
+	}
+	if discGrp.SlowModeSec > 0 && recordSlowMode {
+		if ok, remain := s.CheckAndRecordSlowMode(discGrp.GroupID, claims.UID, discGrp.SlowModeSec); !ok {
+			return http.StatusTooManyRequests, fmt.Sprintf("群组慢速模式开启中，请 %d 秒后再发送", remain)
+		}
+	}
+	return 0, ""
+}
+
 const maxSlowModeTrackedEntries = 10000
 
 func (s *Server) pruneSlowModeMapLocked(now time.Time) {
