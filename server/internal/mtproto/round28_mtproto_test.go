@@ -3946,6 +3946,139 @@ func TestRound28_Iter9_MTProto_DedupThumbOrderConfusionVoiceAndTTLGuard(t *testi
 	}
 }
 
+func TestRound28_T5_P103_MTProtoVideoNoteDefenseInDepth(t *testing.T) {
+	gw, memSt, _, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+	ctx := context.Background()
 
+	_, u1 := signInTestSession(t, gw, 928901, "test01", "Test123456!")
+	s2, u2 := signInTestSession(t, gw, 928902, "test02", "Test123456!")
+	chKey := auditChannelKey(u1.UID, u2.UID, models.ChannelTypePerson)
 
+	// Seed 3 MediaFiles: video_note, legacy round_video alias, and regular video.
+	now := time.Now().UTC()
+	for _, mf := range []*models.MediaFile{
+		{
+			FileID: "f_p103_mt_vn", UploaderUID: u1.UID, Kind: "video_note",
+			FileName: "vn.mp4", MimeType: "video/mp4", SizeBytes: 2048,
+			StorageKey: "blobs/p103_mt_vn.mp4", Width: 400, Height: 400, DurationMS: 4000, CreatedAt: now,
+		},
+		{
+			FileID: "f_p103_mt_rv_alias", UploaderUID: u1.UID, Kind: "round_video",
+			FileName: "rv.mp4", MimeType: "video/mp4", SizeBytes: 2048,
+			StorageKey: "blobs/p103_mt_rv.mp4", Width: 400, Height: 400, DurationMS: 3000, CreatedAt: now,
+		},
+		{
+			FileID: "f_p103_mt_regular", UploaderUID: u1.UID, Kind: "video",
+			FileName: "movie.mp4", MimeType: "video/mp4", SizeBytes: 4096,
+			StorageKey: "blobs/p103_mt_reg.mp4", Width: 1920, Height: 1080, DurationMS: 10000, CreatedAt: now,
+		},
+	} {
+		if err := memSt.SaveMediaFile(ctx, mf); err != nil {
+			t.Fatalf("SaveMediaFile(%s): %v", mf.FileID, err)
+		}
+	}
 
+	// Seed AuditMessages omitting is_round / round_message / kind (plus one with spoofed is_animated=true).
+	cases := []struct {
+		mid       string
+		payload   string
+		wantRound bool
+	}{
+		{
+			mid:       "m_p103_mt_vn_bare",
+			payload:   `{"type":9,"file_id":"f_p103_mt_vn","url":"/api/v1/media/f_p103_mt_vn","width":1920,"height":1080}`,
+			wantRound: true,
+		},
+		{
+			mid:       "m_p103_mt_vn_spoof_anim",
+			payload:   `{"type":9,"file_id":"f_p103_mt_vn","url":"/api/v1/media/f_p103_mt_vn","is_animated":true}`,
+			wantRound: true,
+		},
+		{
+			mid:       "m_p103_mt_rv_alias_bare",
+			payload:   `{"type":9,"file_id":"f_p103_mt_rv_alias","url":"/api/v1/media/f_p103_mt_rv_alias"}`,
+			wantRound: true,
+		},
+		{
+			mid:       "m_p103_mt_regular_video",
+			payload:   `{"type":9,"file_id":"f_p103_mt_regular","url":"/api/v1/media/f_p103_mt_regular","width":1920,"height":1080}`,
+			wantRound: false,
+		},
+	}
+
+	tgIDByMID := make(map[string]int, len(cases))
+	for i, tc := range cases {
+		tgID := gw.idMap.MsgID(tc.mid)
+		tgIDByMID[tc.mid] = tgID
+		if err := memSt.SaveAuditMessage(ctx, &models.AuditMessage{
+			MessageID:   tc.mid,
+			ChannelID:   chKey,
+			ChannelType: models.ChannelTypePerson,
+			FromUID:     u1.UID,
+			MsgType:     models.MsgTypeVideoNote,
+			PayloadJSON: tc.payload,
+			TGMsgID:     tgID,
+			CreatedAt:   now.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("SaveAuditMessage(%s): %v", tc.mid, err)
+		}
+	}
+
+	u1TGID := gw.idMap.UserID(ctx, memSt, u1.UID)
+	histRes, err := callRPC(t, gw, s2, &tg.MessagesGetHistoryRequest{
+		Peer:  &tg.InputPeerUser{UserID: u1TGID, AccessHash: gw.idMap.AccessHash("user", u1TGID)},
+		Limit: 20,
+	})
+	if err != nil {
+		t.Fatalf("MessagesGetHistoryRequest: %v", err)
+	}
+	var tgMsgs []tg.MessageClass
+	switch hm := histRes.(type) {
+	case *tg.MessagesMessages:
+		tgMsgs = hm.Messages
+	case *tg.MessagesMessagesSlice:
+		tgMsgs = hm.Messages
+	default:
+		t.Fatalf("unexpected history type: %T", histRes)
+	}
+	byID := make(map[int]*tg.Message, len(tgMsgs))
+	for _, mc := range tgMsgs {
+		if m, ok := mc.(*tg.Message); ok {
+			byID[m.ID] = m
+		}
+	}
+
+	for _, tc := range cases {
+		m := byID[tgIDByMID[tc.mid]]
+		if m == nil {
+			t.Fatalf("P1-03 MTProto message %s (tgID=%d) missing from history", tc.mid, tgIDByMID[tc.mid])
+		}
+		mDoc, ok := m.Media.(*tg.MessageMediaDocument)
+		if !ok || mDoc == nil {
+			t.Fatalf("P1-03 MTProto %s expected *tg.MessageMediaDocument, got %T", tc.mid, m.Media)
+		}
+		if mDoc.Round != tc.wantRound {
+			t.Fatalf("P1-03 MTProto %s expected MessageMediaDocument.Round=%v, got %v", tc.mid, tc.wantRound, mDoc.Round)
+		}
+		doc, ok := mDoc.Document.(*tg.Document)
+		if !ok || doc == nil {
+			t.Fatalf("P1-03 MTProto %s expected *tg.Document, got %T", tc.mid, mDoc.Document)
+		}
+		foundVidAttr := false
+		for _, attr := range doc.Attributes {
+			if _, isAnim := attr.(*tg.DocumentAttributeAnimated); isAnim && tc.wantRound {
+				t.Fatalf("P1-03 MTProto %s round video MUST NOT serialize DocumentAttributeAnimated", tc.mid)
+			}
+			if va, ok := attr.(*tg.DocumentAttributeVideo); ok {
+				foundVidAttr = true
+				if va.RoundMessage != tc.wantRound {
+					t.Fatalf("P1-03 MTProto %s expected DocumentAttributeVideo.RoundMessage=%v, got %v", tc.mid, tc.wantRound, va.RoundMessage)
+				}
+			}
+		}
+		if !foundVidAttr {
+			t.Fatalf("P1-03 MTProto %s missing DocumentAttributeVideo in attrs=%#v", tc.mid, doc.Attributes)
+		}
+	}
+}

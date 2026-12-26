@@ -4476,3 +4476,343 @@ func TestRound28_T5_P102_RoundVideoUploadDecoupledFromSendVideo(t *testing.T) {
 		_ = doReq(t, h, http.MethodPost, "/api/v1/media/upload/abort", aliceTok, map[string]any{"upload_id": allowedOut.UploadID})
 	}
 }
+
+func TestRound28_T5_P103_VideoNoteCanonicalCoercionAndAliasParity(t *testing.T) {
+	srv, st, _, aliceTok, bobTok := newRound6APITestServer(t)
+	ctx := context.Background()
+	h := srv.Handler()
+
+	// Configure allow_send_video=false, allow_video_notes=true, admin_bypass_flags=false.
+	sys, err := st.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	sys.AdminBypassFlags = false
+	sys.BroadcastPolicy = models.PolicyAllUsers
+	sys.Features.AllowSendVideo = false
+	sys.Features.AllowVideoNotes = true
+	sys.Features.AllowScheduledMessages = true
+	if err := st.UpdateSettings(ctx, sys); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	// newRound6APITestServer already wires u_r6_alice <-> u_r6_bob for DM send/schedule/broadcast.
+
+	makeMP4 := func(tag byte) []byte {
+		return []byte{'\x00', '\x00', '\x00', '\x18', 'f', 't', 'y', 'p', 'm', 'p', '4', '2', '\x00', '\x00', '\x00', '\x00', 'm', 'p', '4', '2', 'i', 's', 'o', 'm', '\x00', '\x00', '\x00', '\x08', 'f', 'r', 'e', 'e', tag}
+	}
+
+	uploadMP4 := func(kind, fname string, tag byte) models.MediaFile {
+		t.Helper()
+		var mp bytes.Buffer
+		mw := multipart.NewWriter(&mp)
+		part, err := mw.CreateFormFile("file", fname)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		if _, err := part.Write(makeMP4(tag)); err != nil {
+			t.Fatalf("write mp4: %v", err)
+		}
+		_ = mw.WriteField("kind", kind)
+		_ = mw.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/media/upload", &mp)
+		req.Header.Set("Authorization", "Bearer "+aliceTok)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("upload kind=%s (%s) expected 201, got %d: %s", kind, fname, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			File models.MediaFile `json:"file"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.File.FileID == "" {
+			t.Fatalf("decode upload kind=%s: err=%v body=%s", kind, err, rec.Body.String())
+		}
+		return out.File
+	}
+
+	assertCanonicalRoundPayload := func(label string, payloadJSON string) {
+		t.Helper()
+		var p map[string]any
+		if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+			t.Fatalf("%s invalid payload_json %q: %v", label, payloadJSON, err)
+		}
+		if b, _ := p["is_round"].(bool); !b {
+			t.Fatalf("%s expected payload.is_round == true, got %#v (payload=%s)", label, p["is_round"], payloadJSON)
+		}
+		if b, _ := p["round_message"].(bool); !b {
+			t.Fatalf("%s expected payload.round_message == true, got %#v (payload=%s)", label, p["round_message"], payloadJSON)
+		}
+		if k, _ := p["kind"].(string); k != "video_note" {
+			t.Fatalf("%s expected payload.kind == 'video_note', got %#v (payload=%s)", label, p["kind"], payloadJSON)
+		}
+	}
+
+	// 1. Upload kind=video_note (201) and send via POST /api/v1/messages/send WITHOUT is_round/round_message/kind.
+	vn := uploadMP4("video_note", "movie_1080p.mp4", 'A')
+	if vn.Kind != "video_note" {
+		t.Fatalf("expected kind=video_note, got %q", vn.Kind)
+	}
+	sendRec := doReq(t, h, http.MethodPost, "/api/v1/messages/send", aliceTok, map[string]any{
+		"channel_id":   "u_r6_bob",
+		"channel_type": 1,
+		"payload": map[string]any{
+			"type":      models.MsgTypeVideoNote,
+			"file_id":   vn.FileID,
+			"url":       vn.URL,
+			"width":     1920,
+			"height":    1080,
+			"file_name": "movie_1080p.mp4",
+		},
+	})
+	if sendRec.Code != http.StatusOK {
+		t.Fatalf("P1-03 send bare video_note expected 200, got %d: %s", sendRec.Code, sendRec.Body.String())
+	}
+	var sendOut struct {
+		Message models.AuditMessage `json:"message"`
+	}
+	if err := json.Unmarshal(sendRec.Body.Bytes(), &sendOut); err != nil || sendOut.Message.MessageID == "" {
+		t.Fatalf("decode send bare video_note: err=%v body=%s", err, sendRec.Body.String())
+	}
+	assertCanonicalRoundPayload("messages/send response", sendOut.Message.PayloadJSON)
+	storedSend, err := st.GetAuditMessage(ctx, sendOut.Message.MessageID)
+	if err != nil || storedSend == nil {
+		t.Fatalf("GetAuditMessage(send): err=%v", err)
+	}
+	assertCanonicalRoundPayload("messages/send stored", storedSend.PayloadJSON)
+
+	// 1b. Explicit spoofed is_round=false, round_message=false, kind="video" on video_note file MUST STILL coerce!
+	spoofSendRec := doReq(t, h, http.MethodPost, "/api/v1/messages/send", aliceTok, map[string]any{
+		"channel_id":   "u_r6_bob",
+		"channel_type": 1,
+		"payload": map[string]any{
+			"type":          models.MsgTypeVideoNote,
+			"file_id":       vn.FileID,
+			"url":           vn.URL,
+			"is_round":      false,
+			"round_message": false,
+			"kind":          "video",
+		},
+	})
+	if spoofSendRec.Code != http.StatusOK {
+		t.Fatalf("P1-03 send spoofed video_note expected 200, got %d: %s", spoofSendRec.Code, spoofSendRec.Body.String())
+	}
+	var spoofOut struct {
+		Message models.AuditMessage `json:"message"`
+	}
+	_ = json.Unmarshal(spoofSendRec.Body.Bytes(), &spoofOut)
+	assertCanonicalRoundPayload("messages/send spoofed false flags", spoofOut.Message.PayloadJSON)
+
+	// 2. Schedule via POST /api/v1/scheduled WITHOUT round flags -> stored scheduled payload AND due-delivered payload MUST be canonical.
+	futureSendAt := time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339)
+	schedRec := doReq(t, h, http.MethodPost, "/api/v1/scheduled", aliceTok, map[string]any{
+		"channel_id":   "u_r6_bob",
+		"channel_type": 1,
+		"send_at":      futureSendAt,
+		"payload": map[string]any{
+			"type":    models.MsgTypeVideoNote,
+			"file_id": vn.FileID,
+			"url":     vn.URL,
+			"width":   1920,
+			"height":  1080,
+		},
+	})
+	if schedRec.Code != http.StatusCreated {
+		t.Fatalf("P1-03 POST /scheduled bare video_note expected 201, got %d: %s", schedRec.Code, schedRec.Body.String())
+	}
+	var schedOut struct {
+		Scheduled models.ScheduledMessage `json:"scheduled"`
+	}
+	if err := json.Unmarshal(schedRec.Body.Bytes(), &schedOut); err != nil || schedOut.Scheduled.ID == "" {
+		t.Fatalf("decode scheduled: err=%v body=%s", err, schedRec.Body.String())
+	}
+	assertCanonicalRoundPayload("POST /scheduled stored", schedOut.Scheduled.PayloadJSON)
+
+	// 2b. Seed a legacy pending scheduled message WITHOUT round flags in payload and deliver via processDueScheduledMessages.
+	legacySchedID := "sch_p103_legacy_vn"
+	legacyRaw, _ := json.Marshal(map[string]any{
+		"type":    models.MsgTypeVideoNote,
+		"file_id": vn.FileID,
+		"url":     vn.URL,
+		"text":    "legacy_due_vn_marker",
+	})
+	if err := st.CreateScheduledMessage(ctx, &models.ScheduledMessage{
+		ID:          legacySchedID,
+		OwnerUID:    "u_r6_alice",
+		ChannelID:   "u_r6_bob",
+		ChannelType: models.ChannelTypePerson,
+		PayloadJSON: string(legacyRaw),
+		SendAt:      time.Now().UTC().Add(-1 * time.Minute),
+		Status:      "pending",
+	}); err != nil {
+		t.Fatalf("CreateScheduledMessage(legacy): %v", err)
+	}
+	if delivered := srv.DispatchDueScheduled(ctx); delivered < 1 {
+		t.Fatalf("P1-03 DispatchDueScheduled expected >=1 delivered, got %d", delivered)
+	}
+	histRec := doReq(t, h, http.MethodGet, "/api/v1/messages/history?channel_id=u_r6_alice&channel_type=1&limit=30", bobTok, nil)
+	if histRec.Code != http.StatusOK {
+		t.Fatalf("history after due scheduled expected 200, got %d: %s", histRec.Code, histRec.Body.String())
+	}
+	var histOut struct {
+		Messages []models.AuditMessage `json:"messages"`
+	}
+	_ = json.Unmarshal(histRec.Body.Bytes(), &histOut)
+	var dueMsg *models.AuditMessage
+	for i := range histOut.Messages {
+		if strings.Contains(histOut.Messages[i].PayloadJSON, legacySchedID) {
+			dueMsg = &histOut.Messages[i]
+			break
+		}
+	}
+	if dueMsg == nil {
+		t.Fatalf("P1-03 due scheduled message %s not delivered in bob history", legacySchedID)
+	}
+	assertCanonicalRoundPayload("processDueScheduledMessages delivered", dueMsg.PayloadJSON)
+
+	// 3. Broadcast via POST /api/v1/broadcast/tasks (media_type=9, media_file_id=vn.FileID) -> recipient history payload MUST be canonical!
+	bcRec := doReq(t, h, http.MethodPost, "/api/v1/broadcast/tasks", aliceTok, map[string]any{
+		"title":         "P1-03 round video broadcast",
+		"template_text": "hello {nickname}",
+		"media_type":    models.MsgTypeVideoNote,
+		"media_file_id": vn.FileID,
+		"throttle_ms":   0,
+		"targets": []map[string]any{
+			{"channel_id": "u_r6_bob", "channel_type": 1, "target_name": "Bob"},
+		},
+	})
+	if bcRec.Code != http.StatusCreated {
+		t.Fatalf("P1-03 POST /broadcast/tasks video_note expected 201, got %d: %s", bcRec.Code, bcRec.Body.String())
+	}
+	var bcOut struct {
+		Task models.BroadcastTask `json:"task"`
+	}
+	if err := json.Unmarshal(bcRec.Body.Bytes(), &bcOut); err != nil || bcOut.Task.ID == "" || bcOut.Task.SentCount != 1 {
+		t.Fatalf("P1-03 broadcast expected sent_count=1, got %+v body=%s", bcOut.Task, bcRec.Body.String())
+	}
+	histBC := doReq(t, h, http.MethodGet, "/api/v1/messages/history?channel_id=u_r6_alice&channel_type=1&limit=30", bobTok, nil)
+	var histBCOut struct {
+		Messages []models.AuditMessage `json:"messages"`
+	}
+	_ = json.Unmarshal(histBC.Body.Bytes(), &histBCOut)
+	var bcMsg *models.AuditMessage
+	for i := range histBCOut.Messages {
+		if strings.Contains(histBCOut.Messages[i].PayloadJSON, bcOut.Task.ID) {
+			bcMsg = &histBCOut.Messages[i]
+			break
+		}
+	}
+	if bcMsg == nil {
+		t.Fatalf("P1-03 broadcast message %s not found in bob history", bcOut.Task.ID)
+	}
+	assertCanonicalRoundPayload("executeBroadcast delivered", bcMsg.PayloadJSON)
+
+	// 4. Alias normalization (round_video & roundvideo) on BOTH /media/upload & /media/upload/init + send parity!
+	for idx, alias := range []string{"round_video", "roundvideo"} {
+		mfAlias := uploadMP4(alias, "alias_"+alias+".mp4", byte('B'+idx))
+		if mfAlias.Kind != "video_note" {
+			t.Fatalf("P1-03 /media/upload kind=%s expected normalized Kind=='video_note', got %q", alias, mfAlias.Kind)
+		}
+		if dbMF, dbErr := st.GetMediaFile(ctx, mfAlias.FileID); dbErr != nil || dbMF == nil || dbMF.Kind != "video_note" {
+			t.Fatalf("P1-03 stored MediaFile kind=%s expected 'video_note', got %+v err=%v", alias, dbMF, dbErr)
+		}
+		sendAlias := doReq(t, h, http.MethodPost, "/api/v1/messages/send", aliceTok, map[string]any{
+			"channel_id":   "u_r6_bob",
+			"channel_type": 1,
+			"payload": map[string]any{
+				"type":    models.MsgTypeVideoNote,
+				"file_id": mfAlias.FileID,
+				"url":     mfAlias.URL,
+				"kind":    alias,
+			},
+		})
+		if sendAlias.Code != http.StatusOK {
+			t.Fatalf("P1-03 send alias=%s expected 200, got %d: %s", alias, sendAlias.Code, sendAlias.Body.String())
+		}
+		var aliasOut struct {
+			Message models.AuditMessage `json:"message"`
+		}
+		_ = json.Unmarshal(sendAlias.Body.Bytes(), &aliasOut)
+		assertCanonicalRoundPayload("send alias="+alias, aliasOut.Message.PayloadJSON)
+
+		initAlias := doReq(t, h, http.MethodPost, "/api/v1/media/upload/init", aliceTok, map[string]any{
+			"kind":       alias,
+			"file_name":  "init_" + alias + ".mp4",
+			"mime_type":  "video/mp4",
+			"size_bytes": 1024,
+		})
+		if initAlias.Code != http.StatusOK {
+			t.Fatalf("P1-03 /media/upload/init kind=%s expected 200, got %d: %s", alias, initAlias.Code, initAlias.Body.String())
+		}
+		var initOut struct {
+			UploadID string `json:"upload_id"`
+		}
+		_ = json.Unmarshal(initAlias.Body.Bytes(), &initOut)
+		if initOut.UploadID == "" {
+			t.Fatalf("P1-03 /media/upload/init kind=%s missing upload_id", alias)
+		}
+		srv.directUploadMu.Lock()
+		sess := srv.directUploads[initOut.UploadID]
+		sessKind := ""
+		if sess != nil {
+			sessKind = sess.Kind
+		}
+		srv.directUploadMu.Unlock()
+		if sessKind != "video_note" {
+			t.Fatalf("P1-03 directUploadSession kind=%s expected normalized 'video_note', got %q", alias, sessKind)
+		}
+		_ = doReq(t, h, http.MethodPost, "/api/v1/media/upload/abort", aliceTok, map[string]any{"upload_id": initOut.UploadID})
+	}
+
+	// 5. Security guard: pre-existing regular kind="video" file CANNOT bypass allow_send_video=false via is_round=true,
+	//    AND when allow_send_video=true, sending kind="video" with is_round=true still stamps canonical round metadata!
+	regMF := &models.MediaFile{
+		FileID:      "f_p103_regular_vid",
+		UploaderUID: "u_r6_alice",
+		Kind:        "video",
+		FileName:    "regular.mp4",
+		MimeType:    "video/mp4",
+		SizeBytes:   1024,
+		StorageKey:  "blobs/p103_regular.mp4",
+		CreatedAt:   time.Now(),
+	}
+	if err := st.SaveMediaFile(ctx, regMF); err != nil {
+		t.Fatalf("SaveMediaFile(regular): %v", err)
+	}
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/messages/send", aliceTok, map[string]any{
+		"channel_id":   "u_r6_bob",
+		"channel_type": 1,
+		"is_round":     true,
+		"payload": map[string]any{
+			"type":     models.MsgTypeVideoNote,
+			"file_id":  regMF.FileID,
+			"is_round": true,
+		},
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("P1-03 regular kind=video with is_round=true under allow_send_video=false expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	sys.Features.AllowSendVideo = true
+	_ = st.UpdateSettings(ctx, sys)
+	regRoundRec := doReq(t, h, http.MethodPost, "/api/v1/messages/send", aliceTok, map[string]any{
+		"channel_id":   "u_r6_bob",
+		"channel_type": 1,
+		"is_round":     true,
+		"payload": map[string]any{
+			"type":     models.MsgTypeVideoNote,
+			"file_id":  regMF.FileID,
+			"is_round": true,
+		},
+	})
+	if regRoundRec.Code != http.StatusOK {
+		t.Fatalf("P1-03 regular kind=video with is_round=true under allow_send_video=true expected 200, got %d: %s", regRoundRec.Code, regRoundRec.Body.String())
+	}
+	var regRoundOut struct {
+		Message models.AuditMessage `json:"message"`
+	}
+	_ = json.Unmarshal(regRoundRec.Body.Bytes(), &regRoundOut)
+	assertCanonicalRoundPayload("regular video sent as round", regRoundOut.Message.PayloadJSON)
+}
+

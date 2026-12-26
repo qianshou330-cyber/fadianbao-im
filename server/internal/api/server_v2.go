@@ -136,8 +136,13 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 		if !isRoundPayload {
 			isRoundPayload, _ = payload["round_message"].(bool)
 		}
-		if !isRoundPayload && (strings.EqualFold(strings.TrimSpace(payloadKind), "video_note") || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note"))) {
+		if !isRoundPayload && (isRoundVideoKindStringAPI(payloadKind) || isRoundVideoMediaFileKindAPI(attachedMF)) {
 			isRoundPayload = true
+		}
+		if msgType == models.MsgTypeVideoNote && isRoundPayload {
+			payload["is_round"] = true
+			payload["round_message"] = true
+			payload["kind"] = "video_note"
 		}
 		isOrigImage, _ := payload["is_original"].(bool)
 		effMime := authoritativeEffectiveMime(attachedMF, payloadMime)
@@ -1025,10 +1030,11 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, code, msg)
 			return
 		}
-		isRound := m.IsRound || kindLower == "video_note" || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note"))
+		isRound := m.IsRound || isRoundVideoKindStringAPI(kindLower) || isRoundVideoMediaFileKindAPI(attachedMF) || payloadIsRoundVideoFlag(m.RawPayload, "")
 		if isRound {
 			checkPayload["is_round"] = true
 			checkPayload["round_message"] = true
+			checkPayload["kind"] = "video_note"
 		}
 		isLocation := kindLower == "location" || kindLower == "geo" || kindLower == "geo_live" || kindLower == "venue" ||
 			mkLower == "geo" || mkLower == "geo_live" || mkLower == "venue"
@@ -1911,11 +1917,14 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 				return
 			}
 		case models.MsgTypeVideoNote:
-			isRoundVideo := isRound || strings.EqualFold(strings.TrimSpace(payloadKind), "video_note") || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note"))
+			isRoundVideo := isRound || isRoundVideoKindStringAPI(payloadKind) || isRoundVideoMediaFileKindAPI(attachedMF)
 			if isRoundVideo {
 				if !s.requireFeature(w, r, "allow_video_notes") {
 					return
 				}
+				req.Payload["is_round"] = true
+				req.Payload["round_message"] = true
+				req.Payload["kind"] = "video_note"
 			} else {
 				if !s.requireFeature(w, r, "allow_send_video") {
 					return

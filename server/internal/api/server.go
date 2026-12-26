@@ -1840,7 +1840,7 @@ func isVideoCompatibleMediaFile(mf *models.MediaFile) bool {
 		return false
 	}
 	switch k {
-	case "video", "video_note", "avatar", "gif":
+	case "video", "video_note", "roundvideo", "round_video", "avatar", "gif":
 		return true
 	default:
 		return false
@@ -2142,12 +2142,16 @@ func (s *Server) isOwnMediaHost(ctx context.Context, host string) bool {
 	return false
 }
 
+func isRoundVideoKindStringAPI(kind string) bool {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	return k == "video_note" || k == "roundvideo" || k == "round_video"
+}
+
 func isRoundVideoMediaFileKindAPI(mf *models.MediaFile) bool {
 	if mf == nil {
 		return false
 	}
-	k := strings.ToLower(strings.TrimSpace(mf.Kind))
-	return k == "video_note" || k == "roundvideo" || k == "round_video"
+	return isRoundVideoKindStringAPI(mf.Kind)
 }
 
 func detectMediaFileCategoryAPI(mf *models.MediaFile) string {
@@ -2760,7 +2764,7 @@ func (s *Server) checkGroupPayloadMediaRestrictions(
 }
 
 func payloadIsRoundVideoFlag(payload map[string]any, clientKind string) bool {
-	if strings.EqualFold(strings.TrimSpace(clientKind), "video_note") {
+	if isRoundVideoKindStringAPI(clientKind) {
 		return true
 	}
 	if payload == nil {
@@ -2772,7 +2776,7 @@ func payloadIsRoundVideoFlag(payload map[string]any, clientKind string) bool {
 	if b, _ := payload["round_message"].(bool); b {
 		return true
 	}
-	if k, _ := payload["kind"].(string); strings.EqualFold(strings.TrimSpace(k), "video_note") {
+	if k, _ := payload["kind"].(string); isRoundVideoKindStringAPI(k) {
 		return true
 	}
 	return false
@@ -2823,7 +2827,7 @@ func (s *Server) isAuthoritativeGIFMedia(
 		}
 		mfMime := strings.ToLower(strings.TrimSpace(attachedMF.MimeType))
 		mfKind := strings.ToLower(strings.TrimSpace(attachedMF.Kind))
-		if mfKind == "video_note" || mfKind == "roundvideo" || mfKind == "round_video" || mfKind == "sticker" || mfKind == "voice" {
+		if isRoundVideoMediaFileKindAPI(attachedMF) || mfKind == "sticker" || mfKind == "voice" {
 			return false
 		}
 		if mfMime == "image/gif" {
@@ -3110,11 +3114,14 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case models.MsgTypeVideoNote:
-			isRoundVideo := isRound || strings.EqualFold(strings.TrimSpace(payloadKind), "video_note") || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note"))
+			isRoundVideo := isRound || isRoundVideoKindStringAPI(payloadKind) || isRoundVideoMediaFileKindAPI(attachedMF)
 			if isRoundVideo {
 				if !s.requireFeature(w, r, "allow_video_notes") {
 					return
 				}
+				req.Payload["is_round"] = true
+				req.Payload["round_message"] = true
+				req.Payload["kind"] = "video_note"
 			} else {
 				if !s.requireFeature(w, r, "allow_send_video") {
 					return
@@ -4256,7 +4263,7 @@ func (s *Server) validateAndApplyReplacementMediaWithGIFRef(
 			newMsgType = models.MsgTypeVoice
 		case kindLower == "image" || kindLower == "photo" || strings.HasPrefix(mimeLower, "image/"):
 			newMsgType = models.MsgTypeImage
-		case kindLower == "video" || kindLower == "video_note" || strings.HasPrefix(mimeLower, "video/"):
+		case kindLower == "video" || isRoundVideoKindStringAPI(kindLower) || strings.HasPrefix(mimeLower, "video/"):
 			newMsgType = models.MsgTypeVideoNote
 		default:
 			newMsgType = models.MsgTypeFile
@@ -4337,7 +4344,7 @@ func (s *Server) validateAndApplyReplacementMediaWithGIFRef(
 			newMsgType = models.MsgTypeSticker
 		case mfKindInfer == "voice" || kindLower == "voice":
 			newMsgType = models.MsgTypeVoice
-		case mfKindInfer == "video" || mfKindInfer == "video_note" || strings.HasPrefix(effMimeInfer, "video/"):
+		case mfKindInfer == "video" || isRoundVideoKindStringAPI(mfKindInfer) || strings.HasPrefix(effMimeInfer, "video/"):
 			newMsgType = models.MsgTypeVideoNote
 		case mfKindInfer == "image" || mfKindInfer == "photo":
 			newMsgType = models.MsgTypeImage
@@ -4369,11 +4376,14 @@ func (s *Server) validateAndApplyReplacementMediaWithGIFRef(
 				return 0, false, false, false
 			}
 		case models.MsgTypeVideoNote:
-			isRound := patch.IsRound || kindLower == "video_note" || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note"))
+			isRound := patch.IsRound || isRoundVideoKindStringAPI(kindLower) || isRoundVideoMediaFileKindAPI(attachedMF)
 			if isRound {
 				if !s.requireFeature(w, r, "allow_video_notes") {
 					return 0, false, false, false
 				}
+				mediaPatch["is_round"] = true
+				mediaPatch["round_message"] = true
+				mediaPatch["kind"] = "video_note"
 			} else {
 				if !s.requireFeature(w, r, "allow_send_video") {
 					return 0, false, false, false
@@ -4553,7 +4563,7 @@ func (s *Server) validateAndApplyReplacementMediaWithGIFRef(
 			delete(payload, "no_sound")
 		}
 	}
-	if newMsgType == models.MsgTypeVideoNote && (patch.IsRound || kindLower == "video_note" || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note"))) {
+	if newMsgType == models.MsgTypeVideoNote && (patch.IsRound || isRoundVideoKindStringAPI(kindLower) || isRoundVideoMediaFileKindAPI(attachedMF)) {
 		payload["is_round"] = true
 		payload["round_message"] = true
 		payload["kind"] = "video_note"
@@ -6191,7 +6201,7 @@ func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTas
 	defer s.releaseBroadcastRun(task.OwnerUID, task.ID)
 	sent := 0
 	failed := 0
-	evalOwnerState := func() (*models.User, *Claims, string, *models.MediaFile, bool, string, bool) {
+	evalOwnerState := func() (*models.User, *Claims, string, *models.MediaFile, bool, bool, string, bool) {
 		owner, _ := s.store.GetUserByUID(ctx, task.OwnerUID)
 		ownerClaims := &Claims{UID: task.OwnerUID}
 		ownerNickname := ""
@@ -6205,16 +6215,16 @@ func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTas
 			(settings.BroadcastPolicy == models.PolicyAdminsOnly && !models.IsAdminRole(ownerClaims.Role)) ||
 			!isClientSendableMsgType(task.MediaType)
 		if blocked {
-			return owner, ownerClaims, ownerNickname, nil, false, "", true
+			return owner, ownerClaims, ownerNickname, nil, false, false, "", true
 		}
-		mf, isGIF, _, mCode, mMsg := s.validateBroadcastTaskMedia(ctx, ownerClaims, task.MediaType, task.MediaFileID)
+		mf, isGIF, isRoundVideo, mCode, mMsg := s.validateBroadcastTaskMedia(ctx, ownerClaims, task.MediaType, task.MediaFileID)
 		if mCode != 0 {
-			return owner, ownerClaims, ownerNickname, nil, false, mMsg, false
+			return owner, ownerClaims, ownerNickname, nil, false, false, mMsg, false
 		}
-		return owner, ownerClaims, ownerNickname, mf, isGIF, "", false
+		return owner, ownerClaims, ownerNickname, mf, isGIF, isRoundVideo, "", false
 	}
 
-	_, ownerClaims, ownerNickname, attachedMF, isGIF, mediaDeniedMsg, ownerMutedOrInactive := evalOwnerState()
+	_, ownerClaims, ownerNickname, attachedMF, isGIF, isRoundVideo, mediaDeniedMsg, ownerMutedOrInactive := evalOwnerState()
 	throttle := task.ThrottleMS
 	if throttle > maxBroadcastThrottleMS {
 		throttle = maxBroadcastThrottleMS
@@ -6243,7 +6253,7 @@ func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTas
 		}
 		// Round 25 (R25-SRV-20): Re-check live owner ban/freeze/mute/policy/flags on every target iteration
 		// so throttling cannot continue sending after an admin suspends/mutes the sender or revokes flags mid-flight.
-		_, ownerClaims, ownerNickname, attachedMF, isGIF, mediaDeniedMsg, ownerMutedOrInactive = evalOwnerState()
+		_, ownerClaims, ownerNickname, attachedMF, isGIF, isRoundVideo, mediaDeniedMsg, ownerMutedOrInactive = evalOwnerState()
 		if ownerMutedOrInactive {
 			failed++
 			_ = s.store.UpdateBroadcastTarget(ctx, tg.ID, "failed", "发送方权限受限或已被禁言/封禁")
@@ -6279,6 +6289,11 @@ func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTas
 			} else {
 				payload["url"] = strings.TrimRight(s.cfg.PublicAPIURL, "/") + "/api/v1/media/" + task.MediaFileID
 			}
+		}
+		if task.MediaType == models.MsgTypeVideoNote && isRoundVideo {
+			payload["is_round"] = true
+			payload["round_message"] = true
+			payload["kind"] = "video_note"
 		}
 		var expiresAt *time.Time
 		if effectiveTTL := s.resolveEffectiveAutoDeleteTTL(ctx, task.OwnerUID, tg.ChannelID, tg.ChannelType, 0); effectiveTTL > 0 {
@@ -6529,11 +6544,14 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		origFilename = fnOverride
 	}
 
-	kind := formVal("kind")
-	if kind == "" || strings.EqualFold(strings.TrimSpace(kind), "webpage_thumb") {
+	kind := strings.TrimSpace(formVal("kind"))
+	if kind == "" || strings.EqualFold(kind, "webpage_thumb") {
 		kind = "file"
 	}
-	kindLower := strings.ToLower(strings.TrimSpace(kind))
+	if isRoundVideoKindStringAPI(kind) {
+		kind = "video_note"
+	}
+	kindLower := strings.ToLower(kind)
 	if !s.requireMediaKindFeature(w, r, kindLower) {
 		cleanupTmp()
 		return
@@ -6628,7 +6646,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	var fastStartReady bool
 	var needAsyncVideo bool
 
-	isVideoPreCheck := !isFileKind && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".mkv" || kindLower == "video" || kindLower == "video_note")
+	isVideoPreCheck := !isFileKind && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".mkv" || kindLower == "video" || isRoundVideoKindStringAPI(kindLower))
 	isLottiePreCheck := mimeLower == "application/x-tgsticker" || ext == ".tgs"
 	isImagePreCheck := !isVideoPreCheck && !isLottiePreCheck && mimeLower != "image/svg+xml" &&
 		(isGIFUpload || strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar" || kindLower == "sticker")
@@ -7031,7 +7049,7 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	mf, fromCache := s.mediaCache.Get(fileID)
 	if fromCache && mf != nil {
 		isVid := strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") ||
-			strings.EqualFold(mf.Kind, "video") || strings.EqualFold(mf.Kind, "video_note")
+			strings.EqualFold(mf.Kind, "video") || isRoundVideoMediaFileKindAPI(mf)
 		if (isVid && !mf.FastStartReady) || (variant == "faststart" && strings.TrimSpace(mf.TranscodedKey) == "") {
 			// Avoid serving a stale pre-transcode cache entry after background faststart finishes.
 			fromCache = false
@@ -7069,7 +7087,7 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 
 	resolveVariant := func(m *models.MediaFile) (relKey, contentType, etagSuffix string, isVideoMedia bool, statusCode int, errMsg string) {
 		isVideoMedia = strings.HasPrefix(strings.ToLower(m.MimeType), "video/") ||
-			strings.EqualFold(m.Kind, "video") || strings.EqualFold(m.Kind, "video_note")
+			strings.EqualFold(m.Kind, "video") || isRoundVideoMediaFileKindAPI(m)
 		relKey = m.StorageKey
 		contentType = m.MimeType
 		etagSuffix = "orig"

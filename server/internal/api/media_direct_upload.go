@@ -1002,6 +1002,9 @@ func (s *Server) handleDirectUploadInit(w http.ResponseWriter, r *http.Request) 
 	if kind == "" || strings.EqualFold(kind, "webpage_thumb") {
 		kind = "file"
 	}
+	if isRoundVideoKindStringAPI(kind) {
+		kind = "video_note"
+	}
 	kindLower := strings.ToLower(kind)
 	if !s.requireMediaKindFeature(w, r, kindLower) {
 		return
@@ -1659,7 +1662,7 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 
 		hasImgMagic := hasImageHeaderMagic(headBytes)
 		isLottieTGS := mimeLower == "application/x-tgsticker" || strings.HasSuffix(strings.ToLower(storageKey), ".tgs")
-		isVideo := strings.HasPrefix(mimeLower, "video/") || kindLower == "video" || kindLower == "video_note"
+		isVideo := strings.HasPrefix(mimeLower, "video/") || kindLower == "video" || isRoundVideoKindStringAPI(kindLower)
 		isDeclaredImage := !isVideo && !isLottieTGS && mimeLower != "image/svg+xml" &&
 			(kindLower == "image" || kindLower == "photo" || kindLower == "sticker" || kindLower == "avatar" || kindLower == "gif" ||
 				strings.HasPrefix(mimeLower, "image/"))
@@ -1905,7 +1908,7 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 	isFileKind := kindLower == "file"
 	ext := strings.ToLower(filepath.Ext(storageKey))
 	isLottieTGS := mimeLower == "application/x-tgsticker" || ext == ".tgs"
-	isVideo := !isFileKind && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".mkv" || kindLower == "video" || kindLower == "video_note")
+	isVideo := !isFileKind && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".mkv" || kindLower == "video" || isRoundVideoKindStringAPI(kindLower))
 	hasImgMagic := false
 	if fSniff, err := os.Open(dstPath); err == nil {
 		var hbuf [32]byte

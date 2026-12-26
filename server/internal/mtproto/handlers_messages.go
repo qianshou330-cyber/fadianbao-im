@@ -8161,6 +8161,11 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 			delete(srcPayload, "is_animated")
 			delete(srcPayload, "is_gif")
 			delete(srcPayload, "builtin_gif_id")
+			if effSrcType == models.MsgTypeVideoNote {
+				srcPayload["is_round"] = true
+				srcPayload["round_message"] = true
+				srcPayload["kind"] = "video_note"
+			}
 		}
 		fwdKind := mediaKindFromMsgType(effSrcType, srcPayload)
 		fwdGIFCapable := effSrcType == models.MsgTypeImage || effSrcType == models.MsgTypeFile || effSrcType == models.MsgTypeVideoNote || effSrcType == models.MsgTypeText
@@ -10065,17 +10070,14 @@ func (g *Gateway) mapAuditMessageWithBatch(ctx context.Context, audit *models.Au
 			if !isAnimated && mf != nil && strings.EqualFold(mf.Kind, "gif") {
 				isAnimated = true
 			}
-			roundMsg, _ := payload["round_message"].(bool)
-			if !roundMsg {
-				roundMsg, _ = payload["is_round"].(bool)
-			}
+			roundMsg := effMsgType == models.MsgTypeVideoNote && (payloadIsRoundVideoMT(payload) || isRoundVideoMediaFileKindMT(mf))
 			w := int(asFloat(payload["width"]))
 			h := int(asFloat(payload["height"]))
 			if (w <= 0 || h <= 0) && mf != nil && mf.Width > 0 && mf.Height > 0 {
 				w, h = mf.Width, mf.Height
 			}
 			var attrs []tg.DocumentAttributeClass
-			if isAnimated && effMsgType != models.MsgTypeVoice {
+			if isAnimated && effMsgType != models.MsgTypeVoice && !roundMsg {
 				if mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
 					mimeType = mf.MimeType
 				}
@@ -11517,6 +11519,11 @@ func (g *Gateway) validateScheduledPayloadForSend(ctx context.Context, me *model
 		delete(pm, "is_animated")
 		delete(pm, "is_gif")
 		delete(pm, "builtin_gif_id")
+		if msgType == models.MsgTypeVideoNote {
+			pm["is_round"] = true
+			pm["round_message"] = true
+			pm["kind"] = "video_note"
+		}
 	}
 
 	mediaKind := mediaKindFromMsgType(msgType, pm)
