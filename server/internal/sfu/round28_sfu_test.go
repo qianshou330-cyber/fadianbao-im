@@ -2711,3 +2711,285 @@ func TestRound28_SRV08_RenegotiationEventReasonAndWebhookDelivery(t *testing.T) 
 		}
 	})
 }
+
+func TestRound28_SRV04_ConcurrentJoinSupersededNeverReturnsInternalError(t *testing.T) {
+	t.Run("concurrent_join_telegram_same_peer_never_returns_internal_error", func(t *testing.T) {
+		eng := newTestEngine(t, nil)
+		const roomID = "r28-srv04-tg-race"
+		if _, err := eng.CreateRoom(CreateRoomRequest{RoomID: roomID}); err != nil {
+			t.Fatalf("CreateRoom: %v", err)
+		}
+
+		// Track every peer pointer created so we can verify 0 leaked PeerConnections.
+		var seenMu sync.Mutex
+		seenPeers := make(map[*peer]struct{})
+		recordCurrentPeer := func() {
+			r, err := eng.lookupRoom(roomID)
+			if err != nil {
+				return
+			}
+			r.mu.RLock()
+			cur := r.peers["peer_race_srv04"]
+			r.mu.RUnlock()
+			if cur != nil {
+				seenMu.Lock()
+				seenPeers[cur] = struct{}{}
+				seenMu.Unlock()
+			}
+		}
+
+		const waves = 6
+		const concurrency = 6
+		for wave := 0; wave < waves; wave++ {
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+			errs := make([]error, concurrency)
+			for i := 0; i < concurrency; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-startCh
+					_, err := eng.JoinTelegramPeer(context.Background(), roomID, JoinTelegramPeerRequest{
+						PeerID:            "peer_race_srv04",
+						UserID:            "u_race",
+						Muted:             false,
+						HasVideo:          false,
+						OfferIncludeVideo: true,
+						Payload: sampleTGPayload(
+							fmt.Sprintf("rc%d%d", wave, idx),
+							fmt.Sprintf("racepwd_%d_%d_0123456789abc", wave, idx),
+							uint32(15000+wave*100+idx),
+							false,
+						),
+					})
+					errs[idx] = err
+					recordCurrentPeer()
+				}(i)
+			}
+			close(startCh)
+			wg.Wait()
+
+			okCount := 0
+			for idx, err := range errs {
+				if err == nil {
+					okCount++
+					continue
+				}
+				if !errors.Is(err, ErrPeerNotFound) {
+					t.Fatalf("wave %d worker %d returned unexpected non-ErrPeerNotFound error: %v", wave, idx, err)
+				}
+			}
+			if okCount < 1 {
+				t.Fatalf("wave %d expected at least 1 successful JoinTelegramPeer, got 0 (errs=%v)", wave, errs)
+			}
+
+			rs, err := eng.GetRoom(roomID)
+			if err != nil {
+				t.Fatalf("wave %d GetRoom: %v", wave, err)
+			}
+			if rs.ParticipantCount != 1 || len(rs.Participants) != 1 || rs.Participants[0].PeerID != "peer_race_srv04" {
+				t.Fatalf("wave %d expected exact 1 survivor peer_race_srv04, got count=%d participants=%+v", wave, rs.ParticipantCount, rs.Participants)
+			}
+		}
+
+		// Verify survivor peer is healthy & open, and every superseded peer is closed with nil pc.
+		r, err := eng.lookupRoom(roomID)
+		if err != nil {
+			t.Fatalf("lookupRoom: %v", err)
+		}
+		r.mu.RLock()
+		survivor := r.peers["peer_race_srv04"]
+		r.mu.RUnlock()
+		if survivor == nil {
+			t.Fatalf("expected non-nil survivor peer")
+		}
+		survivor.mu.Lock()
+		survClosed := survivor.closed
+		survPC := survivor.pc
+		survivor.mu.Unlock()
+		if survClosed || survPC == nil || survPC.ConnectionState() == webrtc.PeerConnectionStateClosed {
+			t.Fatalf("expected healthy open survivor PC, got closed=%v pcNil=%v", survClosed, survPC == nil)
+		}
+
+		seenMu.Lock()
+		for p := range seenPeers {
+			if p == survivor {
+				continue
+			}
+			p.mu.Lock()
+			c := p.closed
+			pc := p.pc
+			p.mu.Unlock()
+			if !c || pc != nil {
+				seenMu.Unlock()
+				t.Fatalf("leaked superseded peer connection: closed=%v pcNil=%v", c, pc == nil)
+			}
+		}
+		seenMu.Unlock()
+
+		if _, err := eng.DeleteRoom(roomID); err != nil {
+			t.Fatalf("DeleteRoom: %v", err)
+		}
+		if h := eng.Health(); h.Rooms != 0 || h.Peers != 0 {
+			t.Fatalf("expected clean engine rooms=0 peers=0 after DeleteRoom, got %+v", h)
+		}
+	})
+
+	t.Run("concurrent_join_sdp_same_peer_never_returns_internal_error", func(t *testing.T) {
+		eng := newTestEngine(t, nil)
+		const roomID = "r28-srv04-sdp-race"
+		if _, err := eng.CreateRoom(CreateRoomRequest{RoomID: roomID}); err != nil {
+			t.Fatalf("CreateRoom: %v", err)
+		}
+
+		const concurrency = 6
+		offers := make([]string, concurrency)
+		for i := 0; i < concurrency; i++ {
+			offers[i] = makeMinimalAudioOfferSDP(t, true)
+		}
+
+		for wave := 0; wave < 4; wave++ {
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+			errs := make([]error, concurrency)
+			for i := 0; i < concurrency; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-startCh
+					_, err := eng.JoinSDPPeer(context.Background(), roomID, JoinSDPPeerRequest{
+						PeerID: "web_race_srv04",
+						UserID: "u_web_race",
+						SDP:    offers[idx],
+					})
+					errs[idx] = err
+				}(i)
+			}
+			close(startCh)
+			wg.Wait()
+
+			okCount := 0
+			for idx, err := range errs {
+				if err == nil {
+					okCount++
+					continue
+				}
+				if !errors.Is(err, ErrPeerNotFound) {
+					t.Fatalf("wave %d worker %d JoinSDPPeer returned unexpected error: %v", wave, idx, err)
+				}
+			}
+			if okCount < 1 {
+				t.Fatalf("wave %d expected at least 1 successful JoinSDPPeer, got 0 (errs=%v)", wave, errs)
+			}
+			rs, err := eng.GetRoom(roomID)
+			if err != nil {
+				t.Fatalf("wave %d GetRoom: %v", wave, err)
+			}
+			if rs.ParticipantCount != 1 || len(rs.Participants) != 1 || rs.Participants[0].PeerID != "web_race_srv04" {
+				t.Fatalf("wave %d expected exact 1 survivor web_race_srv04, got %+v", wave, rs)
+			}
+		}
+
+		if _, err := eng.DeleteRoom(roomID); err != nil {
+			t.Fatalf("DeleteRoom: %v", err)
+		}
+		if h := eng.Health(); h.Rooms != 0 || h.Peers != 0 {
+			t.Fatalf("expected clean engine rooms=0 peers=0 after DeleteRoom, got %+v", h)
+		}
+	})
+
+	t.Run("http_control_plane_concurrent_join_tg_never_returns_500", func(t *testing.T) {
+		eng := newTestEngine(t, nil)
+		const secret = "r28-srv04-http-secret"
+		const roomID = "r28-srv04-http-race"
+		if _, err := eng.CreateRoom(CreateRoomRequest{RoomID: roomID}); err != nil {
+			t.Fatalf("CreateRoom: %v", err)
+		}
+		ts := httptest.NewServer(NewHTTPServer(eng, HTTPServerConfig{SharedSecret: secret}).Handler())
+		t.Cleanup(ts.Close)
+
+		const waves = 5
+		const concurrency = 4
+		for wave := 0; wave < waves; wave++ {
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+			type httpRes struct {
+				status int
+				body   string
+				err    error
+			}
+			results := make([]httpRes, concurrency)
+			for i := 0; i < concurrency; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					payload := JoinTelegramPeerRequest{
+						PeerID:            "peer_race_srv04",
+						UserID:            "u_race",
+						OfferIncludeVideo: true,
+						Payload: sampleTGPayload(
+							fmt.Sprintf("hr%d%d", wave, idx),
+							fmt.Sprintf("http_race_%d_%d_0123456789a", wave, idx),
+							uint32(25000+wave*100+idx),
+							false,
+						),
+					}
+					raw, _ := json.Marshal(payload)
+					<-startCh
+					req, reqErr := http.NewRequest(http.MethodPost, ts.URL+"/internal/rooms/"+roomID+"/join-tg", strings.NewReader(string(raw)))
+					if reqErr != nil {
+						results[idx] = httpRes{err: reqErr}
+						return
+					}
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set(HeaderSFUSecret, secret)
+					resp, doErr := ts.Client().Do(req)
+					if doErr != nil {
+						results[idx] = httpRes{err: doErr}
+						return
+					}
+					defer resp.Body.Close()
+					var m map[string]any
+					_ = json.NewDecoder(resp.Body).Decode(&m)
+					b, _ := json.Marshal(m)
+					results[idx] = httpRes{status: resp.StatusCode, body: string(b)}
+				}(i)
+			}
+			close(startCh)
+			wg.Wait()
+
+			okCount := 0
+			for idx, res := range results {
+				if res.err != nil {
+					t.Fatalf("wave %d worker %d HTTP error: %v", wave, idx, res.err)
+				}
+				if res.status == http.StatusOK {
+					okCount++
+					continue
+				}
+				if res.status != http.StatusNotFound || !strings.Contains(res.body, ErrCodePeerNotFound) {
+					t.Fatalf("wave %d worker %d returned unexpected status=%d body=%s (MUST be 200 or 404 PEER_NOT_FOUND, never 500 INTERNAL_ERROR)", wave, idx, res.status, res.body)
+				}
+			}
+			if okCount < 1 {
+				t.Fatalf("wave %d expected >=1 HTTP 200 survivor, got 0 (%+v)", wave, results)
+			}
+
+			rs, err := eng.GetRoom(roomID)
+			if err != nil {
+				t.Fatalf("wave %d GetRoom: %v", wave, err)
+			}
+			if rs.ParticipantCount != 1 || len(rs.Participants) != 1 || rs.Participants[0].PeerID != "peer_race_srv04" {
+				t.Fatalf("wave %d expected exact 1 survivor peer_race_srv04, got %+v", wave, rs)
+			}
+		}
+
+		if _, err := eng.DeleteRoom(roomID); err != nil {
+			t.Fatalf("DeleteRoom: %v", err)
+		}
+		if h := eng.Health(); h.Rooms != 0 || h.Peers != 0 {
+			t.Fatalf("expected clean engine rooms=0 peers=0 after DeleteRoom, got %+v", h)
+		}
+	})
+}
+

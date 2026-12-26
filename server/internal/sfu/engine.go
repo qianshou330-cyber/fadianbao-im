@@ -1629,6 +1629,9 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 					slot, err = e.createAndAddTrack(pc, newPeer.id, pub.codec, streamID, trackID, false)
 				}
 				if err != nil {
+					if isPeerClosed(newPeer) {
+						return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded during join", peerID)
+					}
 					return "", nil, RoomState{}, fmt.Errorf("attach existing audio track: %w", err)
 				}
 				slot.boundPubKey = pub.key
@@ -1679,6 +1682,9 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 					slot, err = e.createAndAddTrack(pc, newPeer.id, pub.codec, streamID, trackID, false)
 				}
 				if err != nil {
+					if isPeerClosed(newPeer) {
+						return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded during join", peerID)
+					}
 					return "", nil, RoomState{}, fmt.Errorf("attach existing video track: %w", err)
 				}
 				slot.boundPubKey = pub.key
@@ -1738,6 +1744,9 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 			slot, err = e.createAndAddTrack(pc, newPeer.id, opusCap, "room-"+r.id, fmt.Sprintf("standby-audio-%d", attachedAudio), true)
 		}
 		if err != nil {
+			if isPeerClosed(newPeer) {
+				return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded during join", peerID)
+			}
 			return "", nil, RoomState{}, fmt.Errorf("attach standby audio track: %w", err)
 		}
 		newPeer.mu.Lock()
@@ -1759,6 +1768,9 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 			slot, err = e.createAndAddTrack(pc, newPeer.id, summary.preferredVideoCodec, "room-"+r.id, fmt.Sprintf("standby-video-%d", attachedVideo), true)
 		}
 		if err != nil {
+			if isPeerClosed(newPeer) {
+				return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded during join", peerID)
+			}
 			return "", nil, RoomState{}, fmt.Errorf("attach standby video track: %w", err)
 		}
 		newPeer.mu.Lock()
@@ -1782,16 +1794,25 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 		Type: webrtc.SDPTypeOffer,
 		SDP:  params.offerSDP,
 	}); err != nil {
+		if isPeerClosed(newPeer) {
+			return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded during join", peerID)
+		}
 		return "", nil, RoomState{}, wrapSFUError(ErrInvalidPayload, "set remote offer failed: %v", err)
 	}
 
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
+		if isPeerClosed(newPeer) {
+			return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded during join", peerID)
+		}
 		return "", nil, RoomState{}, fmt.Errorf("create answer failed: %w", err)
 	}
 
 	gatherComplete := webrtc.GatheringCompletePromise(pc)
 	if err := pc.SetLocalDescription(answer); err != nil {
+		if isPeerClosed(newPeer) {
+			return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded during join", peerID)
+		}
 		return "", nil, RoomState{}, fmt.Errorf("set local answer failed: %w", err)
 	}
 
@@ -1808,6 +1829,9 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 
 	localDesc := pc.LocalDescription()
 	if localDesc == nil || localDesc.SDP == "" {
+		if isPeerClosed(newPeer) {
+			return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded during join", peerID)
+		}
 		return "", nil, RoomState{}, errors.New("sfu local description unexpectedly empty")
 	}
 	answerSDP := localDesc.SDP
@@ -2434,11 +2458,17 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 		offer, err := pc.CreateOffer(nil)
 		if err != nil {
 			rollbackMedia()
+			if isPeerClosed(p) {
+				return nil, wrapSFUError(ErrPeerNotFound, "peer %q superseded during renegotiation", peerID)
+			}
 			return nil, fmt.Errorf("create renegotiation offer: %w", err)
 		}
 		gatherComplete := webrtc.GatheringCompletePromise(pc)
 		if err := pc.SetLocalDescription(offer); err != nil {
 			rollbackMedia()
+			if isPeerClosed(p) {
+				return nil, wrapSFUError(ErrPeerNotFound, "peer %q superseded during renegotiation", peerID)
+			}
 			return nil, fmt.Errorf("set local renegotiation offer: %w", err)
 		}
 		if err := waitCtx.Err(); err != nil {
@@ -2455,6 +2485,9 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 		localDesc := pc.LocalDescription()
 		if localDesc == nil {
 			rollbackMedia()
+			if isPeerClosed(p) {
+				return nil, wrapSFUError(ErrPeerNotFound, "peer %q superseded during renegotiation", peerID)
+			}
 			return nil, errors.New("renegotiation local offer unexpectedly nil")
 		}
 		for _, vp := range upgradedVideoPubs {
@@ -2477,6 +2510,9 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 			SDP:  req.SDP,
 		}); err != nil {
 			rollbackMedia()
+			if isPeerClosed(p) {
+				return nil, wrapSFUError(ErrPeerNotFound, "peer %q superseded during renegotiation", peerID)
+			}
 			return nil, wrapSFUError(ErrInvalidPayload, "set remote renegotiation answer failed: %v", err)
 		}
 		var videoPubsForPLI []*publishedTrack
@@ -2509,17 +2545,26 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 			SDP:  req.SDP,
 		}); err != nil {
 			rollbackMedia()
+			if isPeerClosed(p) {
+				return nil, wrapSFUError(ErrPeerNotFound, "peer %q superseded during renegotiation", peerID)
+			}
 			return nil, wrapSFUError(ErrInvalidPayload, "set remote renegotiation offer failed: %v", err)
 		}
 		upgradedCount, upgradedVideoPubs := e.upgradeBoundSDPStandbySlots(p, pc)
 		answer, err := pc.CreateAnswer(nil)
 		if err != nil {
 			rollbackMedia()
+			if isPeerClosed(p) {
+				return nil, wrapSFUError(ErrPeerNotFound, "peer %q superseded during renegotiation", peerID)
+			}
 			return nil, fmt.Errorf("create renegotiation answer: %w", err)
 		}
 		gatherComplete := webrtc.GatheringCompletePromise(pc)
 		if err := pc.SetLocalDescription(answer); err != nil {
 			rollbackMedia()
+			if isPeerClosed(p) {
+				return nil, wrapSFUError(ErrPeerNotFound, "peer %q superseded during renegotiation", peerID)
+			}
 			return nil, fmt.Errorf("set local renegotiation answer: %w", err)
 		}
 		if err := waitCtx.Err(); err != nil {
@@ -2536,6 +2581,9 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 		localDesc := pc.LocalDescription()
 		if localDesc == nil {
 			rollbackMedia()
+			if isPeerClosed(p) {
+				return nil, wrapSFUError(ErrPeerNotFound, "peer %q superseded during renegotiation", peerID)
+			}
 			return nil, errors.New("renegotiation local answer unexpectedly nil")
 		}
 		// Check whether all labeled non-standby outbound tracks are negotiated in the Answer SDP;
@@ -3560,6 +3608,16 @@ func (e *Engine) detachPublishedTracksLocked(r *room, pubs []*publishedTrack) []
 		}
 	}
 	return removals
+}
+
+func isPeerClosed(p *peer) bool {
+	if p == nil {
+		return true
+	}
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	return closed
 }
 
 func (e *Engine) closePeerConnections(p *peer) {
