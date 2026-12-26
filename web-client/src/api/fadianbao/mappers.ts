@@ -1375,21 +1375,30 @@ export function mapGoGroupCallToApiGroupCall(gc: any, currentUid?: string): ApiG
   const participants: Record<string, GroupCallParticipant> = {};
   const list = Array.isArray(gc.participants) ? gc.participants : [];
   list.forEach((p: any, idx: number) => {
-    const tgUid = goUserIdToTgId(String(p.user_uid || ''));
-    const isSelf = Boolean(currentUid && p.user_uid === currentUid);
-    const sourceNum = Math.abs(Number(tgUid.slice(-6))) + idx + 100;
+    const rawUid = String(p?.uid || p?.user_uid || '').trim();
+    if (!rawUid) return;
+    const tgUid = goUserIdToTgId(rawUid);
+    const isSelf = Boolean(currentUid && rawUid === currentUid);
+    const sourceNum = (typeof p?.source === 'number' && p.source > 0)
+      ? p.source
+      : (Math.abs(Number(tgUid.slice(-6))) + idx + 100);
+    const raiseHandRating = p?.raise_hand_rating
+      ? String(p.raise_hand_rating)
+      : (p?.is_hand_raised ? String(Date.now()) : undefined);
     participants[tgUid] = {
       id: tgUid,
       isSelf,
       isUser: true,
-      isMuted: Boolean(p.is_muted),
-      canSelfUnmute: true,
-      isVideoJoined: Boolean(p.is_video_on),
-      raiseHandRating: p.is_hand_raised ? String(Date.now()) : undefined,
+      isMuted: Boolean(p?.is_muted),
+      canSelfUnmute: p?.can_self_unmute !== undefined ? Boolean(p.can_self_unmute) : true,
+      isVideoJoined: Boolean(p?.is_video_on),
+      raiseHandRating,
+      ...(typeof p?.volume === 'number' && p.volume > 0 ? { volume: p.volume } : {}),
       source: sourceNum,
-      date: new Date(p.joined_at || Date.now()),
+      date: new Date(p?.joined_at || Date.now()),
     };
   });
+  const mappedCount = Object.keys(participants).length;
 
   return {
     id: callId,
@@ -1397,11 +1406,12 @@ export function mapGoGroupCallToApiGroupCall(gc: any, currentUid?: string): ApiG
     chatId,
     title: gc.title || '群组语音通话',
     isLoaded: true,
+    joinMuted: gc.join_muted ? true : undefined,
     canStartVideo: true,
     canChangeJoinMuted: true,
-    participantsCount: list.length,
+    participantsCount: mappedCount || Number(gc.participant_count || 0),
     participants,
-    version: 1,
+    version: (typeof gc.version === 'number' && gc.version > 0) ? gc.version : 1,
     connectionState: gc.is_active === false ? 'discarded' : 'connected',
   };
 }

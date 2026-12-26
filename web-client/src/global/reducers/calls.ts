@@ -14,10 +14,17 @@ export function updateGroupCall<T extends GlobalState>(
   addToParticipantCount?: number,
   resetParticipantCount?: number,
 ): T {
-  const unfiltered = Object.values({
-    ...global.groupCalls.byId[groupCallId]?.participants,
-    ...groupCallUpdate.participants,
-  });
+  const prevParticipants = global.groupCalls.byId[groupCallId]?.participants;
+  const mergedParticipants: Record<string, GroupCallParticipant> = { ...prevParticipants };
+  if (groupCallUpdate.participants) {
+    Object.entries(groupCallUpdate.participants).forEach(([id, nextParticipant]) => {
+      const prevParticipant = prevParticipants?.[id];
+      mergedParticipants[id] = prevParticipant
+        ? { ...prevParticipant, ...nextParticipant }
+        : nextParticipant;
+    });
+  }
+  const unfiltered = Object.values(mergedParticipants);
   const filtered = unfiltered.filter(({ isLeft }) => !isLeft);
   const participants = filtered.reduce((acc: Record<string, GroupCallParticipant>, el) => {
     acc[el.id] = el;

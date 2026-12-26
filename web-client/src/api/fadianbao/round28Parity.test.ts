@@ -6,6 +6,7 @@ import {
 
 import type { ApiMessage } from '../types';
 import { SettingsScreens } from '../../types';
+import { updateGroupCall } from '../../global/reducers/calls';
 import { updateChatMessage } from '../../global/reducers/messages';
 import { updateUnreadCounters } from '../../global/reducers/unreadCounters';
 import {
@@ -29,6 +30,7 @@ import {
   directStreamUrlRegistry,
   goStoryIdToNum,
   mapGoAuditMessageToApiMessage,
+  mapGoGroupCallToApiGroupCall,
   mapGoGroupToApiChat,
   parseGoReactionKey,
   serializeApiReactionToGoKey,
@@ -2829,6 +2831,271 @@ describe('Round 28 Web A v4.6.19 Deep Audit & Parity Suite (WEB-01..WEB-17)', ()
         quickReplyShortcutId: 1,
       });
       expect(apiSpy).toHaveBeenCalledWith('/api/v1/quick-replies');
+    });
+
+    it('maps canonical Go GroupCallParticipant DTO (uid, is_muted, can_self_unmute, source, volume) and never collapses keys (T1-22)', () => {
+      const selfTgId = goUserIdToTgId('u_test01');
+      const peerTgId = goUserIdToTgId('u_test02');
+      const legacyTgId = goUserIdToTgId('u_legacy03');
+      expect(selfTgId).toBeTruthy();
+      expect(selfTgId).not.toBe('100000001');
+      expect(peerTgId).not.toBe(selfTgId);
+
+      const apiCall = mapGoGroupCallToApiGroupCall({
+        call_id: 'gc_r28_live_1',
+        group_id: 'g_r28_call',
+        title: 'R28 Live Call',
+        is_active: true,
+        join_muted: true,
+        version: 3,
+        participant_count: 3,
+        participants: [
+          {
+            call_id: 'gc_r28_live_1',
+            uid: 'u_test01',
+            username: 'test01',
+            nickname: '测试一号',
+            is_muted: true,
+            can_self_unmute: false,
+            is_video_on: true,
+            is_hand_raised: true,
+            raise_hand_rating: 987654,
+            source: 4242,
+            volume: 12000,
+            joined_at: '2026-12-26T10:00:00Z',
+          },
+          {
+            call_id: 'gc_r28_live_1',
+            uid: 'u_test02',
+            username: 'test02',
+            nickname: '测试二号',
+            is_muted: false,
+            can_self_unmute: true,
+            is_video_on: false,
+            joined_at: '2026-12-26T10:01:00Z',
+          },
+          {
+            user_uid: 'u_legacy03',
+            is_muted: true,
+          },
+          {
+            // Invalid entry without uid or user_uid must be skipped rather than keyed under 100000001
+            is_muted: true,
+          },
+        ],
+      }, 'u_test01');
+
+      expect(apiCall.id).toBe('gc_r28_live_1');
+      expect(apiCall.joinMuted).toBe(true);
+      expect(apiCall.version).toBe(3);
+      expect(apiCall.participantsCount).toBe(3);
+      expect(Object.keys(apiCall.participants).sort()).toEqual([selfTgId, peerTgId, legacyTgId].sort());
+      expect(apiCall.participants['100000001']).toBeUndefined();
+      expect(apiCall.participants['']).toBeUndefined();
+
+      const meP = apiCall.participants[selfTgId];
+      expect(meP).toMatchObject({
+        id: selfTgId,
+        isSelf: true,
+        isUser: true,
+        isMuted: true,
+        canSelfUnmute: false,
+        isVideoJoined: true,
+        raiseHandRating: '987654',
+        source: 4242,
+        volume: 12000,
+      });
+
+      const peerP = apiCall.participants[peerTgId];
+      expect(peerP).toMatchObject({
+        id: peerTgId,
+        isSelf: false,
+        isMuted: false,
+        canSelfUnmute: true,
+        isVideoJoined: false,
+      });
+
+      const legacyP = apiCall.participants[legacyTgId];
+      expect(legacyP).toMatchObject({
+        id: legacyTgId,
+        isSelf: false,
+        isMuted: true,
+        canSelfUnmute: true,
+      });
+    });
+
+    it('hydrates GroupCall participants via canonical uid in joinGroupCall, fetchGroupCallParticipants, and WS group_call.updated while preserving local stream flags', async () => {
+      fdbFeatureFlags.applyServerSettings({ features: { allow_group_call: true, allow_video_call: true } });
+      fdbClient.currentUser = { uid: 'u_test01', username: 'test01', nickname: '测试一号', role: 'member' };
+      const selfTgId = goUserIdToTgId('u_test01');
+      const peerTgId = goUserIdToTgId('u_gc_peer_r28');
+      const wsPeerTgId = goUserIdToTgId('u_gc_ws_peer_r28');
+
+      const emitted: any[] = [];
+      vi.spyOn(fdbClient, 'emit').mockImplementation((upd: any) => {
+        emitted.push(upd);
+      });
+      vi.spyOn(groupCallMesh, 'tryJoinSfu').mockResolvedValue(false);
+      vi.spyOn(groupCallMesh, 'syncParticipants').mockResolvedValue(undefined);
+
+      const joinPayload = {
+        call: {
+          call_id: 'gc_r28_hydrate',
+          group_id: 'g_r28_hydrate',
+          title: 'Hydration Room',
+          is_active: true,
+          participants: [
+            {
+              uid: 'u_test01',
+              username: 'test01',
+              nickname: '测试一号',
+              is_muted: true,
+              can_self_unmute: true,
+            },
+            {
+              uid: 'u_gc_peer_r28',
+              username: 'gc_peer_r28',
+              nickname: '通话成员',
+              is_muted: true,
+              can_self_unmute: false,
+            },
+          ],
+        },
+        sfu_enabled: false,
+      };
+      vi.spyOn(fdbClient, 'apiFetch').mockResolvedValue(joinPayload);
+
+      const joinRes = await dispatchFdbV34Method('joinGroupCall', [{ call: { id: 'gc_r28_hydrate' } }]);
+      expect(joinRes.handled).toBe(true);
+      expect(joinRes.value.participants[selfTgId]).toMatchObject({
+        id: selfTgId,
+        isSelf: true,
+        isMuted: true,
+        canSelfUnmute: true,
+      });
+      expect(joinRes.value.participants[peerTgId]).toMatchObject({
+        id: peerTgId,
+        isSelf: false,
+        isMuted: true,
+        canSelfUnmute: false,
+      });
+      expect(fdbClient.usersByUid.has('u_gc_peer_r28')).toBe(true);
+      expect(emitted).toEqual(expect.arrayContaining([
+        expect.objectContaining({ '@type': 'updateUser', id: peerTgId }),
+      ]));
+
+      // fetchGroupCallParticipants hydrates new participants via canonical `uid`
+      const fetchPeerTgId = goUserIdToTgId('u_gc_fetch_peer_r28');
+      emitted.length = 0;
+      vi.spyOn(fdbClient, 'apiFetch').mockResolvedValueOnce({
+        call: {
+          call_id: 'gc_r28_hydrate',
+          group_id: 'g_r28_hydrate',
+          is_active: true,
+          participants: [
+            {
+              uid: 'u_test01',
+              is_muted: true,
+              can_self_unmute: true,
+            },
+            {
+              uid: 'u_gc_fetch_peer_r28',
+              username: 'fetch_peer',
+              nickname: '拉取成员',
+              is_muted: true,
+              can_self_unmute: false,
+            },
+          ],
+        },
+      });
+      const fetchRes = await dispatchFdbV34Method('fetchGroupCallParticipants', [{ call: { id: 'gc_r28_hydrate' } }]);
+      expect(fetchRes.handled).toBe(true);
+      expect(fdbClient.usersByUid.has('u_gc_fetch_peer_r28')).toBe(true);
+      expect(emitted).toEqual(expect.arrayContaining([
+        expect.objectContaining({ '@type': 'updateUser', id: fetchPeerTgId }),
+        expect.objectContaining({
+          '@type': 'updateGroupCallParticipants',
+          groupCallId: 'gc_r28_hydrate',
+          participants: expect.arrayContaining([
+            expect.objectContaining({ id: selfTgId, isSelf: true, isMuted: true, canSelfUnmute: true }),
+            expect.objectContaining({ id: fetchPeerTgId, isSelf: false, isMuted: true, canSelfUnmute: false }),
+          ]),
+        }),
+      ]));
+
+      // WS group_call.updated hydrates new participant via `uid` and emits canonical participant IDs
+      emitted.length = 0;
+      (fdbClient as any).handleWSEvent({
+        type: 'group_call.updated',
+        payload: {
+          call: {
+            call_id: 'gc_r28_hydrate',
+            group_id: 'g_r28_hydrate',
+            is_active: true,
+            participants: [
+              {
+                uid: 'u_test01',
+                is_muted: false,
+                can_self_unmute: true,
+                is_video_on: true,
+              },
+              {
+                uid: 'u_gc_ws_peer_r28',
+                username: 'ws_peer',
+                nickname: 'WS成员',
+                is_muted: true,
+                can_self_unmute: false,
+              },
+            ],
+          },
+        },
+      });
+      expect(fdbClient.usersByUid.has('u_gc_ws_peer_r28')).toBe(true);
+      expect(emitted).toEqual(expect.arrayContaining([
+        expect.objectContaining({ '@type': 'updateUser', id: wsPeerTgId }),
+        expect.objectContaining({
+          '@type': 'updateGroupCallParticipants',
+          groupCallId: 'gc_r28_hydrate',
+          participants: expect.arrayContaining([
+            expect.objectContaining({ id: selfTgId, isSelf: true, isMuted: false, canSelfUnmute: true }),
+            expect.objectContaining({ id: wsPeerTgId, isSelf: false, isMuted: true, canSelfUnmute: false }),
+          ]),
+        }),
+      ]));
+
+      // Reducer integration: updateGroupCall must preserve local WebRTC stream flags (hasAudioStream/hasVideoStream)
+      const initialCall = joinRes.value;
+      let mockGlobal: any = {
+        groupCalls: {
+          activeGroupCallId: 'gc_r28_hydrate',
+          byId: {
+            gc_r28_hydrate: {
+              ...initialCall,
+              participants: {
+                ...initialCall.participants,
+                [selfTgId]: {
+                  ...initialCall.participants[selfTgId],
+                  hasAudioStream: true,
+                  hasVideoStream: true,
+                  hasPresentationStream: false,
+                },
+              },
+            },
+          },
+        },
+      };
+      const wsUpdateCall = emitted.find((u) => u['@type'] === 'updateGroupCall').call;
+      mockGlobal = updateGroupCall(mockGlobal, 'gc_r28_hydrate', wsUpdateCall);
+      expect(mockGlobal.groupCalls.byId.gc_r28_hydrate.participants[selfTgId]).toMatchObject({
+        id: selfTgId,
+        isSelf: true,
+        isMuted: false,
+        canSelfUnmute: true,
+        isVideoJoined: true,
+        hasAudioStream: true,
+        hasVideoStream: true,
+        hasPresentationStream: false,
+      });
     });
   });
 });

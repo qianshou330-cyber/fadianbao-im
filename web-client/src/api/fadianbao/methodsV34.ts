@@ -2503,13 +2503,14 @@ export async function dispatchFdbV34Method(
       const apiCall = mapGoGroupCallToApiGroupCall(res.call, meUid);
       const targetGroupId = String(res.call.group_id || tgIdToGoGroupId(apiCall.chatId || '') || '');
       groupCallMesh.setActiveCallContext(apiCall.id, meUid, goUserIdToTgId(meUid), targetGroupId);
-      // Hydrate participants into store
+      // Hydrate participants into store (Go GroupCallParticipant serializes `uid`)
       for (const part of res.call.participants || []) {
-        if (part.user_uid && !fdbClient.usersByUid.has(part.user_uid)) {
+        const pUid = String(part?.uid || part?.user_uid || '').trim();
+        if (pUid && !fdbClient.usersByUid.has(pUid)) {
           const stub: GoUser = {
-            uid: part.user_uid,
-            username: part.username || part.user_uid,
-            nickname: part.nickname || part.username || part.user_uid,
+            uid: pUid,
+            username: part.username || pUid,
+            nickname: part.nickname || part.username || pUid,
             avatar_url: part.avatar_url,
             role: 'member',
           };
@@ -2546,6 +2547,21 @@ export async function dispatchFdbV34Method(
       if (!callId) return { handled: true, value: undefined };
       const res = await fdbClient.apiFetch<{ call?: any }>(`/api/v1/calls/group/${encodeURIComponent(callId)}`).catch(() => undefined);
       if (res?.call) {
+        for (const part of res.call.participants || []) {
+          const pUid = String(part?.uid || part?.user_uid || '').trim();
+          if (pUid && !fdbClient.usersByUid.has(pUid)) {
+            const stub: GoUser = {
+              uid: pUid,
+              username: part.username || pUid,
+              nickname: part.nickname || part.username || pUid,
+              avatar_url: part.avatar_url,
+              role: 'member',
+            };
+            fdbClient.usersByUid.set(stub.uid, stub);
+            const mappedU = mapGoUserToApiUser(stub, meUid);
+            fdbClient.emit({ '@type': 'updateUser', id: mappedU.user.id, user: mappedU.user, fullInfo: mappedU.fullInfo });
+          }
+        }
         const apiCall = mapGoGroupCallToApiGroupCall(res.call, meUid);
         const list = Object.values(apiCall.participants);
         fdbClient.emit({

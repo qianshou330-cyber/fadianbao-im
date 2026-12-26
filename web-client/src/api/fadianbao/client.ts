@@ -4501,10 +4501,41 @@ class FdbClient {
       case 'group_call.ended': {
         const gc = evt.payload?.call;
         if (gc && gc.call_id) {
+          for (const part of Array.isArray(gc.participants) ? gc.participants : []) {
+            const pUid = String(part?.uid || part?.user_uid || '').trim();
+            if (pUid && !this.usersByUid.has(pUid)) {
+              const stub: GoUser = {
+                uid: pUid,
+                username: part.username || pUid,
+                nickname: part.nickname || part.username || pUid,
+                avatar_url: part.avatar_url,
+                role: 'member',
+              };
+              this.usersByUid.set(stub.uid, stub);
+              const mappedU = mapGoUserToApiUser(stub, this.currentUser?.uid);
+              this.emit({
+                '@type': 'updateUser',
+                id: mappedU.user.id,
+                user: mappedU.user,
+                fullInfo: mappedU.fullInfo,
+              });
+            }
+          }
           const apiCall = mapGoGroupCallToApiGroupCall(gc, this.currentUser?.uid);
           if (evt.type === 'group_call.ended') {
             apiCall.connectionState = 'discarded';
           }
+          const prevParticipants = (() => {
+            try {
+              return getGlobal()?.groupCalls?.byId?.[apiCall.id]?.participants || {};
+            } catch {
+              return {};
+            }
+          })();
+          const nextParticipantList = Object.values(apiCall.participants);
+          const departedParticipants = Object.values(prevParticipants)
+            .filter((prev) => prev?.id && !apiCall.participants[prev.id])
+            .map((prev) => ({ ...prev, isLeft: true }));
           this.emit({
             '@type': 'updateGroupCall',
             call: apiCall,
@@ -4512,13 +4543,13 @@ class FdbClient {
           this.emit({
             '@type': 'updateGroupCallParticipants',
             groupCallId: apiCall.id,
-            participants: Object.values(apiCall.participants),
+            participants: [...nextParticipantList, ...departedParticipants],
           });
           if (groupCallMesh.getActiveCallId() === apiCall.id) {
             if (evt.type === 'group_call.ended') {
               groupCallMesh.leave();
             } else {
-              void groupCallMesh.syncParticipants(Object.values(apiCall.participants));
+              void groupCallMesh.syncParticipants(nextParticipantList);
             }
           }
         }
