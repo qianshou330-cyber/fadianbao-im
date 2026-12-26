@@ -704,6 +704,11 @@ func (s *Server) handleUpdateGroupV34Settings(w http.ResponseWriter, r *http.Req
 	if !s.requireGroupAdminRight(w, r, gid, "change_info", "仅群主或拥有修改群信息权限的管理员可修改群设置") {
 		return
 	}
+	bGrp, bErr := s.store.GetGroup(r.Context(), gid)
+	if bErr != nil || bGrp == nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return
+	}
 	var req struct {
 		PreHistoryHidden        *bool   `json:"pre_history_hidden"`
 		EnabledReactionsJSON    *string `json:"enabled_reactions_json"`
@@ -715,16 +720,91 @@ func (s *Server) handleUpdateGroupV34Settings(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if req.LinkedDiscussionGroupID != nil && strings.TrimSpace(*req.LinkedDiscussionGroupID) != "" {
-		if !s.requireFeature(w, r, "allow_channel_comments") {
-			return
+
+	var targetDiscID string
+	prevLinkedID := strings.TrimSpace(bGrp.LinkedDiscussionGroupID)
+	prevDiscOwner := ""
+	hasLinkUpdate := req.LinkedDiscussionGroupID != nil
+	if hasLinkUpdate {
+		targetDiscID = strings.TrimSpace(*req.LinkedDiscussionGroupID)
+		req.LinkedDiscussionGroupID = &targetDiscID
+		if targetDiscID != "" {
+			if !s.requireFeature(w, r, "allow_channel_comments") {
+				return
+			}
+			if bGrp.Kind != models.GroupKindChannel {
+				writeErr(w, http.StatusBadRequest, "仅广播频道可关联讨论群组")
+				return
+			}
+			if targetDiscID == gid {
+				writeErr(w, http.StatusBadRequest, "不能将频道关联为自身的讨论组")
+				return
+			}
+			discGrp, dErr := s.store.GetGroup(r.Context(), targetDiscID)
+			if dErr != nil || discGrp == nil {
+				writeErr(w, http.StatusNotFound, "目标讨论群组不存在")
+				return
+			}
+			if discGrp.Kind == models.GroupKindChannel {
+				writeErr(w, http.StatusBadRequest, "讨论组必须是普通群组或超级群组，不能是广播频道")
+				return
+			}
+			if !models.IsAdminRole(claims.Role) && s.store.IsGroupBanned(r.Context(), targetDiscID, claims.UID) {
+				writeErr(w, http.StatusForbidden, "您已被目标讨论群组封禁")
+				return
+			}
+			if !s.requireGroupAdminRight(w, r, targetDiscID, "change_info", "您没有目标讨论群组的管理权限（需具备修改群信息权限）") {
+				return
+			}
+			prevDiscOwner = strings.TrimSpace(discGrp.LinkedDiscussionGroupID)
 		}
 	}
+
 	g, err := s.store.UpdateGroupV34Settings(r.Context(), gid, req.PreHistoryHidden, req.EnabledReactionsJSON, req.LinkedDiscussionGroupID, req.JoinToSend, req.ViewForumAsMessages)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if hasLinkUpdate {
+		emptyStr := ""
+		if targetDiscID != "" {
+			updatedDisc, dUpdErr := s.store.UpdateGroupV34Settings(r.Context(), targetDiscID, nil, nil, &gid, nil, nil)
+			if dUpdErr != nil {
+				// Revert gid's LinkedDiscussionGroupID back to prevLinkedID so no half-linked unidirectional state remains.
+				revertID := prevLinkedID
+				if revGrp, revErr := s.store.UpdateGroupV34Settings(r.Context(), gid, nil, nil, &revertID, nil, nil); revErr == nil && revGrp != nil {
+					s.broadcastGroupUpdated(r.Context(), revGrp)
+				}
+				writeErr(w, http.StatusInternalServerError, dUpdErr.Error())
+				return
+			}
+			if updatedDisc != nil {
+				s.broadcastGroupUpdated(r.Context(), updatedDisc)
+			}
+			// Clean up stale bidirectional peers now that both sides of the new link succeeded.
+			if prevLinkedID != "" && prevLinkedID != targetDiscID {
+				if pg, pErr := s.store.GetGroup(r.Context(), prevLinkedID); pErr == nil && pg != nil && strings.TrimSpace(pg.LinkedDiscussionGroupID) == gid {
+					if upPrev, uErr := s.store.UpdateGroupV34Settings(r.Context(), prevLinkedID, nil, nil, &emptyStr, nil, nil); uErr == nil && upPrev != nil {
+						s.broadcastGroupUpdated(r.Context(), upPrev)
+					}
+				}
+			}
+			if prevDiscOwner != "" && prevDiscOwner != gid {
+				if pb, pErr := s.store.GetGroup(r.Context(), prevDiscOwner); pErr == nil && pb != nil && strings.TrimSpace(pb.LinkedDiscussionGroupID) == targetDiscID {
+					if upPrev, uErr := s.store.UpdateGroupV34Settings(r.Context(), prevDiscOwner, nil, nil, &emptyStr, nil, nil); uErr == nil && upPrev != nil {
+						s.broadcastGroupUpdated(r.Context(), upPrev)
+					}
+				}
+			}
+		} else if prevLinkedID != "" && prevLinkedID != gid {
+			if pg, pErr := s.store.GetGroup(r.Context(), prevLinkedID); pErr == nil && pg != nil && strings.TrimSpace(pg.LinkedDiscussionGroupID) == gid {
+				if upPrev, uErr := s.store.UpdateGroupV34Settings(r.Context(), prevLinkedID, nil, nil, &emptyStr, nil, nil); uErr == nil && upPrev != nil {
+					s.broadcastGroupUpdated(r.Context(), upPrev)
+				}
+			}
+		}
+	}
+	s.broadcastGroupUpdated(r.Context(), g)
 	gCopy := s.sanitizeGroupForViewer(r.Context(), claims, g)
 	s.hydrateGroupMedia(gCopy)
 	writeJSON(w, http.StatusOK, map[string]any{"group": gCopy})
@@ -1477,6 +1557,9 @@ func (s *Server) handleCreateChatlistInvite(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleCheckChatlistInvite(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_shared_folders") {
+		return
+	}
 	slug := chi.URLParam(r, "slug")
 	inv, err := s.store.GetChatlistInvite(r.Context(), slug)
 	if err != nil {

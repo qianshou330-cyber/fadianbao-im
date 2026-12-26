@@ -38,6 +38,7 @@ type CategoryId = 'media' | 'calls' | 'social' | 'profile' | 'security';
 
 interface FlagMeta {
   key: CatalogFlagKey;
+  aliases?: string[];
   label: string;
   desc: string;
   category: CategoryId;
@@ -169,6 +170,7 @@ const FLAG_CATALOG: FlagMeta[] = [
   // 2. Calls & Presence (9)
   {
     key: 'allow_voice_call',
+    aliases: ['voice_call_policy'],
     label: '1v1 加密语音通话',
     desc: '支持三档精准策略（仅管理员可呼叫普通用户提醒上线 / 全员关闭 / 全员开放），切换后实时热生效至全四端',
     category: 'calls',
@@ -251,6 +253,7 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_message_edit', label: '编辑已发送消息', desc: '关闭后隐藏消息右键「编辑」按钮，消息发出后不可修改', category: 'security' },
   {
     key: 'allow_message_recall',
+    aliases: ['anti_recall_mode', 'anti_recall_policy'],
     label: '消息防撤回模式',
     desc: '支持三档精准防撤回模式（隐藏普通成员撤回按钮 / 允许撤回但留痕防撤回 / 允许正常撤回），切换后全四端秒级生效',
     category: 'security',
@@ -294,11 +297,11 @@ const CATEGORIES: {
   subtitle: string;
   icon: React.ReactNode;
 }[] = [
-  { id: 'media', title: '媒体、协作与输入控制', subtitle: '图片、原图、文件、位置/名片、云草稿、AI 语音转文字、圆形短视频、动画特效、定时消息、贴纸、GIF、待办、快捷回复与翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400" /> },
-  { id: 'calls', title: '音视频通话、互动与实时状态', subtitle: '1v1 语音三档策略、视频/SFU 群通话、屏幕共享、趣味骰子游戏、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400" /> },
-  { id: 'social', title: '小程序生态、社交与群防挖人', subtitle: '小程序总开关、加好友、陌生人私聊、群成员可见性、群邀请链接、建群/频道、频道评论区与动态', icon: <Users className="w-4 h-4 text-emerald-400" /> },
-  { id: 'profile', title: '个人资料、个性化与留痕审计', subtitle: '改昵称、动态视频头像、聊天分组、自定义主题壁纸、置顶消息、清空历史、收藏夹与全局搜索', icon: <UserCog className="w-4 h-4 text-cyan-400" /> },
-  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、防撤回、转发、媒体下载、截屏提醒、扫码登录、自定义代理、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400" /> },
+  { id: 'media', title: '媒体、协作与输入控制', subtitle: '图片、原图、文件、位置/名片、云草稿、AI 语音转文字、圆形短视频、动画特效、定时消息、贴纸、GIF、待办、快捷回复与翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400 shrink-0" /> },
+  { id: 'calls', title: '音视频通话、互动与实时状态', subtitle: '1v1 语音三档策略、视频/SFU 群通话、屏幕共享、趣味骰子游戏、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400 shrink-0" /> },
+  { id: 'social', title: '小程序生态、社交与群防挖人', subtitle: '小程序总开关、加好友、陌生人私聊、群成员可见性、群邀请链接、建群/频道、频道评论区与动态', icon: <Users className="w-4 h-4 text-emerald-400 shrink-0" /> },
+  { id: 'profile', title: '个人资料、个性化与留痕审计', subtitle: '改昵称、动态视频头像、聊天分组、自定义主题壁纸、置顶消息、清空历史、收藏夹与全局搜索', icon: <UserCog className="w-4 h-4 text-cyan-400 shrink-0" /> },
+  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、防撤回、转发、媒体下载、截屏提醒、扫码登录、自定义代理、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400 shrink-0" /> },
 ];
 
 interface PendingPresetConfirm {
@@ -870,7 +873,8 @@ export default function FeatureFlagsPage({
           (!q ||
             item.label.toLowerCase().includes(q) ||
             item.desc.toLowerCase().includes(q) ||
-            item.key.toLowerCase().includes(q)),
+            item.key.toLowerCase().includes(q) ||
+            (item.aliases || []).some((a) => a.toLowerCase().includes(q))),
       ),
     })).filter((g) => g.items.length > 0);
   }, [query]);
@@ -943,14 +947,14 @@ export default function FeatureFlagsPage({
       {/* Master Admin Bypass + Live Search Bar */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="lg:col-span-2 bg-slate-900/90 border border-slate-800 rounded-2xl p-4 flex items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
+          <div className="flex items-start gap-3 min-w-0">
             <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center shrink-0">
               <ShieldCheck className="w-5 h-5 text-sky-400" />
             </div>
-            <div>
-              <div className="text-sm font-semibold text-white flex items-center gap-2">
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-white flex flex-wrap items-center gap-2">
                 <span>管理员豁免功能限制</span>
-                <span className="px-2 py-0.5 rounded-full text-[11px] bg-slate-800 text-slate-300">
+                <span className="px-2 py-0.5 rounded-full text-[11px] bg-slate-800 text-slate-300 whitespace-nowrap shrink-0">
                   {adminBypass ? '已豁免' : '全员同受限制'}
                 </span>
               </div>
@@ -978,12 +982,12 @@ export default function FeatureFlagsPage({
         </div>
 
         <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 flex flex-col justify-between gap-2">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span className="inline-flex items-center gap-1.5">
-              <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-slate-400">
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0">
+              <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse shrink-0" />
               WS + MTProto 实时推送在线
             </span>
-            <span className="text-slate-300 font-medium">
+            <span className="text-slate-300 font-medium whitespace-nowrap shrink-0">
               标准功能已开 {enabledCount} / {FLAG_CATALOG.length}
             </span>
           </div>
@@ -1012,12 +1016,12 @@ export default function FeatureFlagsPage({
                   <p className="text-xs text-slate-500">{group.subtitle}</p>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
                   disabled={isBusy}
                   onClick={() => toggleCategory(group.id, true)}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-sky-600/30 hover:text-sky-200 text-slate-300 text-[11px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-sky-600/30 hover:text-sky-200 text-slate-300 text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   本组全开
                 </button>
@@ -1025,11 +1029,11 @@ export default function FeatureFlagsPage({
                   type="button"
                   disabled={isBusy}
                   onClick={() => toggleCategory(group.id, false)}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-600/25 hover:text-rose-200 text-slate-300 text-[11px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-600/25 hover:text-rose-200 text-slate-300 text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   本组全关
                 </button>
-                <span className="text-xs text-slate-400 pl-1">{group.items.length} 项</span>
+                <span className="text-xs text-slate-400 pl-1 whitespace-nowrap shrink-0">{group.items.length} 项</span>
               </div>
             </div>
 
@@ -1043,15 +1047,15 @@ export default function FeatureFlagsPage({
                       className="md:col-span-2 xl:col-span-3 p-4 rounded-xl border bg-indigo-500/5 border-indigo-500/30 space-y-3"
                     >
                       <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div>
+                        <div className="min-w-0">
                           <div className="text-sm font-semibold text-white flex items-center gap-2 flex-wrap">
-                            <PhoneCall className="w-4 h-4 text-indigo-400" />
+                            <PhoneCall className="w-4 h-4 text-indigo-400 shrink-0" />
                             <span>{item.label}（三档权限策略）</span>
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-500/20 text-indigo-300 border border-indigo-500/35">
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-500/20 text-indigo-300 border border-indigo-500/35 whitespace-nowrap shrink-0">
                               {VOICE_CALL_POLICY_OPTIONS.find((o) => o.value === voiceCallPolicy)?.shortLabel || voiceCallPolicy}
                             </span>
                             {item.globalNonBypass && (
-                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/35 shrink-0">
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/35 whitespace-nowrap shrink-0">
                                 全局不豁免
                               </span>
                             )}
@@ -1082,7 +1086,7 @@ export default function FeatureFlagsPage({
                               <div className="flex items-center justify-between gap-2">
                                 <span className="text-xs font-semibold leading-snug">{opt.label}</span>
                                 {opt.badge && (
-                                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 whitespace-nowrap shrink-0">
                                     {opt.badge}
                                   </span>
                                 )}
@@ -1104,11 +1108,11 @@ export default function FeatureFlagsPage({
                       className="md:col-span-2 xl:col-span-3 p-4 rounded-xl border bg-amber-500/5 border-amber-500/30 space-y-3"
                     >
                       <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div>
+                        <div className="min-w-0">
                           <div className="text-sm font-semibold text-white flex items-center gap-2 flex-wrap">
-                            <Lock className="w-4 h-4 text-amber-400" />
+                            <Lock className="w-4 h-4 text-amber-400 shrink-0" />
                             <span>{item.label}（三档防撤回策略）</span>
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/20 text-amber-300 border border-amber-500/35">
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/20 text-amber-300 border border-amber-500/35 whitespace-nowrap shrink-0">
                               {ANTI_RECALL_MODE_OPTIONS.find((o) => o.value === antiRecallMode)?.shortLabel || antiRecallMode}
                             </span>
                           </div>
@@ -1149,7 +1153,7 @@ export default function FeatureFlagsPage({
                                 <div className="flex items-center justify-between gap-2 flex-wrap">
                                   <span className="text-xs font-semibold leading-snug text-white">{opt.label}</span>
                                   {opt.badge && (
-                                    <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                                    <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 whitespace-nowrap shrink-0">
                                       {opt.badge}
                                     </span>
                                   )}
@@ -1187,12 +1191,12 @@ export default function FeatureFlagsPage({
                         <div className="text-sm font-semibold text-white flex items-center gap-1.5 flex-wrap">
                           <span className="truncate">{item.label}</span>
                           {item.defaultBadge && (
-                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 whitespace-nowrap shrink-0">
                               {item.defaultBadge}
                             </span>
                           )}
                           {item.globalNonBypass && (
-                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/35 shrink-0">
+                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/35 whitespace-nowrap shrink-0">
                               全局不豁免
                             </span>
                           )}
@@ -1239,12 +1243,12 @@ export default function FeatureFlagsPage({
         className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
-          <div className="flex items-start gap-2.5">
+          <div className="flex items-start gap-2.5 min-w-0">
             <Film className="w-5 h-5 text-emerald-400 mt-0.5 shrink-0" />
-            <div>
+            <div className="min-w-0">
               <div className="text-sm font-semibold text-white flex items-center gap-2 flex-wrap">
                 <span>动态（Stories）发布配额与防保存策略</span>
-                <span className="px-2 py-0.5 rounded-full text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                <span className="px-2 py-0.5 rounded-full text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 whitespace-nowrap shrink-0">
                   每日 {storyDailyLimit} 条 · 视频上限 {storyMaxVideoSec}s · 归档留存 {storyArchiveRetentionDays} 天
                 </span>
               </div>
@@ -1258,7 +1262,7 @@ export default function FeatureFlagsPage({
             data-testid="save-stories-quota-btn"
             disabled={isBusy}
             onClick={() => void saveStoryQuotaPolicy()}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Save className="w-3.5 h-3.5" />
             {savingStoryPolicy ? '保存中…' : '保存动态配额策略'}
@@ -1355,7 +1359,7 @@ export default function FeatureFlagsPage({
             <div className="flex items-center gap-2 flex-wrap">
               <h3 className="text-sm font-semibold text-white">消息翻译引擎状态</h3>
               <span
-                className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                className={`px-2 py-0.5 rounded-full text-[11px] font-medium whitespace-nowrap shrink-0 ${
                   translateUrl.trim()
                     ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
                     : 'bg-slate-800 text-slate-300'
@@ -1364,7 +1368,7 @@ export default function FeatureFlagsPage({
                 {translateUrl.trim() ? '自定义 AI 上游引擎' : '内置零密钥引擎'}
               </span>
               {(settings?.translate_api_key_configured || translateKey.trim()) && (
-                <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30 whitespace-nowrap shrink-0">
                   API Key 已配置
                 </span>
               )}
@@ -1381,7 +1385,7 @@ export default function FeatureFlagsPage({
           <button
             type="button"
             onClick={onJumpToPolicies}
-            className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+            className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
           >
             <Languages className="w-3.5 h-3.5" />
             前往配置与实时测试
@@ -1420,7 +1424,7 @@ export default function FeatureFlagsPage({
                     className="flex items-center justify-between gap-2 text-xs py-1 border-b border-slate-800/70 last:border-0"
                   >
                     <span className="text-slate-200 truncate">{ch.label}</span>
-                    <span className="font-mono text-[11px] shrink-0">
+                    <span className="font-mono text-[11px] whitespace-nowrap shrink-0">
                       <span className="text-slate-500">{ch.from}</span>
                       <span className="mx-1 text-slate-600">→</span>
                       <span className={ch.to === '关闭' ? 'text-rose-300 font-semibold' : 'text-emerald-300 font-semibold'}>

@@ -42,8 +42,11 @@ import {
   mapGoUserToPrivateChat,
   markStoriesHiddenUid,
   numStoryIdToGo,
+  parseGoReactionKey,
   registerAvatarUrls,
   registerMediaUrl,
+  serializeApiReactionToGoKey,
+  setDefaultQuickReactionKey,
   setKnownCloseFriends,
   setKnownStoriesHiddenUids,
 } from './mappers';
@@ -636,7 +639,11 @@ export async function dispatchFdbV34Method(
     }
 
     case 'setDefaultReaction': {
-      const emoji = String(p?.reaction?.emoticon || '👍');
+      if (!fdbFeatureFlags.isAllowed('allow_reactions')) {
+        return { handled: true, value: false };
+      }
+      const emoji = serializeApiReactionToGoKey(p?.reaction) || '👍';
+      setDefaultQuickReactionKey(emoji);
       await fdbClient.apiFetch('/api/v1/account/default-reaction', {
         method: 'PUT',
         body: JSON.stringify({ emoji }),
@@ -712,6 +719,9 @@ export async function dispatchFdbV34Method(
     }
 
     case 'fetchWallpapers': {
+      if (!fdbFeatureFlags.isAllowed('allow_chat_themes')) {
+        return { handled: true, value: { wallpapers: [] } };
+      }
       const res = await fdbClient.apiFetch<{ wallpapers?: any[] }>('/api/v1/account/wallpapers').catch(() => ({ wallpapers: [] }));
       const userWallpapers = (res?.wallpapers || []).map((w: any) => {
         const slug = String(w.slug || `wp_${w.id}`);
@@ -862,6 +872,10 @@ export async function dispatchFdbV34Method(
     }
 
     case 'uploadWallpaper': {
+      if (!fdbFeatureFlags.isAllowed('allow_chat_themes')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用聊天主题与背景设置', isSlowMode: false } });
+        return { handled: true, value: undefined };
+      }
       const file: File | Blob | undefined = p?.file || p;
       if (!(file instanceof Blob)) return { handled: true, value: undefined };
       const uploaded = await fdbClient.uploadFile(file, 'wallpaper.jpg', 'image');
@@ -1114,34 +1128,88 @@ export async function dispatchFdbV34Method(
 
     // ==================== 5. Reactions Details & Saved Tags/Dialogs ====================
     case 'fetchMessageReactionsList': {
+      if (!fdbFeatureFlags.isAllowed('allow_reactions')) {
+        return { handled: true, value: { reactions: [], count: 0, users: [], chats: [] } };
+      }
       const chat: ApiChat = p?.chat;
       const messageId = Number(p?.messageId || 0);
       const goMsgId = chat?.id && messageId ? tgMsgNumToGoId(chat.id, messageId) : undefined;
       if (!goMsgId) return { handled: true, value: { reactions: [], count: 0, users: [], chats: [] } };
-      const emojiFilter = p?.reaction?.type === 'emoji' ? `?emoji=${encodeURIComponent(p.reaction.emoticon)}` : '';
-      const res = await fdbClient.apiFetch<{ reactions?: any[]; count?: number }>(
+      const filterKey = serializeApiReactionToGoKey(p?.reaction);
+      const emojiFilter = filterKey ? `?emoji=${encodeURIComponent(filterKey)}` : '';
+      const res = await fdbClient.apiFetch<{ reactions?: any[] | Record<string, string[]>; count?: number }>(
         `/api/v1/messages/${encodeURIComponent(goMsgId)}/reactions${emojiFilter}`,
       ).catch(() => ({ reactions: [], count: 0 }));
 
       const users: ApiUser[] = [];
-      const reactions = (res?.reactions || []).map((r: any) => {
-        const u: GoUser = {
-          uid: r.user_uid,
-          username: r.username || r.user_uid,
-          nickname: r.nickname || r.username || r.user_uid,
-          avatar_url: r.avatar_url,
-          role: 'member',
-        };
-        fdbClient.usersByUid.set(u.uid, u);
-        const mappedU = mapGoUserToApiUser(u, meUid);
-        users.push(mappedU.user);
-        return {
-          peerId: mappedU.user.id,
-          reaction: { type: 'emoji', emoticon: String(r.emoji || '👍') },
-          addedDate: isoToUnixSec(r.created_at),
-        };
-      });
-      return { handled: true, value: { reactions, count: Number(res?.count ?? reactions.length), users, chats: [] } };
+      const seenUserIds = new Set<string>();
+      const reactions: any[] = [];
+      const rawReactions = res?.reactions;
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      if (Array.isArray(rawReactions)) {
+        for (const r of rawReactions) {
+          const uid = String(r?.uid || r?.user_uid || '').trim();
+          if (!uid) continue;
+          const parsedReaction = parseGoReactionKey(String(r?.emoji || ''));
+          if (!parsedReaction) continue;
+          if (filterKey && serializeApiReactionToGoKey(parsedReaction) !== filterKey) continue;
+          const existing = fdbClient.usersByUid.get(uid);
+          const u: GoUser = {
+            ...(existing || {}),
+            uid,
+            username: r?.username || existing?.username || uid,
+            nickname: r?.nickname || r?.username || existing?.nickname || uid,
+            avatar_url: r?.avatar_url || existing?.avatar_url,
+            role: existing?.role || 'member',
+          };
+          fdbClient.usersByUid.set(uid, u);
+          const mappedU = mapGoUserToApiUser(u, meUid);
+          if (!seenUserIds.has(mappedU.user.id)) {
+            seenUserIds.add(mappedU.user.id);
+            users.push(mappedU.user);
+          }
+          reactions.push({
+            peerId: mappedU.user.id,
+            reaction: parsedReaction,
+            addedDate: isoToUnixSec(r?.reacted_at || r?.created_at, nowSec),
+            ...(uid === meUid ? { isOwn: true } : {}),
+          });
+        }
+      } else if (rawReactions && typeof rawReactions === 'object') {
+        for (const [rawEmojiKey, rawUids] of Object.entries(rawReactions)) {
+          if (!Array.isArray(rawUids)) continue;
+          const parsedReaction = parseGoReactionKey(rawEmojiKey);
+          if (!parsedReaction) continue;
+          if (filterKey && serializeApiReactionToGoKey(parsedReaction) !== filterKey) continue;
+          for (const rawUid of rawUids) {
+            const uid = String(rawUid || '').trim();
+            if (!uid) continue;
+            const existing = fdbClient.usersByUid.get(uid);
+            let peerId = goUserIdToTgId(uid);
+            if (existing) {
+              const mappedU = mapGoUserToApiUser(existing, meUid);
+              peerId = mappedU.user.id;
+              if (!seenUserIds.has(peerId)) {
+                seenUserIds.add(peerId);
+                users.push(mappedU.user);
+              }
+            }
+            reactions.push({
+              peerId,
+              reaction: parsedReaction,
+              addedDate: nowSec,
+              ...(uid === meUid ? { isOwn: true } : {}),
+            });
+          }
+        }
+      }
+
+      const serverCount = typeof res?.count === 'number' && Number.isFinite(res.count) ? res.count : undefined;
+      const count = Array.isArray(rawReactions) && serverCount !== undefined && rawReactions.length === reactions.length
+        ? serverCount
+        : reactions.length;
+      return { handled: true, value: { reactions, count, users, chats: [] } };
     }
 
     case 'deleteParticipantReaction': {
@@ -1171,16 +1239,22 @@ export async function dispatchFdbV34Method(
 
     case 'fetchSavedReactionTags': {
       const res = await fdbClient.apiFetch<{ tags?: any[] }>('/api/v1/saved/tags').catch(() => ({ tags: [] }));
-      const tags = (res?.tags || []).map((t: any) => ({
-        reaction: { type: 'emoji', emoticon: String(t.emoji || '👍') },
-        title: String(t.title || ''),
-        count: Number(t.count || 0),
-      }));
+      const tags = (res?.tags || [])
+        .map((t: any) => {
+          const parsed = parseGoReactionKey(String(t?.emoji || ''));
+          if (!parsed) return undefined;
+          return {
+            reaction: parsed,
+            title: String(t.title || ''),
+            count: Number(t.count || 0),
+          };
+        })
+        .filter(Boolean);
       return { handled: true, value: { hash: `tags_${tags.length}`, tags } };
     }
 
     case 'updateSavedReactionTag': {
-      const emoji = p?.reaction?.type === 'emoji' ? p.reaction.emoticon : '';
+      const emoji = serializeApiReactionToGoKey(p?.reaction);
       if (emoji) {
         await fdbClient.apiFetch('/api/v1/saved/tags', {
           method: 'PUT',
@@ -1360,6 +1434,10 @@ export async function dispatchFdbV34Method(
     }
 
     case 'sendQuickReply': {
+      if (!fdbFeatureFlags.isAllowed('allow_quick_replies')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用快捷回复功能', isSlowMode: false } });
+        return { handled: true, value: false };
+      }
       const chat: ApiChat = p?.chat;
       const shortcutId = Number(p?.shortcutId || 0);
       const entry = quickReplyCache.get(shortcutId);
@@ -2096,8 +2174,11 @@ export async function dispatchFdbV34Method(
     }
 
     case 'sendStoryReaction': {
+      if (!fdbFeatureFlags.isAllowed('allow_reactions')) {
+        return { handled: true, value: false };
+      }
       const goStoryId = numStoryIdToGo(Number(p?.storyId || 0));
-      const emoji = p?.reaction?.type === 'emoji' ? p.reaction.emoticon : '';
+      const emoji = serializeApiReactionToGoKey(p?.reaction);
       if (goStoryId) {
         await fdbClient.apiFetch(`/api/v1/stories/${encodeURIComponent(goStoryId)}/react`, {
           method: 'POST',

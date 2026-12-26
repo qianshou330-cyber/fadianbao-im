@@ -16,6 +16,7 @@ import {
 import { getMessageKey } from '../../../util/keys/messageKey';
 import * as mediaLoader from '../../../util/mediaLoader';
 import requestActionTimeout from '../../../util/requestActionTimeout';
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { callApi } from '../../../api/gramjs';
 import {
   addPaidReaction,
@@ -182,6 +183,7 @@ addActionHandler('sendEmojiInteraction', (global, actions, payload): ActionRetur
 });
 
 addActionHandler('sendDefaultReaction', (global, actions, payload): ActionReturnType => {
+  if (!fdbFeatureFlags.isAllowed('allow_reactions')) return;
   const {
     chatId, messageId, tabId = getCurrentTabId(),
   } = payload;
@@ -199,6 +201,7 @@ addActionHandler('sendDefaultReaction', (global, actions, payload): ActionReturn
 });
 
 addActionHandler('toggleReaction', async (global, actions, payload): Promise<void> => {
+  if (!fdbFeatureFlags.isAllowed('allow_reactions')) return;
   const {
     chatId,
     reaction,
@@ -420,6 +423,7 @@ addActionHandler('stopActiveEmojiInteraction', (global, actions, payload): Actio
 
 addActionHandler('loadReactors', async (global, actions, payload): Promise<void> => {
   if (selectIsCurrentUserFrozen(global)) return;
+  if (!fdbFeatureFlags.isAllowed('allow_reactions')) return;
 
   const { chatId, messageId, reaction } = payload;
   const chat = selectChat(global, chatId);

@@ -641,6 +641,7 @@ const Composer = ({
   const chatEmojiSetId = emojiSet?.id;
 
   const fdbFlags = useFdbFeatureFlags();
+  const allowQuickReplies = fdbFlags.isAllowed('allow_quick_replies');
   const effectiveAreEffectsSupported = Boolean(areEffectsSupported && fdbFlags.isAllowed('allow_message_effects'));
   const isEphemeralReply = draft?.replyInfo?.type === 'ephemeral';
   const canSchedule = !paidMessagesStars && !isPaidMessagesStarsUnknown && !isMonoforum && !isEphemeralReply
@@ -670,6 +671,8 @@ const Composer = ({
       const allowPolls = fdbFlags.isAllowed('allow_create_poll');
       const allowToDoLists = fdbFlags.isAllowed('allow_todo_lists');
       const allowLinks = fdbFlags.isAllowed('allow_link_preview');
+      const allowLocationShare = fdbFlags.isAllowed('allow_location_share');
+      const allowContactShare = fdbFlags.isAllowed('allow_contact_share');
       return {
         ...base,
         canSendStickers: base.canSendStickers && allowStickers,
@@ -677,13 +680,16 @@ const Composer = ({
         canSendPhotos: base.canSendPhotos && allowPhotos,
         canSendVideos: base.canSendVideos && allowVideos,
         canSendDocuments: base.canSendDocuments && allowFiles,
+        canSendAudios: base.canSendAudios && allowFiles,
         canSendVoices: base.canSendVoices && allowVoices,
-        canSendRoundVideos: base.canSendRoundVideos && allowVideos && allowVideoNotes,
+        canSendRoundVideos: base.canSendRoundVideos && allowVideoNotes,
         canAttachPolls: base.canAttachPolls && allowPolls,
         canAttachToDoLists: base.canAttachToDoLists && allowToDoLists,
         canAttachEmbedLinks: base.canAttachEmbedLinks && allowLinks,
-        canAttachMedia: base.canAttachMedia
-          && (allowPhotos || allowVideos || allowFiles || allowVoices || allowPolls || allowToDoLists),
+        canAttachMedia: base.canAttachMedia && (
+          allowPhotos || allowVideos || allowFiles || allowVoices || allowVideoNotes
+          || allowPolls || allowToDoLists || allowLocationShare || allowContactShare
+        ),
       };
     },
     [
@@ -2558,11 +2564,12 @@ const Composer = ({
     inlineBots,
     botCommands,
     chatBotCommands,
-    quickReplies: canSendQuickReplies && isCurrentUserPremium ? quickReplies : undefined,
+    quickReplies: canSendQuickReplies && allowQuickReplies ? quickReplies : undefined,
     quickReplyMessages,
     isSavedMessages: isChatWithSelf,
     isInScheduledList,
     isCurrentUserPremium,
+    allowQuickReplies,
     canSendGifs,
   }));
   const getIsEmojiTooltipEnabled = useLastCallback(() => Boolean(
@@ -2590,7 +2597,7 @@ const Composer = ({
     && (
       (botCommands && botCommands.length)
       || chatBotCommands?.length
-      || (hasQuickReplies && canSendQuickReplies && isCurrentUserPremium)
+      || (hasQuickReplies && canSendQuickReplies && allowQuickReplies)
     ),
   ));
   const getIsFormatterEnabled = useLastCallback(() => Boolean(

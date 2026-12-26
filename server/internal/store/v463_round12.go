@@ -3,11 +3,14 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"time"
 
 	"fadianbao/server/internal/models"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // ==================== MemoryStore Round 12 (v4.6.3) Implementations ====================
@@ -54,16 +57,20 @@ func escapeLikePattern(s string) string {
 }
 
 // extractMediaFileIDFromStoreURL extracts the exact <file_id> segment from a local /api/v1/media/<id> URL
-// (stripping trailing variant paths like /m, /x, /poster, /orig, /raw and query/fragment).
+// (stripping query/fragment first so /api/v1/media/<id> embedded in ?query or #fragment of a non-media URL
+// can never grant media access, then stripping trailing variant paths like /m, /x, /poster, /orig, /raw).
 // Non-/api/v1/media/ strings (including bare tokens or external URLs) return "" to prevent URL-field spoofing.
 func extractMediaFileIDFromStoreURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
+	if q := strings.IndexAny(s, "?#"); q >= 0 {
+		s = s[:q]
+	}
 	if idx := strings.Index(s, "/api/v1/media/"); idx >= 0 {
 		rest := s[idx+len("/api/v1/media/"):]
-		if sep := strings.IndexAny(rest, "/?#"); sep >= 0 {
+		if sep := strings.IndexByte(rest, '/'); sep >= 0 {
 			rest = rest[:sep]
 		}
 		return strings.TrimSpace(rest)
@@ -386,6 +393,27 @@ func (m *MemoryStore) ClaimDueScheduledMessages(_ context.Context, limit int) ([
 		out = append(out, *sm)
 	}
 	return out, nil
+}
+
+func (m *MemoryStore) ClaimScheduledMessageByID(_ context.Context, ownerUID, schedID string) (*models.ScheduledMessage, error) {
+	ownerUID = strings.TrimSpace(ownerUID)
+	schedID = strings.TrimSpace(schedID)
+	if ownerUID == "" || schedID == "" {
+		return nil, ErrNotFound
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sm, ok := m.scheduled[schedID]
+	if !ok || sm == nil || sm.OwnerUID != ownerUID || sm.Status != "pending" {
+		return nil, ErrNotFound
+	}
+	sm.Status = "sending"
+	cp := *sm
+	if sm.SentAt != nil {
+		ts := *sm.SentAt
+		cp.SentAt = &ts
+	}
+	return &cp, nil
 }
 
 func (m *MemoryStore) PersistMTProtoPollID(_ context.Context, pollID string, tgPollID int64) error {
@@ -788,6 +816,31 @@ func (s *PostgresStore) ClaimDueScheduledMessages(ctx context.Context, limit int
 		out = append(out, sm)
 	}
 	return out, rows.Err()
+}
+
+func (s *PostgresStore) ClaimScheduledMessageByID(ctx context.Context, ownerUID, schedID string) (*models.ScheduledMessage, error) {
+	ownerUID = strings.TrimSpace(ownerUID)
+	schedID = strings.TrimSpace(schedID)
+	if ownerUID == "" || schedID == "" {
+		return nil, ErrNotFound
+	}
+	var sm models.ScheduledMessage
+	err := s.pool.QueryRow(ctx, `
+		UPDATE scheduled_messages
+		SET status = 'sending'
+		WHERE id = $1 AND owner_uid = $2 AND status = 'pending'
+		RETURNING id, owner_uid, channel_id, channel_type, payload_json, send_at, status, error_message, created_at, sent_at
+	`, schedID, ownerUID).Scan(
+		&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON,
+		&sm.SendAt, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &sm, nil
 }
 
 func (s *PostgresStore) PersistMTProtoPollID(ctx context.Context, pollID string, tgPollID int64) error {

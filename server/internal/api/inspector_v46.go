@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1803,19 +1804,80 @@ func mustMarshalSample(v any) string {
 	return string(raw)
 }
 
+func isValidMediaVariantSegmentAPI(seg string) bool {
+	switch strings.ToLower(strings.TrimSpace(seg)) {
+	case "", "orig", "m", "x", "s", "l", "thumb", "poster", "preview", "raw", "faststart":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasUnsafeURLCharsOrTraversalAPI(raw string, parsed *url.URL) bool {
+	if raw == "" || parsed == nil {
+		return true
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < 0x20 || c == 0x7f || c == '\\' {
+			return true
+		}
+	}
+	if parsed.Opaque != "" {
+		return true
+	}
+	if parsed.Scheme != "" {
+		if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+			return true
+		}
+		if parsed.Host == "" {
+			return true
+		}
+	} else if parsed.Host != "" {
+		// Reject protocol-relative //host/... URLs.
+		return true
+	}
+	escPath := strings.ToLower(parsed.EscapedPath())
+	if strings.Contains(escPath, "%2e") || strings.Contains(escPath, "%2f") || strings.Contains(escPath, "%5c") {
+		return true
+	}
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func extractMediaFileIDFromURLAPI(rawURL string) string {
-	s := strings.TrimSpace(rawURL)
-	if s == "" {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
 		return ""
 	}
-	if idx := strings.Index(s, "/api/v1/media/"); idx >= 0 {
-		rest := s[idx+len("/api/v1/media/"):]
-		if q := strings.IndexAny(rest, "?#/"); q >= 0 {
-			rest = rest[:q]
-		}
-		return strings.TrimSpace(rest)
+	parsed, err := url.Parse(raw)
+	if err != nil || hasUnsafeURLCharsOrTraversalAPI(raw, parsed) {
+		return ""
 	}
-	return ""
+	p := parsed.Path
+	if !strings.HasPrefix(p, "/api/v1/media/") {
+		return ""
+	}
+	rest := strings.TrimPrefix(p, "/api/v1/media/")
+	if rest == "" || strings.HasPrefix(rest, "/") {
+		return ""
+	}
+	segs := strings.Split(rest, "/")
+	if len(segs) > 2 {
+		return ""
+	}
+	fid := strings.TrimSpace(segs[0])
+	if fid == "" || fid == "." || fid == ".." || strings.ContainsAny(fid, " \t\r\n?#\\") {
+		return ""
+	}
+	if len(segs) == 2 && !isValidMediaVariantSegmentAPI(segs[1]) {
+		return ""
+	}
+	return fid
 }
 
 func minIntAPI(a, b int) int {

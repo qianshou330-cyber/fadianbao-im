@@ -67,6 +67,22 @@ func isPublicMediaKind(kind string) bool {
 	}
 }
 
+// isTTLMediaDisallowedForSender returns true when mf MUST NOT be locked or burned by a view-once (TTL)
+// message authored by senderUID (other user's file, public media kind, profile avatar, or story media).
+func isTTLMediaDisallowedForSender(mf *models.MediaFile, senderUID string) bool {
+	if mf == nil {
+		return false
+	}
+	senderUID = strings.TrimSpace(senderUID)
+	if senderUID == "" || mf.UploaderUID != senderUID {
+		return true
+	}
+	if isPublicMediaKind(mf.Kind) || strings.EqualFold(mf.Kind, "avatar") || strings.EqualFold(mf.Kind, "story") {
+		return true
+	}
+	return false
+}
+
 // HydrateUserMedia is exported for cross-package callers (e.g., MTProto avatar broadcast).
 func (s *Server) HydrateUserMedia(ctx context.Context, u *models.User) {
 	s.hydrateUserMedia(ctx, u)
@@ -231,9 +247,25 @@ func (s *Server) authorizeMediaRefForScheduled(
 ) (*models.MediaFile, int, string) {
 	fidExplicit := strings.TrimSpace(explicitFileID)
 	uTrim := strings.TrimSpace(rawURL)
+	uLower := strings.ToLower(uTrim)
+	hasMediaMarker := strings.Contains(uLower, "/api/v1/media/")
+	hasOSSMarker := strings.Contains(uLower, "/oss-media/")
 	fidFromURL, _ := extractSignedPathMediaFileID(uTrim)
-	ossKey := extractOSSStorageKeyFromURL(uTrim)
-	hasLocalPath := strings.Contains(uTrim, "/api/v1/media/") || ossKey != ""
+	ossKey := extractOSSStorageKeyFromCleanURLAPI(uTrim)
+
+	// Fail-closed admission guard: reject dual-marker URLs (/oss-media/... + /api/v1/media/...),
+	// unanchored/malformed /api/v1/media/ URLs (e.g. in ?query/#fragment/prefix/traversal),
+	// and malformed/traversal /oss-media/ URLs before ACL or downstream hydration/signing.
+	if hasMediaMarker && hasOSSMarker {
+		return nil, http.StatusForbidden, "无权访问或引用该媒体文件"
+	}
+	if hasMediaMarker && fidFromURL == "" {
+		return nil, http.StatusForbidden, "无权访问或引用该媒体文件"
+	}
+	if hasOSSMarker && ossKey == "" {
+		return nil, http.StatusForbidden, "无权访问或引用该媒体文件"
+	}
+	hasLocalPath := hasMediaMarker || ossKey != ""
 
 	if fidExplicit != "" && fidFromURL != "" && fidExplicit != fidFromURL {
 		return nil, http.StatusForbidden, "媒体文件标识与链接不一致"
@@ -284,6 +316,13 @@ func (s *Server) authorizeMediaRefForScheduled(
 			}
 		}
 	}
+	if payloadHasTTL {
+		// R28-Iter9 (SRV-P0-03): View-once (TTL) messages may ONLY bind non-public, non-avatar, non-story
+		// media uploaded by the sender themselves — prevents cross-user global 410 Gone burn IDOR.
+		if claims == nil || isTTLMediaDisallowedForSender(mf, claims.UID) {
+			return nil, http.StatusForbidden, "阅后即焚仅支持引用本人上传的非公开媒体"
+		}
+	}
 	if isAdmin || (claims != nil && mf.UploaderUID == claims.UID) {
 		return mf, 0, ""
 	}
@@ -323,7 +362,8 @@ func (s *Server) authorizePayloadMediaRefsForScheduled(ctx context.Context, clai
 		if v == "" {
 			return 0, ""
 		}
-		if strings.Contains(v, "/api/v1/media/") || extractOSSStorageKeyFromURL(v) != "" {
+		vLower := strings.ToLower(v)
+		if strings.Contains(vLower, "/api/v1/media/") || strings.Contains(vLower, "/oss-media/") || extractOSSStorageKeyFromURL(v) != "" {
 			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, "", v, allowedScheduledID, payloadHasTTL); code != 0 {
 				return code, msg
 			}
@@ -355,6 +395,7 @@ func (s *Server) authorizePayloadMediaRefsForScheduled(ctx context.Context, clai
 		mediaURL, _ := m["media_url"].(string)
 		thumbURL, _ := m["thumb_url"].(string)
 		previewURL, _ := m["preview_url"].(string)
+		displayURL, _ := m["display_url"].(string)
 		posterURL, _ := m["poster_url"].(string)
 		avatarURL, _ := m["avatar_url"].(string)
 		avatarVideoURL, _ := m["avatar_video_url"].(string)
@@ -393,7 +434,7 @@ func (s *Server) authorizePayloadMediaRefsForScheduled(ctx context.Context, clai
 				return code, msg
 			}
 		}
-		for _, u := range []string{previewURL, posterURL, avatarURL, avatarVideoURL} {
+		for _, u := range []string{previewURL, displayURL, posterURL, avatarURL, avatarVideoURL} {
 			if strings.TrimSpace(u) != "" {
 				if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, "", u, allowedScheduledID, payloadHasTTL); code != 0 {
 					return code, msg

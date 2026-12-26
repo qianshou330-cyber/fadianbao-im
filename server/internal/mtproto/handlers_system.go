@@ -339,6 +339,11 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = req.Decode(r.buf)
 		return &tg.HelpNoAppUpdate{}, true, nil
 
+	case tg.HelpSaveAppLogRequestTypeID:
+		var req tg.HelpSaveAppLogRequest
+		_ = req.Decode(r.buf)
+		return &tg.BoolTrue{}, true, nil
+
 	case tg.HelpGetTimezonesListRequestTypeID:
 		var req tg.HelpGetTimezonesListRequest
 		_ = req.Decode(r.buf)
@@ -1459,6 +1464,9 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_quick_replies") {
+			return &tg.MessagesMessages{Messages: []tg.MessageClass{}, Users: []tg.UserClass{}}, true, nil
+		}
 		meTG := g.mapUser(r.ctx, me, me.UID, true)
 		list, _ := g.store.ListQuickReplies(r.ctx, me.UID)
 		var msgs []tg.MessageClass
@@ -1925,6 +1933,9 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.isFeatureAllowed(r.ctx, me, "allow_saved_messages") {
 			return nil, true, tgerr.New(403, "SAVED_MESSAGES_DISABLED_BY_ADMIN")
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_clear_history") {
+			return nil, true, tgerr.New(403, "CLEAR_HISTORY_DISABLED_BY_ADMIN")
+		}
 		targetKey := "u:" + me.UID
 		if req.Peer != nil {
 			switch req.Peer.(type) {
@@ -2390,13 +2401,16 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "upload_max_fileparts_premium", Value: &tg.JSONNumber{Value: maxFileParts}},
 		// S2: Official interactive dice/game animations (empty when allow_dice_games=false)
 		{Key: "emojies_send_dice", Value: &tg.JSONArray{Value: diceEmojis}},
-		// S4: Free Enterprise Premium Unlocked Quotas (no paid subscription required)
-		{Key: "dialogs_pinned_limit_default", Value: &tg.JSONNumber{Value: 10}},
-		{Key: "dialogs_pinned_limit_premium", Value: &tg.JSONNumber{Value: 10}},
+		// S4 + Round 28 Decision #5: Free Enterprise Premium Unlocked Quotas (no paid subscription required)
+		{Key: "dialogs_pinned_limit_default", Value: &tg.JSONNumber{Value: 20}},
+		{Key: "dialogs_pinned_limit_premium", Value: &tg.JSONNumber{Value: 20}},
+		{Key: "dialogs_folder_pinned_limit_default", Value: &tg.JSONNumber{Value: 20}},
+		{Key: "dialogs_folder_pinned_limit_premium", Value: &tg.JSONNumber{Value: 20}},
 		{Key: "dialog_filters_limit_default", Value: &tg.JSONNumber{Value: 20}},
 		{Key: "dialog_filters_limit_premium", Value: &tg.JSONNumber{Value: 20}},
 		{Key: "dialog_filters_chats_limit_default", Value: &tg.JSONNumber{Value: 200}},
 		{Key: "dialog_filters_chats_limit_premium", Value: &tg.JSONNumber{Value: 200}},
+		{Key: "pm_read_date_expire_period", Value: &tg.JSONNumber{Value: 604800}},
 		{Key: "caption_length_limit_default", Value: &tg.JSONNumber{Value: api.MaxMediaCaptionRunes}},
 		{Key: "caption_length_limit_premium", Value: &tg.JSONNumber{Value: api.MaxMediaCaptionRunes}},
 		{Key: "message_length_limit_default", Value: &tg.JSONNumber{Value: api.MaxMessageTextRunes}},

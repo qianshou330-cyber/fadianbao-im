@@ -10,7 +10,7 @@ import (
 
 const (
 	// Version identifies the fadianbao-sfu sidecar protocol and build version.
-	Version = "4.6.18"
+	Version = "4.6.19"
 
 	// DefaultMaxVoicePerRoom is the locked default voice/total participant cap per room.
 	DefaultMaxVoicePerRoom = 30
@@ -502,20 +502,22 @@ type SetPeerMuteResponse struct {
 	Participant ParticipantState `json:"participant"`
 }
 
-// UpdatePeerMediaRequest updates active video publishing state for an existing peer (enforcing maxVideo quota).
+// UpdatePeerMediaRequest updates active video/presentation publishing state for an existing peer (enforcing maxVideo quota).
 type UpdatePeerMediaRequest struct {
 	PeerID               string `json:"peer_id"`
 	HasVideo             *bool  `json:"has_video,omitempty"`
+	HasPresentation      *bool  `json:"has_presentation,omitempty"`
 	DisallowVideo        *bool  `json:"disallow_video,omitempty"`
 	DisallowPresentation *bool  `json:"disallow_presentation,omitempty"`
 }
 
 // UpdatePeerMediaResponse returns the updated participant state after media toggle.
 type UpdatePeerMediaResponse struct {
-	RoomID      string           `json:"room_id"`
-	PeerID      string           `json:"peer_id"`
-	HasVideo    bool             `json:"has_video"`
-	Participant ParticipantState `json:"participant"`
+	RoomID          string           `json:"room_id"`
+	PeerID          string           `json:"peer_id"`
+	HasVideo        bool             `json:"has_video"`
+	HasPresentation bool             `json:"has_presentation,omitempty"`
+	Participant     ParticipantState `json:"participant"`
 }
 
 // JoinPresentationRequest starts (action="join", default) or stops (action="leave") screen-share presentation.

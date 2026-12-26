@@ -561,6 +561,10 @@ type Store interface {
 	UpdateScheduledMessage(ctx context.Context, id, senderUID, newPayloadJSON string, newSendAt *time.Time) (*models.ScheduledMessage, error)
 
 	GetReactionsForMessages(ctx context.Context, messageIDs []string) (map[string]map[string][]string, error)
+
+	// v4.6.19 (Round 28): Atomic single scheduled message claim & anonymous download protection check.
+	ClaimScheduledMessageByID(ctx context.Context, ownerUID, schedID string) (*models.ScheduledMessage, error)
+	IsMediaFileProtectedAny(ctx context.Context, fileID string) (bool, error)
 }
 
 func DefaultSettings() models.SystemSettings {

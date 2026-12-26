@@ -20,7 +20,8 @@ import type {
 } from './types';
 
 import { IS_SCREEN_LOCKED_CACHE_KEY } from '../../config';
-import { getGlobal } from '../../global';
+import { getActions, getGlobal } from '../../global';
+import { getCurrentTabId } from '../../util/establishMultitabRole';
 import { clearAllMediaCaches, seedMemoryBlob } from '../../util/mediaLoader';
 import { updateSessionStorage } from '../../util/multiaccount';
 import {
@@ -81,6 +82,8 @@ import {
   mapGoUserToPrivateChat,
   mapServerPhoneCallToApiPhoneCall,
   markKnownContact,
+  parseGoReactionKey,
+  serializeApiReactionToGoKey,
   serverEntitiesToApiEntities,
   setKnownCloseFriends,
   setOnWebPageMapped,
@@ -406,6 +409,45 @@ class FdbClient {
   public messagesByChatTgId = new Map<string, Map<number, ApiMessage>>();
   public rawMessagesByGoId = new Map<string, GoAuditMessage>();
   public typingTimers = new Map<string, number>();
+
+  private static readonly LOCAL_DRAFT_ECHO_TTL_MS = 5000;
+  private static readonly MAX_LOCAL_DRAFT_WRITES_PER_CHAT = 16;
+  private recentLocalDraftWrites = new Map<string, Array<{ fingerprint: string; ts: number }>>();
+
+  private buildDraftFingerprint(text: string, replyToMsgId?: string): string {
+    return `${text || ''}\0${String(replyToMsgId || '').trim()}`;
+  }
+
+  public recordLocalDraftWrite(tgChatId: string, text: string, replyToMsgId?: string) {
+    if (!tgChatId) return;
+    const now = Date.now();
+    const cutoff = now - FdbClient.LOCAL_DRAFT_ECHO_TTL_MS;
+    const list = (this.recentLocalDraftWrites.get(tgChatId) || []).filter((e) => e.ts >= cutoff);
+    list.push({ fingerprint: this.buildDraftFingerprint(text, replyToMsgId), ts: now });
+    if (list.length > FdbClient.MAX_LOCAL_DRAFT_WRITES_PER_CHAT) {
+      list.splice(0, list.length - FdbClient.MAX_LOCAL_DRAFT_WRITES_PER_CHAT);
+    }
+    this.recentLocalDraftWrites.set(tgChatId, list);
+  }
+
+  private consumeLocalDraftEcho(tgChatId: string, text: string, replyToMsgId?: string): boolean {
+    const entries = this.recentLocalDraftWrites.get(tgChatId);
+    if (!entries?.length) return false;
+    const now = Date.now();
+    const cutoff = now - FdbClient.LOCAL_DRAFT_ECHO_TTL_MS;
+    const active = entries.filter((e) => e.ts >= cutoff);
+    const fp = this.buildDraftFingerprint(text, replyToMsgId);
+    const matchIdx = active.findIndex((e) => e.fingerprint === fp);
+    if (matchIdx === -1) {
+      if (active.length) this.recentLocalDraftWrites.set(tgChatId, active);
+      else this.recentLocalDraftWrites.delete(tgChatId);
+      return false;
+    }
+    active.splice(matchIdx, 1);
+    if (active.length) this.recentLocalDraftWrites.set(tgChatId, active);
+    else this.recentLocalDraftWrites.delete(tgChatId);
+    return true;
+  }
 
   constructor() {
     this.restoreFromStorage();
@@ -887,6 +929,7 @@ class FdbClient {
     this.messagesByChatTgId.clear();
     this.rawMessagesByGoId.clear();
     this.pendingClientMsgs.clear();
+    this.recentLocalDraftWrites.clear();
     clearKnownContacts();
     clearKnownCloseFriends();
     clearKnownStoriesHiddenUids();
@@ -3389,11 +3432,17 @@ class FdbClient {
 
       case 'config.updated': {
         if (evt.payload) {
+          const prevAllowMiniApps = fdbFeatureFlags.isAllowed('allow_mini_apps');
           if (evt.payload.anti_recall_policy) {
             this.antiRecallPolicy = String(evt.payload.anti_recall_policy);
           }
           fdbFeatureFlags.applyServerSettings(evt.payload);
           const globalProtect = fdbFeatureFlags.isAllowed('global_protect_content');
+          const allowViewGroupMembers = fdbFeatureFlags.isAllowed('allow_view_group_members');
+          const allowGroupCall = fdbFeatureFlags.isAllowed('allow_group_call');
+          const allowVideoCall = fdbFeatureFlags.isAllowed('allow_video_call');
+          const allowScreenShare = fdbFeatureFlags.isAllowed('allow_screen_share');
+          const allowMiniApps = fdbFeatureFlags.isAllowed('allow_mini_apps');
           this.groupsById.forEach((g) => {
             const tgId = goGroupIdToTgId(g.group_id);
             this.enqueueEmit({
@@ -3401,6 +3450,35 @@ class FdbClient {
               id: tgId,
               chat: { isProtected: Boolean(g.protect_content || globalProtect) },
             });
+            const myRole = String(g.my_role || '').trim().toLowerCase();
+            const isGroupAdmin = Boolean(
+              myRole === 'owner'
+              || myRole === 'admin'
+              || (this.currentUser?.uid && g.owner_uid === this.currentUser.uid)
+              || this.currentUser?.role === 'admin'
+              || this.currentUser?.role === 'super_admin',
+            );
+            if (!allowViewGroupMembers) {
+              this.enqueueEmit({
+                '@type': 'updateChatFullInfo',
+                id: tgId,
+                fullInfo: {
+                  members: undefined,
+                  adminMembersById: undefined,
+                  canViewMembers: false,
+                  areParticipantsHidden: true,
+                },
+              });
+            } else {
+              this.enqueueEmit({
+                '@type': 'updateChatFullInfo',
+                id: tgId,
+                fullInfo: {
+                  canViewMembers: !g.participants_hidden || isGroupAdmin,
+                  areParticipantsHidden: g.participants_hidden || undefined,
+                },
+              });
+            }
           });
           this.usersByUid.forEach((u) => {
             const tgId = goUserIdToTgId(u.uid, u.fdb_id);
@@ -3414,6 +3492,71 @@ class FdbClient {
               },
             });
           });
+
+          const meshCallId = groupCallMesh.getActiveCallId();
+          const reduxCallId = (() => {
+            try {
+              return getGlobal()?.groupCalls?.activeGroupCallId || '';
+            } catch {
+              return '';
+            }
+          })();
+          const activeCallId = meshCallId || reduxCallId;
+          if (!allowGroupCall && activeCallId) {
+            groupCallMesh.leave();
+            let dispatchedLeave = false;
+            try {
+              const actions = getActions();
+              if ('leaveGroupCall' in actions && reduxCallId) {
+                actions.leaveGroupCall({ isFromLibrary: true, tabId: getCurrentTabId() });
+                dispatchedLeave = true;
+              }
+            } catch {
+              // ignore when global/actions uninitialized in tests
+            }
+            if (!dispatchedLeave) {
+              void this.apiFetch(`/api/v1/calls/group/${encodeURIComponent(activeCallId)}/leave`, {
+                method: 'POST',
+              }).catch(() => undefined);
+            }
+          } else if (activeCallId) {
+            if (!allowVideoCall && groupCallMesh.isStreamEnabled('video')) {
+              void groupCallMesh.toggleStream('video', false);
+              let syncedVideo = false;
+              try {
+                const actions = getActions();
+                if ('toggleGroupCallVideo' in actions && reduxCallId) {
+                  actions.toggleGroupCallVideo({ value: false });
+                  syncedVideo = true;
+                }
+              } catch {
+                // ignore
+              }
+              if (!syncedVideo && this.currentUser?.uid) {
+                void this.apiFetch(
+                  `/api/v1/calls/group/${encodeURIComponent(activeCallId)}/participants/${encodeURIComponent(this.currentUser.uid)}`,
+                  {
+                    method: 'PATCH',
+                    body: JSON.stringify({ is_video_on: false }),
+                  },
+                ).catch(() => undefined);
+              }
+            }
+            if (!allowScreenShare && groupCallMesh.isStreamEnabled('presentation')) {
+              groupCallMesh.stopScreenShare(true);
+              this.enqueueEmit({ '@type': 'updateGroupCallLeavePresentation' });
+            }
+          }
+          if (!allowVideoCall && webrtcCallManager.getState()?.isVideo && !webrtcCallManager.getState()?.isCameraOff) {
+            webrtcCallManager.disableCamera();
+          }
+          if (!allowScreenShare && webrtcCallManager.getState()?.isScreenSharing) {
+            void webrtcCallManager.stopScreenShare();
+          }
+          if (allowMiniApps !== prevAllowMiniApps) {
+            this.enqueueEmit({ '@type': 'updateAttachMenuBots' });
+          }
+
           this.enqueueEmit({ '@type': 'updateConfig' });
         }
         this.scheduleMeRefresh();
@@ -3720,9 +3863,16 @@ class FdbClient {
 
       case 'draft.updated': {
         if (!fdbFeatureFlags.isAllowed('allow_cloud_drafts')) break;
+        const originSessionId = String(evt.payload?.origin_session_id || '').trim();
+        if (originSessionId && this.sessionId && originSessionId === this.sessionId) {
+          break;
+        }
         const { tgChatId } = this.resolveTgChatIdFromEvent(evt);
         const text = String(evt.payload?.text || '');
         const draftReplyRaw = String(evt.payload?.reply_to_msg_id || '').trim();
+        if (this.consumeLocalDraftEcho(tgChatId, text, draftReplyRaw)) {
+          break;
+        }
         let replyInfo: { type: 'message'; replyToMsgId: number } | undefined;
         if (draftReplyRaw) {
           const numericReply = Number(draftReplyRaw);
@@ -4120,6 +4270,108 @@ class FdbClient {
         break;
       }
 
+      case 'message.contents_read': {
+        const payload = evt.payload || {};
+        const channelId = String(payload.channel_id || evt.channel_id || '').trim();
+        const channelType = Number(payload.channel_type ?? evt.channel_type ?? (channelId.startsWith('g_') ? 2 : 1));
+        const readerUid = String(payload.reader_uid || evt.from_uid || '').trim();
+        const normalizedEvt: GoWSEvent = {
+          ...evt,
+          channel_id: channelId || evt.channel_id,
+          channel_type: channelType,
+          from_uid: readerUid || evt.from_uid,
+        };
+        const rawIds: string[] = Array.isArray(payload.message_ids)
+          ? payload.message_ids.map((v: unknown) => String(v || '').trim()).filter(Boolean)
+          : (payload.message_id ? [String(payload.message_id).trim()].filter(Boolean) : []);
+        const rawTgIds: number[] = Array.isArray(payload.tg_msg_ids)
+          ? payload.tg_msg_ids.map((v: unknown) => Number(v)).filter((n: number) => Number.isSafeInteger(n) && n > 0)
+          : (payload.tg_msg_id && Number.isSafeInteger(Number(payload.tg_msg_id)) && Number(payload.tg_msg_id) > 0
+            ? [Number(payload.tg_msg_id)]
+            : []);
+
+        let { tgChatId } = this.resolveTgChatIdFromEvent(normalizedEvt);
+        if (channelType === 1 && rawIds.length > 0) {
+          const hasInResolved = (() => {
+            const m = this.messagesByChatTgId.get(tgChatId);
+            if (!m) return false;
+            for (const mid of m.keys()) {
+              const goId = tgMsgNumToGoId(tgChatId, mid);
+              if (goId && rawIds.includes(goId)) return true;
+            }
+            return false;
+          })();
+          if (!hasInResolved) {
+            for (const [candidateChatId, msgMap] of this.messagesByChatTgId.entries()) {
+              let found = false;
+              for (const mid of msgMap.keys()) {
+                const goId = tgMsgNumToGoId(candidateChatId, mid);
+                if (goId && rawIds.includes(goId)) {
+                  tgChatId = candidateChatId;
+                  found = true;
+                  break;
+                }
+              }
+              if (found) break;
+            }
+          }
+        }
+
+        const ids: number[] = [];
+        const addUniqueId = (num: number) => {
+          if (Number.isSafeInteger(num) && num > 0 && !ids.includes(num)) {
+            ids.push(num);
+          }
+        };
+        rawIds.forEach((goId, idx) => {
+          const srvId = Number(rawTgIds[idx] || 0);
+          const num = goMsgIdToTgNum(tgChatId, goId, undefined, srvId > 0 ? srvId : undefined);
+          addUniqueId(num);
+        });
+        if (rawIds.length === 0 && rawTgIds.length > 0) {
+          rawTgIds.forEach((id) => addUniqueId(id));
+        }
+
+        if (ids.length && tgChatId) {
+          const cachedMap = this.messagesByChatTgId.get(tgChatId);
+          if (cachedMap) {
+            for (const mid of ids) {
+              const cached = cachedMap.get(mid);
+              if (cached) {
+                let nextContent = cached.content;
+                if (cached.content?.ttlSeconds) {
+                  if (cached.content.voice) {
+                    nextContent = { action: { mediaType: 'action', type: 'expired', isVoice: true } };
+                  } else if (cached.content.video?.isRound) {
+                    nextContent = { action: { mediaType: 'action', type: 'expired', isRoundVideo: true } };
+                  } else if (cached.content.photo) {
+                    nextContent = { action: { mediaType: 'action', type: 'expired', isPhoto: true } };
+                  } else if (cached.content.video) {
+                    nextContent = { action: { mediaType: 'action', type: 'expired', isVideo: true } };
+                  }
+                }
+                cachedMap.set(mid, {
+                  ...cached,
+                  content: nextContent,
+                  hasUnreadMention: false,
+                  isMediaUnread: false,
+                });
+              }
+            }
+          }
+          this.emit({
+            '@type': 'updateChannelMessages',
+            channelId: tgChatId,
+            ids,
+            messageUpdate: {
+              hasUnreadMention: false,
+              isMediaUnread: false,
+            },
+          });
+        }
+        break;
+      }
+
       case 'topic.updated':
       case 'topic.deleted': {
         const rawTopic = (evt.payload?.topic || evt.payload) as (Partial<GoForumTopic> & {
@@ -4275,7 +4527,12 @@ class FdbClient {
 
       case 'group_call.signal': {
         if (evt.payload) {
-          void groupCallMesh.handleSignal(evt.payload);
+          const evtCallId = (evt as any).call_id;
+          const signalMsg = {
+            ...evt.payload,
+            ...(evt.payload.call_id ? {} : (evtCallId ? { call_id: evtCallId } : {})),
+          };
+          void groupCallMesh.handleSignal(signalMsg);
         }
         break;
       }
@@ -4465,22 +4722,25 @@ class FdbClient {
       if (payload.reactions && typeof payload.reactions === 'object' && !Array.isArray(payload.reactions)) {
         this.applyReactionsMap(tgChatId, tgMsgId, payload.reactions as Record<string, string[]>);
       } else if (payload.emoji) {
-        const emoji = String(payload.emoji);
+        const parsedReaction = parseGoReactionKey(String(payload.emoji));
+        const targetKey = serializeApiReactionToGoKey(parsedReaction);
+        if (!parsedReaction || !targetKey) return;
         const count = Number(payload.count ?? 1);
         const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
         const baseReactions = existing?.reactions
           ?? getGlobal()?.messages?.byChatId?.[tgChatId]?.byId?.[tgMsgId]?.reactions;
         const prevResults = baseReactions?.results ? [...baseReactions.results] : [];
         const prevRecent = baseReactions?.recentReactions ? [...baseReactions.recentReactions] : [];
-        const isSelfActor = Boolean(evt.from_uid && evt.from_uid === this.currentUser?.uid);
+        const actorUid = String(
+          evt.from_uid || payload.uid || payload.user_uid || payload.operator_uid || payload.actor_uid || '',
+        ).trim();
+        const isSelfActor = Boolean(actorUid && actorUid === this.currentUser?.uid);
         const isRemoval = payload.removed === true || payload.action === 'remove' || payload.toggled === false;
-        const idx = prevResults.findIndex((r) => (
-          r.reaction.type === 'emoji' && r.reaction.emoticon === emoji
-        ));
+        const idx = prevResults.findIndex((r) => serializeApiReactionToGoKey(r.reaction) === targetKey);
         if (count > 0) {
           const prevChosenOrder = idx >= 0 ? prevResults[idx].chosenOrder : undefined;
           const nextEntry = {
-            reaction: { type: 'emoji' as const, emoticon: emoji },
+            reaction: parsedReaction,
             count,
             chosenOrder: isSelfActor
               ? (isRemoval ? undefined : (prevChosenOrder ?? 0))
@@ -4494,16 +4754,16 @@ class FdbClient {
         } else if (idx >= 0) {
           prevResults.splice(idx, 1);
         }
-        const actorTgId = evt.from_uid ? goUserIdToTgId(evt.from_uid) : undefined;
+        const actorTgId = actorUid ? goUserIdToTgId(actorUid) : undefined;
         let nextRecent = prevRecent;
         if (actorTgId) {
           nextRecent = prevRecent.filter((rr) => !(
-            rr.peerId === actorTgId && rr.reaction.type === 'emoji' && rr.reaction.emoticon === emoji
+            rr.peerId === actorTgId && serializeApiReactionToGoKey(rr.reaction) === targetKey
           ));
           if (count > 0 && !isRemoval) {
             nextRecent.unshift({
               peerId: actorTgId,
-              reaction: { type: 'emoji' as const, emoticon: emoji },
+              reaction: parsedReaction,
               isOwn: isSelfActor || undefined,
               addedDate: Math.floor(Date.now() / 1000),
             });
@@ -4532,8 +4792,8 @@ class FdbClient {
           if (Array.isArray(res.reactions)) {
             const grouped: Record<string, string[]> = {};
             for (const r of res.reactions) {
-              const em = String(r?.emoji || '');
-              const uid = String(r?.user_uid || '');
+              const em = String(r?.emoji || '').trim();
+              const uid = String(r?.uid || r?.user_uid || '').trim();
               if (!em || !uid) continue;
               if (!grouped[em]) grouped[em] = [];
               if (!grouped[em].includes(uid)) grouped[em].push(uid);

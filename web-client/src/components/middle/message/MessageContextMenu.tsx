@@ -22,6 +22,7 @@ import type {
 } from '../../../types';
 import type { ClipboardTextFormat, MessageCopyRequest } from '../../../types/messageCopy';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import {
   getUserFullName,
   groupStatefulContent,
@@ -279,10 +280,13 @@ const MessageContextMenu = ({
   const scrollableRef = useRef<HTMLDivElement>();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowReactions = fdbFlags.isAllowed('allow_reactions');
+  const effectiveCanShowReactionsCount = Boolean(allowReactions && canShowReactionsCount);
   const isExtendedMenu = useIsKeyPressed(EXTENDED_MENU_KEY);
   const noReactions = !isPrivate && !enabledReactions;
-  const areReactionsPossible = message.areReactionsPossible;
-  const withReactions = (canShowReactionList && !noReactions) || areReactionsPossible;
+  const areReactionsPossible = allowReactions && message.areReactionsPossible;
+  const withReactions = allowReactions && ((canShowReactionList && !noReactions) || areReactionsPossible);
   const isEdited = ('isEdited' in message) && message.isEdited;
   const seenByDates = message.seenByDates;
   const isPremiumGift = message.content.action?.type === 'giftPremium';
@@ -669,17 +673,17 @@ const MessageContextMenu = ({
             )}
           </>
         )}
-        {(canShowSeenBy || canShowReactionsCount) && (
+        {(canShowSeenBy || effectiveCanShowReactionsCount) && (
           <>
             <MenuSeparator size={hasCustomEmoji ? 'thin' : 'thick'} />
             <MenuItem
-              icon={canShowReactionsCount ? 'heart-outline' : 'group'}
-              onClick={canShowReactionsCount ? onShowReactors : onShowSeenBy}
-              disabled={!canShowReactionsCount && !seenByDatesCount}
+              icon={effectiveCanShowReactionsCount ? 'heart-outline' : 'group'}
+              onClick={effectiveCanShowReactionsCount ? onShowReactors : onShowSeenBy}
+              disabled={!effectiveCanShowReactionsCount && !seenByDatesCount}
             >
               <span className="MessageContextMenu--seen-by-label-wrapper">
                 <span className="MessageContextMenu--seen-by-label" dir={lang.isRtl ? 'rtl' : undefined}>
-                  {canShowReactionsCount && message.reactors?.count ? (
+                  {effectiveCanShowReactionsCount && message.reactors?.count ? (
                     canShowSeenBy && seenByDatesCount
                       ? lang(
                         'ChatOutgoingContextMixedReactionCount',

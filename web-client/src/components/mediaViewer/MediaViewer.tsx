@@ -26,6 +26,7 @@ import {
   getMessagePaidMedia,
   getSharedMediaKey,
   getSharedMediaKeys,
+  hasMessageTtl,
   isChatAdmin,
   isRichMediaMessage,
   parseSharedMediaKey,
@@ -151,28 +152,61 @@ const MediaViewer = ({
     loadMoreProfilePhotos,
     clickSponsored,
     openUrl,
+    markMessagesRead,
   } = getActions();
 
   const lang = useLang();
   const closeLabel = useKeyboardShortcutHint(lang('Close'), 'closeMediaViewer');
   const dialogRef = useRef<HTMLDialogElement>();
+  const ttlSnapshotRef = useRef<{
+    key: string;
+    message: ApiMessage;
+    item?: MediaViewerItem;
+    viewableMedia?: ViewableMedia;
+  }>();
+  const burnedTtlKeyRef = useRef<string>();
   const isOpen = Boolean(avatarOwner || message || standaloneMedia || pageMedia || sponsoredMessage);
+  const messageTtlKey = chatId && messageId ? `${chatId}:${messageId}` : '';
+
+  if (isOpen && message && !message.isOutgoing && hasMessageTtl(message) && viewableMedia) {
+    ttlSnapshotRef.current = {
+      key: messageTtlKey,
+      message,
+      item: currentItem,
+      viewableMedia,
+    };
+  } else if (!isOpen || (ttlSnapshotRef.current && ttlSnapshotRef.current.key !== messageTtlKey)) {
+    ttlSnapshotRef.current = undefined;
+    burnedTtlKeyRef.current = undefined;
+  }
+
+  const activeTtlSnapshot = isOpen && ttlSnapshotRef.current?.key === messageTtlKey
+    ? ttlSnapshotRef.current
+    : undefined;
+  const effectiveMessage = (message && hasMessageTtl(message))
+    ? message
+    : (activeTtlSnapshot?.message || message);
+  const effectiveCurrentItem = currentItem && viewableMedia
+    ? currentItem
+    : (activeTtlSnapshot?.item || currentItem);
+  const effectiveViewableMedia = viewableMedia || activeTtlSnapshot?.viewableMedia;
+
   const prevIsOpen = usePreviousDeprecated(isOpen);
   const prevIsHidden = usePreviousDeprecated(isHidden);
   const { isMobile } = useAppLayout();
 
-  const { media, isSingle } = viewableMedia || {};
+  const { media, isSingle } = effectiveViewableMedia || {};
 
   useEffect(() => {
-    if (origin === MediaViewerOrigin.Ephemeral && !currentItem) {
+    if (origin === MediaViewerOrigin.Ephemeral && !effectiveCurrentItem) {
       closeMediaViewer();
     }
-  }, [closeMediaViewer, currentItem, origin]);
+  }, [closeMediaViewer, effectiveCurrentItem, origin]);
 
   /* Animation */
   const animationKeyRef = useRef<number>();
-  const senderId = message?.senderId || avatarOwner?.id || message?.chatId
-    || (currentItem?.type === 'pageBlock' ? currentItem.pageMedia.pageUrl || 'pageBlock' : undefined);
+  const senderId = effectiveMessage?.senderId || avatarOwner?.id || effectiveMessage?.chatId
+    || (effectiveCurrentItem?.type === 'pageBlock' ? effectiveCurrentItem.pageMedia.pageUrl || 'pageBlock' : undefined);
   const prevSenderId = usePreviousDeprecated<string | undefined>(senderId);
   const headerAnimation = withAnimation ? 'slideFade' : 'none';
   const isGhostAnimation = Boolean(withAnimation && !shouldSkipHistoryAnimations);
@@ -180,17 +214,49 @@ const MediaViewer = ({
   /* Controls */
   const [isReportAvatarModalOpen, openReportAvatarModal, closeReportAvatarModal] = useFlag();
 
+  const isOneTimeMedia = Boolean(effectiveMessage && hasMessageTtl(effectiveMessage));
+
   const {
     isVideo,
     isPhoto,
     bestImageData,
     bestData,
+    hasFullMedia,
     dimensions,
     isGif,
     contentType,
   } = useMediaProps({
-    media, isAvatar: Boolean(avatarOwner), origin, delay: isGhostAnimation && ANIMATION_DURATION,
+    media,
+    isAvatar: Boolean(avatarOwner),
+    origin,
+    delay: isGhostAnimation && ANIMATION_DURATION,
+    forceBlobUrl: isOneTimeMedia,
   });
+
+  const triggerTtlBurn = useLastCallback((targetMsg?: ApiMessage) => {
+    if (!targetMsg || targetMsg.isOutgoing || !hasMessageTtl(targetMsg)) return;
+    const key = `${targetMsg.chatId}:${targetMsg.id}`;
+    if (burnedTtlKeyRef.current === key) return;
+    burnedTtlKeyRef.current = key;
+    markMessagesRead({
+      chatId: targetMsg.chatId,
+      messageIds: [targetMsg.id],
+    });
+  });
+
+  useEffect(() => {
+    if (
+      !isOpen
+      || isHidden
+      || !effectiveMessage
+      || effectiveMessage.isOutgoing
+      || !hasMessageTtl(effectiveMessage)
+      || !hasFullMedia
+    ) {
+      return;
+    }
+    triggerTtlBurn(effectiveMessage);
+  }, [isOpen, isHidden, effectiveMessage, hasFullMedia, triggerTtlBurn]);
 
   const canReportAvatar = (() => {
     if (isChatWithSelf) return false;
@@ -248,24 +314,24 @@ const MediaViewer = ({
     };
   }, [forceUpdate]);
 
-  const prevMessage = usePrevious<ApiMessage | undefined>(message);
+  const prevMessage = usePrevious<ApiMessage | undefined>(effectiveMessage);
   const prevOrigin = usePrevious(origin);
-  const prevItem = usePrevious(currentItem);
-  const itemImage = useMemo(() => currentItem && { bestImageData }, [currentItem, bestImageData]);
+  const prevItem = usePrevious(effectiveCurrentItem);
+  const itemImage = useMemo(() => effectiveCurrentItem && { bestImageData }, [effectiveCurrentItem, bestImageData]);
   const prevBestImageData = usePrevious(itemImage)?.bestImageData;
   // A rich message tile uses its block caption instead of the message text
-  const textMessage = currentItem?.type === 'message' && !isRichMediaMessage(currentItem.message)
-    ? currentItem.message : undefined;
+  const textMessage = effectiveCurrentItem?.type === 'message' && !isRichMediaMessage(effectiveCurrentItem.message)
+    ? effectiveCurrentItem.message : undefined;
   const textParts = textMessage
     ? renderMessageText({ message: textMessage, forcePlayback: true, isForMediaViewer: true })
     : undefined;
-  const pageCaption = viewableMedia?.caption;
+  const pageCaption = effectiveViewableMedia?.caption;
   const hasPageCaption = Boolean(pageCaption && (
     hasRichText(pageCaption.text) || hasRichText(pageCaption.credit)
   ));
   const hasFooter = Boolean(textParts || hasPageCaption);
-  const sourceId = currentItem?.type === 'pageBlock'
-    ? currentItem.pageMedia.sourceIds[currentItem.mediaIndex] : undefined;
+  const sourceId = effectiveCurrentItem?.type === 'pageBlock'
+    ? effectiveCurrentItem.pageMedia.sourceIds[effectiveCurrentItem.mediaIndex] : undefined;
   const prevSourceId = usePrevious(sourceId);
   const [
     hasStartedOpeningAnimation,
@@ -315,7 +381,12 @@ const MediaViewer = ({
     shouldLandInMediaEditor,
   ]);
 
-  const handleClose = useLastCallback(() => closeMediaViewer());
+  const handleClose = useLastCallback(() => {
+    if (activeTtlSnapshot?.message) {
+      triggerTtlBurn(activeTtlSnapshot.message);
+    }
+    closeMediaViewer();
+  });
   const handleEsc = useLastCallback((event: KeyboardEvent) => {
     event.preventDefault();
 
@@ -593,13 +664,13 @@ const MediaViewer = ({
         <Transition activeKey={animationKeyRef.current!} name={headerAnimation}>
           <SenderInfo
             key={media?.id}
-            item={currentItem}
+            item={effectiveCurrentItem}
           />
         </Transition>
         <MediaViewerActions
           mediaData={bestData}
           isVideo={isVideo}
-          item={currentItem}
+          item={effectiveCurrentItem}
           canUpdateMedia={canUpdateMedia}
           canReportAvatar={canReportAvatar}
           onBeforeDelete={handleBeforeDelete}
@@ -615,7 +686,7 @@ const MediaViewer = ({
         />
       </div>
       <MediaViewerSlides
-        item={currentItem}
+        item={effectiveCurrentItem}
         loadMoreItemsIfNeeded={loadMoreItemsIfNeeded}
         isLoadingMoreMedia={isLoadingMoreMedia}
         isSynced={isSynced}

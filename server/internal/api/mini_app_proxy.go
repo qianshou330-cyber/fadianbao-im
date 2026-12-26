@@ -438,11 +438,6 @@ func (s *Server) handleMiniAppProxy(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "mini app not found")
 		return
 	}
-	optClaims, _, _ := s.parseMiniAppRequestClaimsForApp(r, id)
-	if !s.checkFeature(r.Context(), optClaims, "allow_mini_apps") {
-		writeErr(w, http.StatusForbidden, "管理员已关闭小程序功能")
-		return
-	}
 	s.serveMiniAppProxyByID(w, r, id, "")
 }
 
@@ -483,6 +478,11 @@ func (s *Server) miniAppSandboxURL(relOrAbs string) string {
 }
 
 func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, id int64, upstreamPathOverride string) {
+	optClaims, _, _ := s.parseMiniAppRequestClaimsForApp(r, id)
+	if !s.checkFeature(r.Context(), optClaims, "allow_mini_apps") {
+		writeErr(w, http.StatusForbidden, "管理员已关闭小程序功能")
+		return
+	}
 	app, err := s.store.GetMiniAppByID(r.Context(), id)
 	if err != nil || app == nil || !app.Enabled {
 		writeErr(w, http.StatusNotFound, "mini app not found")

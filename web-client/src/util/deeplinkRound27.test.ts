@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockActions = {
   focusMessage: vi.fn(),
@@ -27,24 +27,35 @@ vi.mock('../global', async (importOriginal) => {
 
 import { goGroupIdToTgId, goUserIdToTgId } from '../api/fadianbao/idMap';
 import { processDeepLink, resolveDeeplinkPeerToChatId } from './deeplink';
-import { isDeepLink, tryParseDeepLink } from './deepLinkParser';
+import { isDeepLink, isTrustedFdbHttpUrl, tryParseDeepLink } from './deepLinkParser';
 import { resolveBrandedInitialHashTarget } from './routing';
 
-describe('Round 27 Internal Deeplinks (#msg/, #addlist/, #call/, /join/, fdb://)', () => {
+describe('Round 27/28 Internal Deeplinks (#msg/, #addlist/, #call/, /join/, /u/.../s/, fdb://)', () => {
+  const sameOrigin = window.location.origin;
+
   beforeEach(() => {
     Object.values(mockActions).forEach((fn) => fn.mockClear());
+    localStorage.setItem('fdb_server_url', 'https://im.example.com');
   });
 
-  it('recognizes all internal hash, custom-origin, branded domain, and fdb:// deeplinks in isDeepLink', () => {
-    expect(isDeepLink('https://web.example.com/#msg/g_team1/42')).toBe(true);
-    expect(isDeepLink('https://web.example.com/#addlist/folder_abc')).toBe(true);
-    expect(isDeepLink('https://web.example.com/#call/call_9988')).toBe(true);
-    expect(isDeepLink('https://web.example.com/#join/invite_xyz')).toBe(true);
-    expect(isDeepLink('https://web.example.com/#joinchat/invite_xyz')).toBe(true);
+  afterEach(() => {
+    localStorage.removeItem('fdb_server_url');
+  });
+
+  it('recognizes all internal hash, trusted custom-origin, branded domain, and fdb:// deeplinks in isDeepLink', () => {
+    expect(isDeepLink(`${sameOrigin}/#msg/g_team1/42`)).toBe(true);
+    expect(isDeepLink(`${sameOrigin}/#addlist/folder_abc`)).toBe(true);
+    expect(isDeepLink(`${sameOrigin}/#call/call_9988`)).toBe(true);
+    expect(isDeepLink(`${sameOrigin}/#join/invite_xyz`)).toBe(true);
+    expect(isDeepLink(`${sameOrigin}/#joinchat/invite_xyz`)).toBe(true);
+    expect(isDeepLink(`${sameOrigin}/#/u/alice/s/42`)).toBe(true);
+    expect(isDeepLink(`${sameOrigin}/u/alice/s/42`)).toBe(true);
     expect(isDeepLink('fdb://msg/g_team1/42')).toBe(true);
     expect(isDeepLink('fdb://addlist/folder_abc')).toBe(true);
     expect(isDeepLink('fdb://call/call_9988')).toBe(true);
+    expect(isDeepLink('fdb://u/alice/s/42')).toBe(true);
     expect(isDeepLink('https://aiwl2027.com/join/invite_xyz')).toBe(true);
+    expect(isDeepLink('https://aiwl2027.com/u/alice/s/42')).toBe(true);
     expect(isDeepLink('https://fdb.im/join/invite_xyz')).toBe(true);
     expect(isDeepLink('https://fadianbao.im/joinchat/invite_xyz')).toBe(true);
     expect(isDeepLink('https://im.example.com/join/inv123')).toBe(true);
@@ -52,12 +63,60 @@ describe('Round 27 Internal Deeplinks (#msg/, #addlist/, #call/, /join/, fdb://)
     expect(isDeepLink('https://im.example.com/msg/g_team1/42')).toBe(true);
     expect(isDeepLink('https://im.example.com/addlist/folder_abc')).toBe(true);
     expect(isDeepLink('https://im.example.com/call/call_9988')).toBe(true);
-    expect(isDeepLink(`${window.location.origin}/join/local_inv`)).toBe(true);
+    expect(isDeepLink(`${sameOrigin}/join/local_inv`)).toBe(true);
   });
 
-  it('captures #msg/, #addlist/, #call/, and #join/ in routing.ts initial hash resolver', () => {
+  it('rejects untrusted external hosts (e.g. zoom.us/join, external /call/, /msg/, /addlist/, /#join/) and zero IDs (WEB-07)', () => {
+    const externalUrls = [
+      'https://zoom.us/join/123456789',
+      'https://meet.example.org/call/room1',
+      'https://external.example.com/msg/g_team1/42',
+      'https://external.example.com/addlist/folder_abc',
+      'https://external.example.com/#join/abc',
+      'https://external.example.com/#msg/g_team1/42',
+      'https://external.example.com/u/alice/s/42',
+    ];
+    for (const url of externalUrls) {
+      expect(isTrustedFdbHttpUrl(url), `isTrustedFdbHttpUrl(${url})`).toBe(false);
+      expect(isDeepLink(url), `isDeepLink(${url})`).toBe(false);
+      expect(processDeepLink(url), `processDeepLink(${url})`).toBe(false);
+    }
+
+    const zeroStoryUrls = [
+      'https://aiwl2027.com/u/alice/s/0',
+      'fdb://u/alice/s/0',
+      `${sameOrigin}/u/alice/s/0`,
+      `${sameOrigin}/#/u/alice/s/0`,
+      'https://aiwl2027.com/u/alice/s/abc',
+      'fdb://u/alice/s/42/extra',
+      'fdb://u/alice/s//42',
+      'fdb://u/alice/s',
+      'fdb://u/alice/s/',
+      'fdb://u/alice/s?foo=1',
+      'fdb://u/alice/s/007',
+      'https://aiwl2027.com/u/alice/s//42',
+      'https://aiwl2027.com/u/alice/s',
+      'https://aiwl2027.com/#/u/alice/s//42',
+      'https://aiwl2027.com/#/u/alice/s',
+    ];
+    for (const url of zeroStoryUrls) {
+      expect(isDeepLink(url), `isDeepLink(${url})`).toBe(false);
+      expect(processDeepLink(url), `processDeepLink(${url})`).toBe(false);
+    }
+    expect(mockActions.openChatByUsername).not.toHaveBeenCalled();
+    expect(mockActions.openStoryViewerByUsername).not.toHaveBeenCalled();
+    expect(mockActions.checkChatInvite).not.toHaveBeenCalled();
+  });
+
+  it('captures #msg/, #u/.../s/, #addlist/, #call/, and #join/ in routing.ts initial hash resolver and rejects 0 IDs', () => {
     expect(resolveBrandedInitialHashTarget('msg/g_team1/42', 'https://app.example.com'))
       .toBe('https://app.example.com/#msg/g_team1/42');
+    expect(resolveBrandedInitialHashTarget('msg/g_team1/0', 'https://app.example.com'))
+      .toBeUndefined();
+    expect(resolveBrandedInitialHashTarget('u/alice/s/42', 'https://app.example.com'))
+      .toBe('https://aiwl2027.com/u/alice/s/42');
+    expect(resolveBrandedInitialHashTarget('u/alice/s/0', 'https://app.example.com'))
+      .toBeUndefined();
     expect(resolveBrandedInitialHashTarget('addlist/folder_abc', 'https://app.example.com'))
       .toBe('https://app.example.com/#addlist/folder_abc');
     expect(resolveBrandedInitialHashTarget('call/call_9988', 'https://app.example.com'))
@@ -74,11 +133,29 @@ describe('Round 27 Internal Deeplinks (#msg/, #addlist/, #call/, /join/, fdb://)
     expect(resolveDeeplinkPeerToChatId('-100123456')).toBe('-100123456');
   });
 
-  it('dispatches exact actions for #msg/, #addlist/, #call/, custom-origin /join/, branded domains, and fdb:// variants', () => {
-    expect(processDeepLink('https://app.example.com/#msg/g_team1/42')).toBe(true);
+  it('dispatches exact actions for #msg/, #u/.../s/, #addlist/, #call/, trusted custom-origin /join/, branded domains, and fdb:// variants', () => {
+    expect(processDeepLink(`${sameOrigin}/#msg/g_team1/42`)).toBe(true);
     expect(mockActions.focusMessage).toHaveBeenCalledWith({
       chatId: goGroupIdToTgId('g_team1'),
       messageId: 42,
+    });
+
+    expect(processDeepLink(`${sameOrigin}/#/u/alice/s/42`)).toBe(true);
+    expect(mockActions.openStoryViewerByUsername).toHaveBeenCalledWith({
+      username: 'alice',
+      storyId: 42,
+    });
+
+    expect(processDeepLink(`${sameOrigin}/u/bob/s/99`)).toBe(true);
+    expect(mockActions.openStoryViewerByUsername).toHaveBeenCalledWith({
+      username: 'bob',
+      storyId: 99,
+    });
+
+    expect(processDeepLink('https://aiwl2027.com/u/carol/s/7')).toBe(true);
+    expect(mockActions.openStoryViewerByUsername).toHaveBeenCalledWith({
+      username: 'carol',
+      storyId: 7,
     });
 
     expect(processDeepLink('fdb://msg/u_alice/15')).toBe(true);
@@ -93,7 +170,7 @@ describe('Round 27 Internal Deeplinks (#msg/, #addlist/, #call/, /join/, fdb://)
       messageId: 77,
     });
 
-    expect(processDeepLink('https://app.example.com/#addlist/shared_slug_1')).toBe(true);
+    expect(processDeepLink(`${sameOrigin}/#addlist/shared_slug_1`)).toBe(true);
     expect(mockActions.checkChatlistInvite).toHaveBeenCalledWith({ slug: 'shared_slug_1' });
 
     expect(processDeepLink('fdb://addlist/shared_slug_2')).toBe(true);
@@ -102,7 +179,7 @@ describe('Round 27 Internal Deeplinks (#msg/, #addlist/, #call/, /join/, fdb://)
     expect(processDeepLink('https://im.example.com/addlist/shared_slug_3')).toBe(true);
     expect(mockActions.checkChatlistInvite).toHaveBeenCalledWith({ slug: 'shared_slug_3' });
 
-    expect(processDeepLink('https://app.example.com/#call/gc_7788')).toBe(true);
+    expect(processDeepLink(`${sameOrigin}/#call/gc_7788`)).toBe(true);
     expect(mockActions.requestMasterAndJoinGroupCall).toHaveBeenCalledWith({
       id: 'gc_7788',
       accessHash: '0',
@@ -132,7 +209,7 @@ describe('Round 27 Internal Deeplinks (#msg/, #addlist/, #call/, /join/, fdb://)
     expect(processDeepLink('https://im.example.com/join/inv123')).toBe(true);
     expect(mockActions.checkChatInvite).toHaveBeenCalledWith({ hash: 'inv123' });
 
-    expect(processDeepLink('https://app.example.com/#join/group_inv_2')).toBe(true);
+    expect(processDeepLink(`${sameOrigin}/#join/group_inv_2`)).toBe(true);
     expect(mockActions.checkChatInvite).toHaveBeenCalledWith({ hash: 'group_inv_2' });
   });
 
@@ -172,6 +249,9 @@ describe('Round 27 Internal Deeplinks (#msg/, #addlist/, #call/, /join/, fdb://)
       'fdb://msg/g_abc123/42bad',
       'fdb://msg/g_abc123/notanumber',
       'fdb://msg/g_abc123/0',
+      'fdb://msg/g_abc123/007',
+      'fdb://msg/g_1/007',
+      'fdb://msg/g_abc123//42',
       'fdb://msg/g_abc123/42/extra',
     ];
     for (const badUrl of invalidMsgUrls) {
@@ -205,6 +285,9 @@ describe('Round 27 Internal Deeplinks (#msg/, #addlist/, #call/, /join/, fdb://)
       'https://im.example.com/#msg/g_1/42',
       'https://im.example.com/#addlist/%E4%B8%AD%E6%96%87',
       'fdb://addlist?slug=query_folder',
+      'fdb://u/alice/s/42',
+      'fdb://u/alice/s/42/',
+      'fdb://u/alice/s/42?foo=1',
     ];
     for (const goodUrl of validEdgeUrls) {
       expect(isDeepLink(goodUrl), `isDeepLink(${goodUrl})`).toBe(true);

@@ -70,8 +70,8 @@ func TestRound26_AppConfig59FlagsAndDirectUploadAndDefaults(t *testing.T) {
 	})
 
 	kv := appConfigKV(t, gw, sMem)
-	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.18" {
-		t.Fatalf("expected fdb_version=4.6.18, got %#v", kv["fdb_version"])
+	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.19" {
+		t.Fatalf("expected fdb_version=4.6.19, got %#v", kv["fdb_version"])
 	}
 	if v, ok := kv["fdb_allow_voice_transcription"].(*tg.JSONBool); !ok || v.Value {
 		t.Fatalf("expected default fdb_allow_voice_transcription=false, got %#v", kv["fdb_allow_voice_transcription"])

@@ -101,14 +101,18 @@ type peer struct {
 	joinedAt time.Time
 
 	// Hot-path atomics avoid lock contention in RTP forwarding loops.
-	muted                atomic.Bool
-	disallowVideo        atomic.Bool
-	disallowPresentation atomic.Bool
-	speaking             atomic.Bool
-	audioLevel           atomic.Uint32
-	audioPackets         atomic.Uint64
-	videoPackets         atomic.Uint64
-	lastActiveUnix       atomic.Int64
+	muted                 atomic.Bool
+	disallowVideo         atomic.Bool
+	disallowPresentation  atomic.Bool
+	hasVideoActive        atomic.Bool
+	hasPresentationActive atomic.Bool
+	videoStopped          atomic.Bool
+	presentationStopped   atomic.Bool
+	speaking              atomic.Bool
+	audioLevel            atomic.Uint32
+	audioPackets          atomic.Uint64
+	videoPackets          atomic.Uint64
+	lastActiveUnix        atomic.Int64
 
 	mu                     sync.Mutex
 	pc                     *webrtc.PeerConnection
@@ -138,6 +142,18 @@ type peer struct {
 	standbyVideo []*subSlot
 	published    map[string]*publishedTrack
 	subs         map[string]*subSlot // pubTrack.key -> subSlot
+}
+
+// setHasVideoLocked updates hasVideo and its lock-free atomic mirror (caller MUST hold p.mu).
+func (p *peer) setHasVideoLocked(v bool) {
+	p.hasVideo = v
+	p.hasVideoActive.Store(v)
+}
+
+// setHasPresentationLocked updates hasPresentation and its lock-free atomic mirror (caller MUST hold p.mu).
+func (p *peer) setHasPresentationLocked(v bool) {
+	p.hasPresentation = v
+	p.hasPresentationActive.Store(v)
 }
 
 const videoOrientationExtURI = "urn:3gpp:video-orientation"
@@ -919,6 +935,7 @@ func (e *Engine) runMaintenancePass(now time.Time, sendPLI bool) {
 	type expiredPeer struct {
 		r      *room
 		peerID string
+		peer   *peer
 	}
 	var toEvict []expiredPeer
 	var pliTargets []*publishedTrack
@@ -945,7 +962,7 @@ func (e *Engine) runMaintenancePass(now time.Time, sendPLI bool) {
 
 			p.mu.Lock()
 			if !p.closed && !p.disconnectedSince.IsZero() && now.Sub(p.disconnectedSince) >= e.cfg.DisconnectGrace {
-				toEvict = append(toEvict, expiredPeer{r: r, peerID: p.id})
+				toEvict = append(toEvict, expiredPeer{r: r, peerID: p.id, peer: p})
 			}
 			if sendPLI && !p.closed {
 				for _, pub := range p.published {
@@ -969,7 +986,7 @@ func (e *Engine) runMaintenancePass(now time.Time, sendPLI bool) {
 	}
 
 	for _, ev := range toEvict {
-		if removed, _ := e.removePeerFromRoom(ev.r, ev.peerID, "disconnect_timeout"); removed {
+		if removed, _ := e.removePeerFromRoomIfSame(ev.r, ev.peerID, ev.peer, "disconnect_timeout"); removed {
 			e.cfg.Logger.Printf("sfu: gc evicted disconnected peer=%s room=%s", ev.peerID, ev.r.id)
 		}
 	}
@@ -1070,6 +1087,9 @@ func (e *Engine) closeRoom(r *room) {
 	r.closed = true
 	peersToClose := make([]*peer, 0, len(r.peers))
 	for id, p := range r.peers {
+		p.mu.Lock()
+		p.closed = true
+		p.mu.Unlock()
 		peersToClose = append(peersToClose, p)
 		delete(r.peers, id)
 	}
@@ -1286,12 +1306,20 @@ func (e *Engine) JoinTelegramPeer(ctx context.Context, roomID string, req JoinTe
 
 	tgResp, err := AnswerSDPToTelegramJoinResponse(answerSDP, e.cfg.PublicIP, e.udpPort, e.tcpPort, "v_"+p.id)
 	if err != nil {
-		_, _ = e.LeavePeer(roomID, p.id)
+		if r, lErr := e.lookupRoom(roomID); lErr == nil {
+			_, _ = e.removePeerFromRoomIfSame(r, p.id, p, "join_failed")
+		} else {
+			e.closePeerConnections(p)
+		}
 		return nil, err
 	}
 	rawJSON, err := json.Marshal(tgResp)
 	if err != nil {
-		_, _ = e.LeavePeer(roomID, p.id)
+		if r, lErr := e.lookupRoom(roomID); lErr == nil {
+			_, _ = e.removePeerFromRoomIfSame(r, p.id, p, "join_failed")
+		} else {
+			e.closePeerConnections(p)
+		}
 		return nil, fmt.Errorf("marshal telegram join response: %w", err)
 	}
 
@@ -1463,14 +1491,29 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 	newPeer.muted.Store(params.muted)
 	newPeer.disallowVideo.Store(params.disallowVideo)
 	newPeer.disallowPresentation.Store(params.disallowPresentation)
+	newPeer.hasVideoActive.Store(params.hasVideo)
+	newPeer.hasPresentationActive.Store(params.hasPresentation)
 
 	var oldPeer *peer
+	var oldSendersToRemove []senderRemoval
 	var existingPubs []*publishedTrack
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", nil, RoomState{}, err
+		}
+	}
 
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return "", nil, RoomState{}, wrapSFUError(ErrRoomNotFound, "room %q is closed", roomID)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			r.mu.Unlock()
+			return "", nil, RoomState{}, err
+		}
 	}
 	prev, replacing := r.peers[peerID]
 	if !replacing && len(r.peers) >= r.maxVoice {
@@ -1494,7 +1537,7 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 	}
 	if replacing {
 		oldPeer = prev
-		e.detachPeerLocked(r, oldPeer)
+		oldSendersToRemove = e.detachPeerLocked(r, oldPeer)
 	}
 	// Assign deterministic, room-unique outbound SSRCs (guaranteed distinct from audio SSRC).
 	newPeer.outboundAudioSSRC = r.allocateUniqueSSRCLocked(params.audioSSRC, peerID, peerID, "aud")
@@ -1528,23 +1571,39 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 	r.peers[peerID] = newPeer
 	r.mu.Unlock()
 
+	if len(oldSendersToRemove) > 0 {
+		e.executeSenderRemovals(r.id, oldSendersToRemove)
+	}
 	if oldPeer != nil {
 		e.closePeerConnections(oldPeer)
 	}
 
-	// Roll back reservation if Pion setup/negotiation fails.
+	// Roll back reservation if Pion setup/negotiation fails — only if r.peers[peerID] is still newPeer.
 	negotiated := false
 	defer func() {
 		if !negotiated {
-			_, _ = e.removePeerFromRoom(r, peerID, "join_failed")
+			_, _ = e.removePeerFromRoomIfSame(r, peerID, newPeer, "join_failed")
 		}
 	}()
+
+	waitCtx := ctx
+	if waitCtx == nil {
+		waitCtx = context.Background()
+	}
+	if err := waitCtx.Err(); err != nil {
+		return "", nil, RoomState{}, err
+	}
 
 	pc, err := e.api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return "", nil, RoomState{}, fmt.Errorf("create peer connection: %w", err)
 	}
 	newPeer.mu.Lock()
+	if newPeer.closed {
+		newPeer.mu.Unlock()
+		_ = pc.Close()
+		return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q closed during join", peerID)
+	}
 	newPeer.pc = pc
 	newPeer.mu.Unlock()
 
@@ -1577,7 +1636,13 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 				slot.outboundSSRC = pub.outboundSSRC
 				slot.codecMime = pub.codec.MimeType
 				newPeer.mu.Lock()
-				if pub.addSubscriber(newPeer.id, slot) {
+				if newPeer.closed {
+					newPeer.mu.Unlock()
+					stopAndRemoveSender(pc, slot.sender)
+					return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded during join", peerID)
+				}
+				added := pub.addSubscriber(newPeer.id, slot)
+				if added {
 					newPeer.subs[pub.key] = slot
 					if isTGPeer {
 						newPeer.standbyAudio = append(newPeer.standbyAudio, slot)
@@ -1596,6 +1661,9 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 					}
 				}
 				newPeer.mu.Unlock()
+				if !added && !isTGPeer {
+					stopAndRemoveSender(pc, slot.sender)
+				}
 			} else {
 				overflowPubs = append(overflowPubs, pub)
 			}
@@ -1618,7 +1686,13 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 				slot.outboundSSRC = pub.outboundSSRC
 				slot.codecMime = pub.codec.MimeType
 				newPeer.mu.Lock()
-				if pub.addSubscriber(newPeer.id, slot) {
+				if newPeer.closed {
+					newPeer.mu.Unlock()
+					stopAndRemoveSender(pc, slot.sender)
+					return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded during join", peerID)
+				}
+				added := pub.addSubscriber(newPeer.id, slot)
+				if added {
 					newPeer.subs[pub.key] = slot
 					if isTGPeer {
 						newPeer.standbyVideo = append(newPeer.standbyVideo, slot)
@@ -1638,6 +1712,9 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 					}
 				}
 				newPeer.mu.Unlock()
+				if !added && !isTGPeer {
+					stopAndRemoveSender(pc, slot.sender)
+				}
 			} else {
 				overflowPubs = append(overflowPubs, pub)
 			}
@@ -1664,6 +1741,11 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 			return "", nil, RoomState{}, fmt.Errorf("attach standby audio track: %w", err)
 		}
 		newPeer.mu.Lock()
+		if newPeer.closed {
+			newPeer.mu.Unlock()
+			stopAndRemoveSender(pc, slot.sender)
+			return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded during join", peerID)
+		}
 		newPeer.standbyAudio = append(newPeer.standbyAudio, slot)
 		newPeer.mu.Unlock()
 		attachedAudio++
@@ -1680,12 +1762,21 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 			return "", nil, RoomState{}, fmt.Errorf("attach standby video track: %w", err)
 		}
 		newPeer.mu.Lock()
+		if newPeer.closed {
+			newPeer.mu.Unlock()
+			stopAndRemoveSender(pc, slot.sender)
+			return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded during join", peerID)
+		}
 		newPeer.standbyVideo = append(newPeer.standbyVideo, slot)
 		newPeer.mu.Unlock()
 		attachedVideo++
 	}
 
 	e.wirePeerConnectionHandlers(r, newPeer, pc, false)
+
+	if err := waitCtx.Err(); err != nil {
+		return "", nil, RoomState{}, err
+	}
 
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
@@ -1704,9 +1795,8 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 		return "", nil, RoomState{}, fmt.Errorf("set local answer failed: %w", err)
 	}
 
-	waitCtx := ctx
-	if waitCtx == nil {
-		waitCtx = context.Background()
+	if err := waitCtx.Err(); err != nil {
+		return "", nil, RoomState{}, err
 	}
 	select {
 	case <-gatherComplete:
@@ -1727,6 +1817,16 @@ func (e *Engine) joinPeerWithOffer(ctx context.Context, roomID string, params jo
 		if e.attachPublishedTrackToPeer(r, newPeer, pub) && pub.kind == webrtc.RTPCodecTypeVideo {
 			videoPubsForPLI = append(videoPubsForPLI, pub)
 		}
+	}
+
+	// Verify newPeer is still the active peer in r before committing negotiation & emitting joined.
+	r.mu.RLock()
+	newPeer.mu.Lock()
+	stillActive := !r.closed && !newPeer.closed && r.peers[peerID] == newPeer
+	newPeer.mu.Unlock()
+	r.mu.RUnlock()
+	if !stillActive {
+		return "", nil, RoomState{}, wrapSFUError(ErrPeerNotFound, "peer %q superseded or room closed during join", peerID)
 	}
 
 	negotiated = true
@@ -1814,7 +1914,7 @@ func (e *Engine) upgradeBoundSDPStandbySlots(p *peer, pc *webrtc.PeerConnection)
 		if p.closed || p.pc != pc {
 			abortNewSender = newSlot.sender
 			p.mu.Unlock()
-			_ = pc.RemoveTrack(abortNewSender)
+			stopAndRemoveSender(pc, abortNewSender)
 			continue
 		}
 		it.oldSlot.mu.Lock()
@@ -1831,7 +1931,7 @@ func (e *Engine) upgradeBoundSDPStandbySlots(p *peer, pc *webrtc.PeerConnection)
 		if !stillBound {
 			abortNewSender = newSlot.sender
 			p.mu.Unlock()
-			_ = pc.RemoveTrack(abortNewSender)
+			stopAndRemoveSender(pc, abortNewSender)
 			continue
 		}
 
@@ -1845,18 +1945,14 @@ func (e *Engine) upgradeBoundSDPStandbySlots(p *peer, pc *webrtc.PeerConnection)
 			delete(p.subs, it.pub.key)
 			abortNewSender = newSlot.sender
 			p.mu.Unlock()
-			if oldSender != nil {
-				_ = pc.RemoveTrack(oldSender)
-			}
-			_ = pc.RemoveTrack(abortNewSender)
+			stopAndRemoveSender(pc, oldSender)
+			stopAndRemoveSender(pc, abortNewSender)
 			continue
 		}
 		p.subs[it.pub.key] = newSlot
 		p.mu.Unlock()
 
-		if oldSender != nil {
-			_ = pc.RemoveTrack(oldSender)
-		}
+		stopAndRemoveSender(pc, oldSender)
 		upgraded++
 		if it.pub.kind == webrtc.RTPCodecTypeVideo {
 			videoPubs = append(videoPubs, it.pub)
@@ -1941,15 +2037,25 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 	var oldPresPC *webrtc.PeerConnection
 	var sendersToRemove []senderRemoval
 	cleanupDetached := func() {
-		for _, rem := range sendersToRemove {
-			_ = rem.pc.RemoveTrack(rem.sender)
-		}
+		e.executeSenderRemovals(r.id, sendersToRemove)
 		if oldPresPC != nil {
 			_ = oldPresPC.Close()
 		}
 	}
 
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+
 	r.mu.Lock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			r.mu.Unlock()
+			return nil, err
+		}
+	}
 	var ok bool
 	p, ok = r.peers[peerID]
 	if !ok {
@@ -1967,7 +2073,7 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 	if req.DisallowVideo != nil {
 		p.disallowVideo.Store(*req.DisallowVideo)
 		if *req.DisallowVideo {
-			p.hasVideo = false
+			p.setHasVideoLocked(false)
 			p.videoSSRCs = nil
 			p.videoSSRCGroups = nil
 			p.pendingVideoReserves = 0
@@ -1986,7 +2092,7 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 	if req.DisallowPresentation != nil {
 		p.disallowPresentation.Store(*req.DisallowPresentation)
 		if *req.DisallowPresentation {
-			p.hasPresentation = false
+			p.setHasPresentationLocked(false)
 			p.presentationSSRCs = nil
 			p.presentationSSRCGroups = nil
 			p.pendingPresReserves = 0
@@ -2017,7 +2123,7 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 	outboundAudioSSRC := p.outboundAudioSSRC
 	p.mu.Unlock()
 	if len(detachedPubs) > 0 {
-		sendersToRemove = e.detachPublishedTracksLocked(r, detachedPubs)
+		sendersToRemove = append(sendersToRemove, e.detachPublishedTracksLocked(r, detachedPubs)...)
 	}
 
 	if pc == nil {
@@ -2139,7 +2245,7 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 		}
 		if req.HasVideo != nil {
 			if reservedVideo {
-				p.hasVideo = true
+				p.setHasVideoLocked(true)
 				p.videoSSRCs = nextVideoSSRCs
 				p.videoSSRCGroups = nextVideoGroups
 				p.pendingVideoReserves = 1
@@ -2157,7 +2263,7 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 		}
 		if req.HasPresentation != nil {
 			if reservedPres {
-				p.hasPresentation = true
+				p.setHasPresentationLocked(true)
 				p.presentationSSRCs = nextPresSSRCs
 				p.presentationSSRCGroups = nextPresGroups
 				p.pendingPresReserves = 1
@@ -2183,40 +2289,65 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 		if !hasMediaUpdate || (!reservedVideo && !joinedVideoReserve && !reservedPres && !joinedPresReserve) {
 			return
 		}
+		var rollbackDetached []*publishedTrack
+		var rollbackRemovals []senderRemoval
 		r.mu.Lock()
 		p.mu.Lock()
 		if !p.closed {
 			if (reservedVideo || joinedVideoReserve) && p.videoGen == myVideoGen && p.pendingVideoReserves > 0 {
 				p.pendingVideoReserves--
 				if p.pendingVideoReserves == 0 {
-					p.hasVideo = false
+					p.setHasVideoLocked(false)
 					p.videoSSRCs = p.pendingVideoPrevSSRCs
 					p.videoSSRCGroups = p.pendingVideoPrevGroups
 					p.pendingVideoPrevSSRCs = nil
 					p.pendingVideoPrevGroups = nil
+					for key, pub := range p.published {
+						if pub.kind == webrtc.RTPCodecTypeVideo && !pub.isPresentation {
+							pub.detachedForDisallow.Store(true)
+							rollbackDetached = append(rollbackDetached, pub)
+							delete(p.published, key)
+						}
+					}
 					p.videoGen++
 				}
 			}
 			if (reservedPres || joinedPresReserve) && p.presentationGen == myPresGen && p.pendingPresReserves > 0 {
 				p.pendingPresReserves--
 				if p.pendingPresReserves == 0 {
-					p.hasPresentation = false
+					p.setHasPresentationLocked(false)
 					p.presentationSSRCs = p.pendingPresPrevSSRCs
 					p.presentationSSRCGroups = p.pendingPresPrevGroups
 					p.pendingPresPrevSSRCs = nil
 					p.pendingPresPrevGroups = nil
+					for key, pub := range p.published {
+						if pub.isPresentation {
+							pub.detachedForDisallow.Store(true)
+							rollbackDetached = append(rollbackDetached, pub)
+							delete(p.published, key)
+						}
+					}
 					p.presentationGen++
 				}
 			}
 		}
 		p.mu.Unlock()
+		if len(rollbackDetached) > 0 {
+			rollbackRemovals = e.detachPublishedTracksLocked(r, rollbackDetached)
+		}
 		r.mu.Unlock()
+		if len(rollbackRemovals) > 0 {
+			e.executeSenderRemovals(r.id, rollbackRemovals)
+		}
 	}
 
 	commitMedia := func() {
 		if !hasMediaUpdate {
 			return
 		}
+		var commitDetached []*publishedTrack
+		var commitRemovals []senderRemoval
+		var commitOldPresPC *webrtc.PeerConnection
 		r.mu.Lock()
 		p.mu.Lock()
 		if !p.closed {
@@ -2225,13 +2356,22 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 				p.pendingVideoPrevSSRCs = nil
 				p.pendingVideoPrevGroups = nil
 				commitVideo := nextVideo && !p.disallowVideo.Load()
-				p.hasVideo = commitVideo
+				p.setHasVideoLocked(commitVideo)
 				if commitVideo {
+					p.videoStopped.Store(false)
 					p.videoSSRCs = nextVideoSSRCs
 					p.videoSSRCGroups = nextVideoGroups
 				} else {
+					p.videoStopped.Store(true)
 					p.videoSSRCs = nil
 					p.videoSSRCGroups = nil
+					for key, pub := range p.published {
+						if pub.kind == webrtc.RTPCodecTypeVideo && !pub.isPresentation {
+							pub.detachedForDisallow.Store(true)
+							commitDetached = append(commitDetached, pub)
+							delete(p.published, key)
+						}
+					}
 				}
 				p.videoGen++
 			}
@@ -2240,29 +2380,57 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 				p.pendingPresPrevSSRCs = nil
 				p.pendingPresPrevGroups = nil
 				commitPres := nextPres && !p.disallowPresentation.Load()
-				p.hasPresentation = commitPres
+				p.setHasPresentationLocked(commitPres)
 				if commitPres {
+					p.presentationStopped.Store(false)
 					p.presentationSSRCs = nextPresSSRCs
 					p.presentationSSRCGroups = nextPresGroups
 				} else {
+					p.presentationStopped.Store(true)
 					p.presentationSSRCs = nil
 					p.presentationSSRCGroups = nil
+					if p.presentationPC != nil {
+						commitOldPresPC = p.presentationPC
+						p.presentationPC = nil
+					}
+					for key, pub := range p.published {
+						if pub.isPresentation {
+							pub.detachedForDisallow.Store(true)
+							commitDetached = append(commitDetached, pub)
+							delete(p.published, key)
+						}
+					}
 				}
 				p.presentationGen++
 			}
 		}
 		p.mu.Unlock()
+		if len(commitDetached) > 0 {
+			commitRemovals = e.detachPublishedTracksLocked(r, commitDetached)
+		}
 		r.mu.Unlock()
+		e.executeSenderRemovals(r.id, commitRemovals)
+		if commitOldPresPC != nil {
+			_ = commitOldPresPC.Close()
+		}
 	}
 
 	waitCtx := ctx
 	if waitCtx == nil {
 		waitCtx = context.Background()
 	}
+	if err := waitCtx.Err(); err != nil {
+		rollbackMedia()
+		return nil, err
+	}
 
 	switch reqType {
 	case "request_offer":
 		_, upgradedVideoPubs := e.upgradeBoundSDPStandbySlots(p, pc)
+		if err := waitCtx.Err(); err != nil {
+			rollbackMedia()
+			return nil, err
+		}
 		offer, err := pc.CreateOffer(nil)
 		if err != nil {
 			rollbackMedia()
@@ -2272,6 +2440,10 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 		if err := pc.SetLocalDescription(offer); err != nil {
 			rollbackMedia()
 			return nil, fmt.Errorf("set local renegotiation offer: %w", err)
+		}
+		if err := waitCtx.Err(); err != nil {
+			rollbackMedia()
+			return nil, err
 		}
 		select {
 		case <-gatherComplete:
@@ -2350,6 +2522,10 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 			rollbackMedia()
 			return nil, fmt.Errorf("set local renegotiation answer: %w", err)
 		}
+		if err := waitCtx.Err(); err != nil {
+			rollbackMedia()
+			return nil, err
+		}
 		select {
 		case <-gatherComplete:
 		case <-waitCtx.Done():
@@ -2389,6 +2565,7 @@ func (e *Engine) RenegotiateSDPPeer(ctx context.Context, roomID string, req Rene
 					RoomID: r.id,
 					PeerID: peerID,
 					UserID: userID,
+					Reason: "pending_tracks",
 				})
 			}
 		}
@@ -2447,8 +2624,8 @@ func (e *Engine) SetPeerMute(roomID, peerID string, muted bool) (*SetPeerMuteRes
 	}, nil
 }
 
-// UpdatePeerMedia toggles active camera video publishing for an existing peer while atomically
-// enforcing the room's maxVideo=9 concurrent publisher quota.
+// UpdatePeerMedia toggles active camera video / presentation publishing for an existing peer while atomically
+// enforcing the room's maxVideo=9 concurrent publisher quota and detaching stopped tracks immediately.
 func (e *Engine) UpdatePeerMedia(roomID string, req UpdatePeerMediaRequest) (*UpdatePeerMediaResponse, error) {
 	peerID := strings.TrimSpace(req.PeerID)
 	if peerID == "" {
@@ -2462,9 +2639,7 @@ func (e *Engine) UpdatePeerMedia(roomID string, req UpdatePeerMediaRequest) (*Up
 	var oldPresPC *webrtc.PeerConnection
 	var sendersToRemove []senderRemoval
 	cleanupDetached := func() {
-		for _, rem := range sendersToRemove {
-			_ = rem.pc.RemoveTrack(rem.sender)
-		}
+		e.executeSenderRemovals(r.id, sendersToRemove)
 		if oldPresPC != nil {
 			_ = oldPresPC.Close()
 		}
@@ -2487,7 +2662,7 @@ func (e *Engine) UpdatePeerMedia(roomID string, req UpdatePeerMediaRequest) (*Up
 		if req.DisallowVideo != nil {
 			p.disallowVideo.Store(*req.DisallowVideo)
 			if *req.DisallowVideo {
-				p.hasVideo = false
+				p.setHasVideoLocked(false)
 				p.videoSSRCs = nil
 				p.videoSSRCGroups = nil
 				p.pendingVideoReserves = 0
@@ -2506,7 +2681,7 @@ func (e *Engine) UpdatePeerMedia(roomID string, req UpdatePeerMediaRequest) (*Up
 		if req.DisallowPresentation != nil {
 			p.disallowPresentation.Store(*req.DisallowPresentation)
 			if *req.DisallowPresentation {
-				p.hasPresentation = false
+				p.setHasPresentationLocked(false)
 				p.presentationSSRCs = nil
 				p.presentationSSRCGroups = nil
 				p.pendingPresReserves = 0
@@ -2528,7 +2703,60 @@ func (e *Engine) UpdatePeerMedia(roomID string, req UpdatePeerMediaRequest) (*Up
 		}
 		p.mu.Unlock()
 		if len(detachedPubs) > 0 {
-			sendersToRemove = e.detachPublishedTracksLocked(r, detachedPubs)
+			sendersToRemove = append(sendersToRemove, e.detachPublishedTracksLocked(r, detachedPubs)...)
+		}
+	}
+	if req.HasVideo != nil || req.HasPresentation != nil {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			cleanupDetached()
+			return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
+		}
+		if req.HasVideo != nil && *req.HasVideo && p.disallowVideo.Load() {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			cleanupDetached()
+			return nil, wrapSFUError(ErrInvalidPayload, "video publishing is disallowed for peer %q", peerID)
+		}
+		if req.HasPresentation != nil && *req.HasPresentation && p.disallowPresentation.Load() {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			cleanupDetached()
+			return nil, wrapSFUError(ErrInvalidPayload, "presentation publishing is disallowed for peer %q", peerID)
+		}
+		currentlyVideo := p.hasVideo
+		currentlyPres := p.hasPresentation
+		p.mu.Unlock()
+
+		finalVideo := currentlyVideo
+		if req.HasVideo != nil {
+			finalVideo = *req.HasVideo
+		}
+		finalPres := currentlyPres
+		if req.HasPresentation != nil {
+			finalPres = *req.HasPresentation
+		}
+		enablingVideo := !currentlyVideo && finalVideo
+		enablingPres := !currentlyPres && finalPres
+		if enablingVideo || enablingPres {
+			needed := 0
+			if finalVideo {
+				needed++
+			}
+			if finalPres {
+				needed++
+			}
+			if r.countVideoStreamsLocked(peerID)+needed > r.maxVideo {
+				r.mu.Unlock()
+				cleanupDetached()
+				return nil, wrapSFUError(
+					ErrVideoLimitExceeded,
+					"room %q reached max concurrent video/presentation publishers (%d)",
+					r.id, r.maxVideo,
+				)
+			}
 		}
 	}
 	if req.HasVideo != nil {
@@ -2540,40 +2768,19 @@ func (e *Engine) UpdatePeerMedia(roomID string, req UpdatePeerMediaRequest) (*Up
 			cleanupDetached()
 			return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
 		}
-		if wantVideo && p.disallowVideo.Load() {
-			p.mu.Unlock()
-			r.mu.Unlock()
-			cleanupDetached()
-			return nil, wrapSFUError(ErrInvalidPayload, "video publishing is disallowed for peer %q", peerID)
-		}
 		currentlyVideo := p.hasVideo
-		currentlyPres := p.hasPresentation
 		audioSSRC := p.audioSSRC
 		outboundAudioSSRC := p.outboundAudioSSRC
 		hasVideoSSRCs := len(p.videoSSRCs) > 0
 		existingPresSSRCs := append([]uint32(nil), p.presentationSSRCs...)
 		p.mu.Unlock()
 
-		if wantVideo && !currentlyVideo {
-			current := r.countVideoStreamsLocked(peerID)
-			if currentlyPres {
-				current++
-			}
-			if current+1 > r.maxVideo {
-				r.mu.Unlock()
-				cleanupDetached()
-				return nil, wrapSFUError(
-					ErrVideoLimitExceeded,
-					"room %q reached max concurrent video/presentation publishers (%d)",
-					r.id, r.maxVideo,
-				)
-			}
-		}
 		var allocVideoSSRC uint32
 		if wantVideo && !hasVideoSSRCs {
 			forbidden := append([]uint32{audioSSRC, outboundAudioSSRC}, existingPresSSRCs...)
 			allocVideoSSRC = r.allocateUniqueSSRCLocked(0, peerID, peerID, "cam", forbidden...)
 		}
+		var vidDetached []*publishedTrack
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
@@ -2581,30 +2788,118 @@ func (e *Engine) UpdatePeerMedia(roomID string, req UpdatePeerMediaRequest) (*Up
 			cleanupDetached()
 			return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
 		}
-		mutated := wantVideo != currentlyVideo || p.pendingVideoReserves > 0
-		p.hasVideo = wantVideo
-		if allocVideoSSRC != 0 && len(p.videoSSRCs) == 0 {
-			p.videoSSRCs = []uint32{allocVideoSSRC}
-			p.videoSSRCGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: []uint32{allocVideoSSRC}}}
-			mutated = true
+		bumpGen := wantVideo != currentlyVideo
+		clearPending := bumpGen || p.pendingVideoReserves > 0
+		p.setHasVideoLocked(wantVideo)
+		if !wantVideo {
+			p.videoStopped.Store(true)
+			for key, pub := range p.published {
+				if pub.kind == webrtc.RTPCodecTypeVideo && !pub.isPresentation {
+					pub.detachedForDisallow.Store(true)
+					vidDetached = append(vidDetached, pub)
+					delete(p.published, key)
+					bumpGen = true
+				}
+			}
+		} else {
+			p.videoStopped.Store(false)
+			if allocVideoSSRC != 0 && len(p.videoSSRCs) == 0 {
+				p.videoSSRCs = []uint32{allocVideoSSRC}
+				p.videoSSRCGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: []uint32{allocVideoSSRC}}}
+			}
 		}
-		if mutated {
+		if clearPending || bumpGen {
 			p.pendingVideoReserves = 0
 			p.pendingVideoPrevSSRCs = nil
 			p.pendingVideoPrevGroups = nil
+		}
+		if bumpGen {
 			p.videoGen++
 		}
 		p.mu.Unlock()
+		if len(vidDetached) > 0 {
+			sendersToRemove = append(sendersToRemove, e.detachPublishedTracksLocked(r, vidDetached)...)
+		}
+	}
+	if req.HasPresentation != nil {
+		wantPres := *req.HasPresentation
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			cleanupDetached()
+			return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
+		}
+		currentlyPres := p.hasPresentation
+		audioSSRC := p.audioSSRC
+		outboundAudioSSRC := p.outboundAudioSSRC
+		hasPresSSRCs := len(p.presentationSSRCs) > 0
+		existingVideoSSRCs := append([]uint32(nil), p.videoSSRCs...)
+		p.mu.Unlock()
+
+		var allocPresSSRC uint32
+		if wantPres && !hasPresSSRCs {
+			forbidden := append([]uint32{audioSSRC, outboundAudioSSRC}, existingVideoSSRCs...)
+			allocPresSSRC = r.allocateUniqueSSRCLocked(0, peerID, peerID, "scr", forbidden...)
+		}
+		var presDetached []*publishedTrack
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			r.mu.Unlock()
+			cleanupDetached()
+			return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
+		}
+		bumpGen := wantPres != currentlyPres
+		clearPending := bumpGen || p.pendingPresReserves > 0
+		p.setHasPresentationLocked(wantPres)
+		if !wantPres {
+			p.presentationStopped.Store(true)
+			p.presentationSSRCs = nil
+			p.presentationSSRCGroups = nil
+			if p.presentationPC != nil {
+				oldPresPC = p.presentationPC
+				p.presentationPC = nil
+				bumpGen = true
+			}
+			for key, pub := range p.published {
+				if pub.isPresentation {
+					pub.detachedForDisallow.Store(true)
+					presDetached = append(presDetached, pub)
+					delete(p.published, key)
+					bumpGen = true
+				}
+			}
+		} else {
+			p.presentationStopped.Store(false)
+			if allocPresSSRC != 0 && len(p.presentationSSRCs) == 0 {
+				p.presentationSSRCs = []uint32{allocPresSSRC}
+				p.presentationSSRCGroups = []TGSSRCGroup{{Semantics: "SIM", Sources: []uint32{allocPresSSRC}}}
+			}
+		}
+		if clearPending || bumpGen {
+			p.pendingPresReserves = 0
+			p.pendingPresPrevSSRCs = nil
+			p.pendingPresPrevGroups = nil
+		}
+		if bumpGen {
+			p.presentationGen++
+		}
+		p.mu.Unlock()
+		if len(presDetached) > 0 {
+			sendersToRemove = append(sendersToRemove, e.detachPublishedTracksLocked(r, presDetached)...)
+		}
 	}
 	r.mu.Unlock()
 	cleanupDetached()
 
 	ps := p.snapshot()
 	return &UpdatePeerMediaResponse{
-		RoomID:      r.id,
-		PeerID:      p.id,
-		HasVideo:    ps.HasVideo,
-		Participant: ps,
+		RoomID:          r.id,
+		PeerID:          p.id,
+		HasVideo:        ps.HasVideo,
+		HasPresentation: ps.HasPresentation,
+		Participant:     ps,
 	}, nil
 }
 
@@ -2622,6 +2917,12 @@ func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPr
 			Active:      false,
 			Participant: leaveResp.Participant,
 		}, nil
+	}
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	peerID := strings.TrimSpace(req.PeerID)
@@ -2704,10 +3005,21 @@ func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPr
 	}
 
 	// 2. Atomically enforce maxVideo=9 quota and reserve presentation slot with monotonic presentationGen.
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return nil, wrapSFUError(ErrRoomNotFound, "room %q is closed", roomID)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			r.mu.Unlock()
+			return nil, err
+		}
 	}
 	p, ok = r.peers[peerID]
 	if !ok {
@@ -2722,6 +3034,39 @@ func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPr
 	}
 	if req.DisallowPresentation != nil {
 		p.disallowPresentation.Store(*req.DisallowPresentation)
+		if *req.DisallowPresentation {
+			var disallowOldPresPC *webrtc.PeerConnection
+			var disallowDetached []*publishedTrack
+			p.setHasPresentationLocked(false)
+			p.presentationSSRCs = nil
+			p.presentationSSRCGroups = nil
+			p.pendingPresReserves = 0
+			p.pendingPresPrevSSRCs = nil
+			p.pendingPresPrevGroups = nil
+			p.presentationGen++
+			if p.presentationPC != nil {
+				disallowOldPresPC = p.presentationPC
+				p.presentationPC = nil
+			}
+			for key, pub := range p.published {
+				if pub.isPresentation {
+					pub.detachedForDisallow.Store(true)
+					disallowDetached = append(disallowDetached, pub)
+					delete(p.published, key)
+				}
+			}
+			p.mu.Unlock()
+			var disallowRemovals []senderRemoval
+			if len(disallowDetached) > 0 {
+				disallowRemovals = e.detachPublishedTracksLocked(r, disallowDetached)
+			}
+			r.mu.Unlock()
+			e.executeSenderRemovals(r.id, disallowRemovals)
+			if disallowOldPresPC != nil {
+				_ = disallowOldPresPC.Close()
+			}
+			return nil, wrapSFUError(ErrInvalidPayload, "presentation publishing is disallowed for peer %q", peerID)
+		}
 	}
 	if p.disallowPresentation.Load() {
 		p.mu.Unlock()
@@ -2729,6 +3074,10 @@ func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPr
 		return nil, wrapSFUError(ErrInvalidPayload, "presentation publishing is disallowed for peer %q", peerID)
 	}
 	alreadyPresenting := p.hasPresentation
+	prevPendingPresReserves := p.pendingPresReserves
+	freshReserve := !alreadyPresenting
+	joinedReserve := alreadyPresenting && prevPendingPresReserves > 0
+	reservedPres := freshReserve || joinedReserve
 	peerHasVideo := p.hasVideo
 	mainAudioSSRC = p.audioSSRC
 	mainOutboundAudioSSRC = p.outboundAudioSSRC
@@ -2763,34 +3112,79 @@ func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPr
 		r.mu.Unlock()
 		return nil, wrapSFUError(ErrPeerNotFound, "peer %q is closed", peerID)
 	}
-	// Keep any existing live p.presentationPC intact until the replacement presPC negotiates
-	// and commits successfully, so semantically invalid re-joins never disrupt active screen-shares.
-	p.hasPresentation = true
-	p.pendingPresReserves = 0
-	p.pendingPresPrevSSRCs = nil
-	p.pendingPresPrevGroups = nil
-	p.presentationGen++
-	myGen := p.presentationGen
+	// Keep any existing live presentation intact (whether on p.presentationPC OR main p.pc
+	// for Web A SDP) until the replacement presPC negotiates and commits successfully, so
+	// failed re-joins never disrupt active screen-shares.
+	p.setHasPresentationLocked(true)
+	var myGen uint64
+	switch {
+	case freshReserve:
+		p.pendingPresReserves = 1
+		p.pendingPresPrevSSRCs = nil
+		p.pendingPresPrevGroups = nil
+		p.presentationGen++
+		myGen = p.presentationGen
+	case joinedReserve:
+		// Join the existing in-flight reservation (RenegotiateSDPPeer or concurrent JoinPresentation)
+		// without clobbering pendingPresReserves, pendingPresPrevSSRCs/Groups, or presentationGen.
+		p.pendingPresReserves++
+		myGen = p.presentationGen
+	default:
+		// Already presenting on a committed presentation (p.presentationPC or main p.pc):
+		// capture current presentationGen WITHOUT pre-incrementing so a failed/canceled JoinPresentation
+		// never invalidates a concurrent RenegotiateSDPPeer(HasPresentation: &false).
+		p.pendingPresReserves = 0
+		myGen = p.presentationGen
+	}
 	p.mu.Unlock()
 	r.mu.Unlock()
 
-	// Release presentation quota on failure ONLY when our generation is still active AND no
-	// live presentationPC exists (so failed initial joins release quota with 0 leak, while
-	// failed re-joins preserve the healthy existing presentationPC intact).
+	// Release presentation quota and detach any mid-flight admitted presentation tracks on failure
+	// ONLY when this call reserved or joined an uncommitted presentation reservation, our generation
+	// is still active, no live presentationPC exists, and this rollback releases the last pending reserve.
 	rollback := func() {
+		if !reservedPres {
+			return
+		}
+		var rollbackDetached []*publishedTrack
+		var rollbackRemovals []senderRemoval
 		r.mu.Lock()
 		p.mu.Lock()
-		if p.presentationGen == myGen && p.presentationPC == nil {
-			p.hasPresentation = false
-			p.presentationSSRCs = nil
-			p.presentationSSRCGroups = nil
-			p.pendingPresReserves = 0
-			p.pendingPresPrevSSRCs = nil
-			p.pendingPresPrevGroups = nil
-			p.presentationGen++
+		if !p.closed && p.presentationGen == myGen && p.presentationPC == nil && p.pendingPresReserves > 0 {
+			p.pendingPresReserves--
+			if p.pendingPresReserves == 0 {
+				p.setHasPresentationLocked(false)
+				p.presentationSSRCs = p.pendingPresPrevSSRCs
+				p.presentationSSRCGroups = p.pendingPresPrevGroups
+				p.pendingPresPrevSSRCs = nil
+				p.pendingPresPrevGroups = nil
+				for key, pub := range p.published {
+					if pub.isPresentation {
+						pub.detachedForDisallow.Store(true)
+						rollbackDetached = append(rollbackDetached, pub)
+						delete(p.published, key)
+					}
+				}
+				p.presentationGen++
+			}
 		}
 		p.mu.Unlock()
+		if len(rollbackDetached) > 0 {
+			rollbackRemovals = e.detachPublishedTracksLocked(r, rollbackDetached)
+		}
 		r.mu.Unlock()
+		if len(rollbackRemovals) > 0 {
+			e.executeSenderRemovals(r.id, rollbackRemovals)
+		}
+	}
+
+	waitCtx := ctx
+	if waitCtx == nil {
+		waitCtx = context.Background()
+	}
+	if err := waitCtx.Err(); err != nil {
+		rollback()
+		return nil, err
 	}
 
 	presPC, err := e.api.NewPeerConnection(webrtc.Configuration{})
@@ -2800,6 +3194,12 @@ func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPr
 	}
 
 	e.wirePeerConnectionHandlers(r, p, presPC, true)
+
+	if err := waitCtx.Err(); err != nil {
+		_ = presPC.Close()
+		rollback()
+		return nil, err
+	}
 
 	if err := presPC.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
@@ -2822,9 +3222,10 @@ func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPr
 		return nil, fmt.Errorf("set presentation local answer: %w", err)
 	}
 
-	waitCtx := ctx
-	if waitCtx == nil {
-		waitCtx = context.Background()
+	if err := waitCtx.Err(); err != nil {
+		_ = presPC.Close()
+		rollback()
+		return nil, err
 	}
 	select {
 	case <-gatherComplete:
@@ -2881,7 +3282,8 @@ func (e *Engine) JoinPresentation(ctx context.Context, roomID string, req JoinPr
 	}
 	oldPresPC = p.presentationPC
 	p.presentationPC = presPC
-	p.hasPresentation = true
+	p.presentationStopped.Store(false)
+	p.setHasPresentationLocked(true)
 	p.pendingPresReserves = 0
 	p.pendingPresPrevSSRCs = nil
 	p.pendingPresPrevGroups = nil
@@ -2934,11 +3336,13 @@ func (e *Engine) LeavePresentation(roomID, peerID string) (*LeavePresentationRes
 	p.pendingPresReserves = 0
 	p.pendingPresPrevSSRCs = nil
 	p.pendingPresPrevGroups = nil
-	p.hasPresentation = false
+	p.setHasPresentationLocked(false)
+	p.presentationStopped.Store(true)
 	p.presentationSSRCs = nil
 	p.presentationSSRCGroups = nil
 	for key, pub := range p.published {
 		if pub.isPresentation {
+			pub.detachedForDisallow.Store(true)
 			presPubs = append(presPubs, pub)
 			delete(p.published, key)
 		}
@@ -2947,9 +3351,7 @@ func (e *Engine) LeavePresentation(roomID, peerID string) (*LeavePresentationRes
 	sendersToRemove := e.detachPublishedTracksLocked(r, presPubs)
 	r.mu.Unlock()
 
-	for _, rem := range sendersToRemove {
-		_ = rem.pc.RemoveTrack(rem.sender)
-	}
+	e.executeSenderRemovals(r.id, sendersToRemove)
 	if presPC != nil {
 		_ = presPC.Close()
 	}
@@ -2998,30 +3400,77 @@ func (e *Engine) LeavePeer(roomID, peerID string) (*LeavePeerResponse, error) {
 type senderRemoval struct {
 	pc     *webrtc.PeerConnection
 	sender *webrtc.RTPSender
+	peerID string
+	userID string
+}
+
+func stopAndRemoveSender(pc *webrtc.PeerConnection, sender *webrtc.RTPSender) {
+	if sender == nil {
+		return
+	}
+	if pc != nil {
+		_ = pc.RemoveTrack(sender)
+	}
+	_ = sender.Stop() // idempotent; unblocks RTPSender.Read even when pc already closed and RemoveTrack returns ErrConnectionClosed
+}
+
+func (e *Engine) executeSenderRemovals(roomID string, removals []senderRemoval) {
+	if len(removals) == 0 {
+		return
+	}
+	var notified map[string]struct{}
+	for _, rem := range removals {
+		stopAndRemoveSender(rem.pc, rem.sender)
+		if rem.peerID == "" {
+			continue
+		}
+		if notified == nil {
+			notified = make(map[string]struct{}, len(removals))
+		}
+		if _, dup := notified[rem.peerID]; dup {
+			continue
+		}
+		notified[rem.peerID] = struct{}{}
+		e.emitEvent(PeerEvent{
+			Type:   "renegotiation_needed",
+			RoomID: roomID,
+			PeerID: rem.peerID,
+			UserID: rem.userID,
+			Reason: "track_removed",
+		})
+	}
 }
 
 func (e *Engine) removePeerFromRoom(r *room, peerID, reason string) (bool, int) {
+	return e.removePeerFromRoomIfSame(r, peerID, nil, reason)
+}
+
+func (e *Engine) removePeerFromRoomIfSame(r *room, peerID string, expected *peer, reason string) (bool, int) {
 	var target *peer
 	var sendersToRemove []senderRemoval
 	remaining := 0
 
 	r.mu.Lock()
 	p, ok := r.peers[peerID]
-	if ok {
+	if ok && (expected == nil || p == expected) {
 		target = p
 		delete(r.peers, peerID)
 		sendersToRemove = e.detachPeerLocked(r, p)
+	} else {
+		ok = false
 	}
 	remaining = len(r.peers)
 	r.mu.Unlock()
 
 	if !ok {
+		if expected != nil {
+			// Idempotently close expected's PCs (safe no-op if already closed by replacement or closeRoom).
+			e.closePeerConnections(expected)
+		}
 		return false, remaining
 	}
 
-	for _, rem := range sendersToRemove {
-		_ = rem.pc.RemoveTrack(rem.sender)
-	}
+	e.executeSenderRemovals(r.id, sendersToRemove)
 	e.closePeerConnections(target)
 
 	evType := "left"
@@ -3041,7 +3490,22 @@ func (e *Engine) removePeerFromRoom(r *room, peerID, reason string) (bool, int) 
 }
 
 func (e *Engine) detachPeerLocked(r *room, target *peer) []senderRemoval {
-	// 1. Remove target as a subscriber from every other peer's published tracks.
+	// 1. Mark target.closed = true and collect target's published tracks FIRST under r.mu -> target.mu.
+	//    Because every pub.addSubscriber(target.id, ...) holds target.mu and aborts when target.closed
+	//    is true, marking target.closed before scanning other peers mathematically guarantees Step 2
+	//    removes 100% of target's subscriptions with zero dead subscriber leaks while strictly
+	//    preserving the r.mu -> peer.mu -> pub.mu lock hierarchy.
+	target.mu.Lock()
+	target.closed = true
+	pubs := make([]*publishedTrack, 0, len(target.published))
+	for k, pub := range target.published {
+		pubs = append(pubs, pub)
+		delete(target.published, k)
+	}
+	target.subs = make(map[string]*subSlot)
+	target.mu.Unlock()
+
+	// 2. Remove target as a subscriber from every other peer's published tracks.
 	for _, other := range r.peers {
 		if other.id == target.id {
 			continue
@@ -3053,16 +3517,7 @@ func (e *Engine) detachPeerLocked(r *room, target *peer) []senderRemoval {
 		other.mu.Unlock()
 	}
 
-	// 2. Collect all tracks published by target and detach them from all subscribers.
-	target.mu.Lock()
-	pubs := make([]*publishedTrack, 0, len(target.published))
-	for k, pub := range target.published {
-		pubs = append(pubs, pub)
-		delete(target.published, k)
-	}
-	target.subs = make(map[string]*subSlot)
-	target.mu.Unlock()
-
+	// 3. Detach all tracks published by target from all subscribers.
 	return e.detachPublishedTracksLocked(r, pubs)
 }
 
@@ -3092,7 +3547,12 @@ func (e *Engine) detachPublishedTracksLocked(r *room, pubs []*publishedTrack) []
 					slot.codecMime = ""
 				}
 			} else if subPeer.pc != nil && slot.sender != nil {
-				removals = append(removals, senderRemoval{pc: subPeer.pc, sender: slot.sender})
+				removals = append(removals, senderRemoval{
+					pc:     subPeer.pc,
+					sender: slot.sender,
+					peerID: subPeer.id,
+					userID: subPeer.userID,
+				})
 				subPeer.needsRenegotiation = true
 			}
 			slot.mu.Unlock()
@@ -3104,10 +3564,6 @@ func (e *Engine) detachPublishedTracksLocked(r *room, pubs []*publishedTrack) []
 
 func (e *Engine) closePeerConnections(p *peer) {
 	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return
-	}
 	p.closed = true
 	pc := p.pc
 	presPC := p.presentationPC
@@ -3298,10 +3754,11 @@ func (e *Engine) admitIncomingTrack(
 			return nil, nil, false, false, false
 		}
 
-		if (!isPresentation && p.disallowVideo.Load()) || (isPresentation && p.disallowPresentation.Load()) {
+		if (!isPresentation && (p.disallowVideo.Load() || p.videoStopped.Load())) ||
+			(isPresentation && (p.disallowPresentation.Load() || p.presentationStopped.Load())) {
 			p.mu.Unlock()
 			r.mu.Unlock()
-			e.cfg.Logger.Printf("sfu: draining disallowed video/presentation track peer=%s room=%s presentation=%v", p.id, r.id, isPresentation)
+			e.cfg.Logger.Printf("sfu: draining disallowed/stopped video/presentation track peer=%s room=%s presentation=%v", p.id, r.id, isPresentation)
 			return nil, nil, isPresentation, true, false
 		}
 
@@ -3331,13 +3788,13 @@ func (e *Engine) admitIncomingTrack(
 				return nil, nil, false, false, false
 			}
 			if isPresentation {
-				p.hasPresentation = true
+				p.setHasPresentationLocked(true)
 				p.pendingPresReserves = 0
 				p.pendingPresPrevSSRCs = nil
 				p.pendingPresPrevGroups = nil
 				p.presentationGen++
 			} else {
-				p.hasVideo = true
+				p.setHasVideoLocked(true)
 				p.pendingVideoReserves = 0
 				p.pendingVideoPrevSSRCs = nil
 				p.pendingVideoPrevGroups = nil
@@ -3536,7 +3993,8 @@ func (e *Engine) runVideoTrackLoop(
 			return
 		}
 
-		if (!waitPres && p.disallowVideo.Load()) || (waitPres && p.disallowPresentation.Load()) {
+		if (!waitPres && (p.disallowVideo.Load() || p.videoStopped.Load())) ||
+			(waitPres && (p.disallowPresentation.Load() || p.presentationStopped.Load())) {
 			loggedOverQuota = false
 			continue
 		}
@@ -3573,9 +4031,7 @@ func (e *Engine) readVideoTrackLoop(r *room, publisher *peer, pub *publishedTrac
 		publisher.mu.Unlock()
 		removals := e.detachPublishedTracksLocked(r, []*publishedTrack{pub})
 		r.mu.Unlock()
-		for _, rem := range removals {
-			_ = rem.pc.RemoveTrack(rem.sender)
-		}
+		e.executeSenderRemovals(r.id, removals)
 	}()
 
 	for {
@@ -3591,14 +4047,16 @@ func (e *Engine) readVideoTrackLoop(r *room, publisher *peer, pub *publishedTrac
 			}
 		}
 
+		videoBlocked := !pub.isPresentation && (publisher.disallowVideo.Load() || publisher.videoStopped.Load() || !publisher.hasVideoActive.Load())
+		presBlocked := pub.isPresentation && (publisher.disallowPresentation.Load() || publisher.presentationStopped.Load() || !publisher.hasPresentationActive.Load())
 		if pub.detachedForDisallow.Load() {
-			if (!pub.isPresentation && publisher.disallowVideo.Load()) || (pub.isPresentation && publisher.disallowPresentation.Load()) {
+			if videoBlocked || presBlocked {
 				return true, pub.isPresentation, nil
 			}
 			return true, pub.isPresentation, pkt
 		}
 
-		if (!pub.isPresentation && publisher.disallowVideo.Load()) || (pub.isPresentation && publisher.disallowPresentation.Load()) {
+		if videoBlocked || presBlocked {
 			continue
 		}
 
@@ -3675,6 +4133,7 @@ func (e *Engine) attachPublishedTrackToPeer(r *room, subPeer *peer, pub *publish
 					RoomID: r.id,
 					PeerID: subPeer.id,
 					UserID: userID,
+					Reason: "standby_upgrade",
 				})
 			}
 			return true
@@ -3839,17 +4298,17 @@ func (e *Engine) attachPublishedTrackToPeer(r *room, subPeer *peer, pub *publish
 	subPeer.mu.Lock()
 	if subPeer.closed {
 		subPeer.mu.Unlock()
-		_ = pc.RemoveTrack(slot.sender)
+		stopAndRemoveSender(pc, slot.sender)
 		return false
 	}
 	if _, already := subPeer.subs[pub.key]; already {
 		subPeer.mu.Unlock()
-		_ = pc.RemoveTrack(slot.sender)
+		stopAndRemoveSender(pc, slot.sender)
 		return true
 	}
 	if !pub.addSubscriber(subPeer.id, slot) {
 		subPeer.mu.Unlock()
-		_ = pc.RemoveTrack(slot.sender)
+		stopAndRemoveSender(pc, slot.sender)
 		return false
 	}
 	subPeer.subs[pub.key] = slot
@@ -3862,6 +4321,7 @@ func (e *Engine) attachPublishedTrackToPeer(r *room, subPeer *peer, pub *publish
 		RoomID: r.id,
 		PeerID: subPeer.id,
 		UserID: userID,
+		Reason: "track_added",
 	})
 	return true
 }
@@ -3877,16 +4337,23 @@ func (e *Engine) createAndAddTrack(pc *webrtc.PeerConnection, subscriberID strin
 	if err != nil {
 		return nil, err
 	}
+	if pc.ConnectionState() == webrtc.PeerConnectionStateClosed || pc.SignalingState() == webrtc.SignalingStateClosed {
+		_ = sender.Stop()
+		return nil, webrtc.ErrConnectionClosed
+	}
 
 	// Drain RTCP feedback from the sender so NACK/PLI/REMB interceptors never stall.
-	e.spawnTracked(func() {
+	if !e.spawnTracked(func() {
 		buf := make([]byte, 1500)
 		for {
 			if _, _, err := sender.Read(buf); err != nil {
 				return
 			}
 		}
-	})
+	}) {
+		stopAndRemoveSender(pc, sender)
+		return nil, ErrEngineClosed
+	}
 
 	kind := webrtc.RTPCodecTypeAudio
 	if strings.HasPrefix(strings.ToLower(codec.MimeType), "video/") {
@@ -3909,15 +4376,22 @@ func (e *Engine) createAndAddTelegramTrack(pc *webrtc.PeerConnection, subscriber
 	if err != nil {
 		return nil, err
 	}
+	if pc.ConnectionState() == webrtc.PeerConnectionStateClosed || pc.SignalingState() == webrtc.SignalingStateClosed {
+		_ = sender.Stop()
+		return nil, webrtc.ErrConnectionClosed
+	}
 
-	e.spawnTracked(func() {
+	if !e.spawnTracked(func() {
 		buf := make([]byte, 1500)
 		for {
 			if _, _, err := sender.Read(buf); err != nil {
 				return
 			}
 		}
-	})
+	}) {
+		stopAndRemoveSender(pc, sender)
+		return nil, ErrEngineClosed
+	}
 
 	return &subSlot{
 		subscriberID: subscriberID,
@@ -3939,9 +4413,7 @@ func (e *Engine) readTrackLoop(r *room, publisher *peer, pub *publishedTrack, au
 		publisher.mu.Unlock()
 		removals := e.detachPublishedTracksLocked(r, []*publishedTrack{pub})
 		r.mu.Unlock()
-		for _, rem := range removals {
-			_ = rem.pc.RemoveTrack(rem.sender)
-		}
+		e.executeSenderRemovals(r.id, removals)
 	}()
 
 	for {
@@ -3954,7 +4426,7 @@ func (e *Engine) readTrackLoop(r *room, publisher *peer, pub *publishedTrack, au
 		}
 
 		if pub.kind == webrtc.RTPCodecTypeAudio {
-			if pub.isPresentation && publisher.disallowPresentation.Load() {
+			if pub.isPresentation && (publisher.disallowPresentation.Load() || publisher.presentationStopped.Load() || !publisher.hasPresentationActive.Load()) {
 				continue
 			}
 			// Server-side audio mute enforcement: drop audio packets at SFU level while keeping socket drained.
@@ -3975,7 +4447,8 @@ func (e *Engine) readTrackLoop(r *room, publisher *peer, pub *publishedTrack, au
 			publisher.lastActiveUnix.Store(time.Now().Unix())
 			e.updateAudioSpeakerState(r, publisher, pub, pkt, audioLevelExtID)
 		} else {
-			if (!pub.isPresentation && publisher.disallowVideo.Load()) || (pub.isPresentation && publisher.disallowPresentation.Load()) {
+			if (!pub.isPresentation && (publisher.disallowVideo.Load() || publisher.videoStopped.Load() || !publisher.hasVideoActive.Load())) ||
+				(pub.isPresentation && (publisher.disallowPresentation.Load() || publisher.presentationStopped.Load() || !publisher.hasPresentationActive.Load())) {
 				continue
 			}
 			publisher.videoPackets.Add(1)

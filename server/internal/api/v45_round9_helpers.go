@@ -548,8 +548,8 @@ func (s *Server) hydrateAuditMessageMediaOnly(ctx context.Context, msg *models.A
 		fid, _ := obj["file_id"].(string)
 		if strings.TrimSpace(fid) == "" {
 			if rawURL, _ := obj["url"].(string); rawURL != "" {
-				if m := mediaFileIDRe.FindStringSubmatch(rawURL); len(m) >= 2 {
-					fid = m[1]
+				if extracted := extractMediaFileIDFromURLAPI(rawURL); extracted != "" {
+					fid = extracted
 					obj["file_id"] = fid
 					changed = true
 				}
@@ -589,11 +589,13 @@ func (s *Server) hydrateAuditMessageMediaOnly(ctx context.Context, msg *models.A
 		}
 	}
 
-	hydrateMap(pm)
-	if items, ok := pm["items"].([]any); ok {
-		for _, rawIt := range items {
-			if itMap, ok := rawIt.(map[string]any); ok {
-				hydrateMap(itMap)
+	if msg.MsgType != models.MsgTypeText || hasEditedMsgType {
+		hydrateMap(pm)
+		if items, ok := pm["items"].([]any); ok {
+			for _, rawIt := range items {
+				if itMap, ok := rawIt.(map[string]any); ok {
+					hydrateMap(itMap)
+				}
 			}
 		}
 	}

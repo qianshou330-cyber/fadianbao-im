@@ -538,13 +538,15 @@ const Message = ({
   const lang = useLang();
   const fdbFlags = useFdbFeatureFlags();
   const isGlobalProtected = fdbFlags.isAllowed('global_protect_content');
+  const effectiveIsProtected = Boolean(isProtected || isGlobalProtected);
+  const allowReactions = fdbFlags.isAllowed('allow_reactions');
   const effectiveCanForward = Boolean(
     canForward && !isGlobalProtected && fdbFlags.isAllowed('allow_forward_messages'),
   );
   const effectiveCanTranscribeVoice = Boolean(
     fdbFlags.isAllowed('allow_voice_transcription') && (canTranscribeVoice || true),
   );
-  const effectiveCanDownloadMedia = !isProtected && !isGlobalProtected && fdbFlags.isAllowed('allow_media_download');
+  const effectiveCanDownloadMedia = !effectiveIsProtected && fdbFlags.isAllowed('allow_media_download');
   const {
     id: messageId, chatId, forwardInfo, viaBotId, guestChatViaId, isTranscriptionError, factCheck,
     isTypingDraft, previousLocalId, fromRank,
@@ -662,7 +664,7 @@ const Message = ({
   const isUnsupported = isMessageUnsupported(message);
   const isCustomShape = !withVoiceTranscription && getMessageCustomShape(message);
   const hasAnimatedEmoji = isCustomShape && (animatedEmoji || animatedCustomEmoji);
-  const hasReactions = reactionMessage?.reactions && !areReactionsEmpty(reactionMessage.reactions);
+  const hasReactions = allowReactions && reactionMessage?.reactions && !areReactionsEmpty(reactionMessage.reactions);
   const hasViaSender = Boolean(viaBotId || guestChatViaId);
 
   const asForwarded = (
@@ -743,7 +745,7 @@ const Message = ({
     messageId,
     Boolean(isInSelectMode),
     Boolean(canReply),
-    Boolean(isProtected),
+    effectiveIsProtected,
     onContextMenu,
     handleBeforeContextMenu,
     chatId,
@@ -855,8 +857,8 @@ const Message = ({
   const containerClassName = buildClassName(
     'Message message-list-item',
     isFirstInGroup && 'first-in-group',
-    isProtected && 'hide-on-print',
-    isProtected ? 'is-protected' : 'allow-selection',
+    effectiveIsProtected && 'hide-on-print',
+    effectiveIsProtected ? 'is-protected' : 'allow-selection',
     isLastInGroup && 'last-in-group',
     isFirstInDocumentGroup && 'first-in-document-group',
     isLastInDocumentGroup && 'last-in-document-group',
@@ -988,7 +990,7 @@ const Message = ({
     && !noComments;
   // Menu animations delay visibility updates, so chips mount their animated emoji before a reaction is picked there
   const withAnimatedReactions = hasActiveReactions || isContextMenuOpen;
-  const withQuickReactionButton = !message.isEphemeral
+  const withQuickReactionButton = allowReactions && !message.isEphemeral
     && !isTouchScreen && !phoneCall && !isInSelectMode && defaultReaction
     && !isInDocumentGroupNotLast && !isStoryMention && !hasTtl && !isAccountFrozen;
 
@@ -1205,7 +1207,7 @@ const Message = ({
           isOwn={isOwn}
           noAvatars={noAvatars}
           canAutoLoadMedia={canAutoLoadMedia}
-          isProtected={isProtected}
+          isProtected={effectiveIsProtected}
           noPlaylist={isScheduled}
           isScheduled={isScheduled}
           canCheckListItems={!isInSelectMode && !isPinnedList && !isQuickPreview && !isAccountFrozen}
@@ -1224,7 +1226,7 @@ const Message = ({
         forcedText={forcedText}
         isForAnimation={isForAnimation}
         emojiSize={emojiSize}
-        isProtected={isProtected}
+        isProtected={effectiveIsProtected}
         observeIntersectionForLoading={observeIntersectionForLoading}
         observeIntersectionForPlaying={observeIntersectionForPlaying}
         withTranslucentThumbs={isCustomShape}
@@ -1383,7 +1385,7 @@ const Message = ({
                 message={replyMessage}
                 replyInfo={messageReplyInfo}
                 noUserColors={noUserColors}
-                isProtected={isProtected}
+                isProtected={effectiveIsProtected}
                 sender={replyMessageSender}
                 senderChat={replyMessageChat}
                 forwardSender={replyMessageForwardSender}
@@ -1401,7 +1403,7 @@ const Message = ({
                 story={replyStory}
                 sender={storySender}
                 noUserColors={noUserColors}
-                isProtected={isProtected}
+                isProtected={effectiveIsProtected}
                 observeIntersectionForLoading={observeIntersectionForLoading}
                 observeIntersectionForPlaying={observeIntersectionForPlaying}
                 onClick={handleStoryClick}
@@ -1540,7 +1542,7 @@ const Message = ({
         {storyData && !isStoryMention && (
           <Story
             message={message}
-            isProtected={isProtected}
+            isProtected={effectiveIsProtected}
           />
         )}
         {isStoryMention && <StoryMention message={message} />}
@@ -1711,7 +1713,7 @@ const Message = ({
         canAutoLoad={canAutoLoadMedia}
         canAutoPlay={canAutoPlayMedia}
         isDownloading={isDownloading}
-        isProtected={isProtected}
+        isProtected={effectiveIsProtected}
         theme={theme}
         story={webPageStory}
         isConnected={isConnected}
@@ -1735,7 +1737,7 @@ const Message = ({
             message={message}
             theme={theme}
             isInSelectMode={isInSelectMode}
-            isProtected={isProtected}
+            isProtected={effectiveIsProtected}
             isActive={isMessageListActive}
             canReply={canReply}
             hasHeader={Boolean(asForwarded || hasSubheader || shouldRenderSenderName() || (isInvertedMedia && hasText))}
@@ -1750,7 +1752,7 @@ const Message = ({
             album={album}
             observeIntersection={observeIntersectionForLoading}
             isOwn={isOwn}
-            isProtected={isProtected}
+            isProtected={effectiveIsProtected}
             hasCustomAppendix={hasCustomAppendix}
             onMediaClick={handleAlbumMediaClick}
           />
@@ -1764,7 +1766,7 @@ const Message = ({
             uploadProgress={uploadProgress}
             shouldAffectAppendix={hasCustomAppendix}
             isDownloading={isDownloading}
-            isProtected={isProtected}
+            isProtected={effectiveIsProtected}
             theme={theme}
             isMediaNsfw={isMediaNsfw}
             onClick={handlePhotoMediaClick}
@@ -1780,7 +1782,7 @@ const Message = ({
             canAutoPlay={canAutoPlayMedia}
             uploadProgress={uploadProgress}
             isDownloading={isDownloading}
-            isProtected={isProtected}
+            isProtected={effectiveIsProtected}
             isMediaNsfw={isMediaNsfw}
             lastPlaybackTimestamp={lastPlaybackTimestamp}
             onClick={handleVideoMediaClick}
@@ -2045,7 +2047,7 @@ const Message = ({
       className={containerClassName}
       data-message-id={messageId}
       data-testid="message"
-      onCopy={isProtected ? stopEvent : undefined}
+      onCopy={effectiveIsProtected ? stopEvent : undefined}
       onMouseDown={handleMouseDown}
       onClick={handleClick}
       onContextMenu={handleContextMenu}

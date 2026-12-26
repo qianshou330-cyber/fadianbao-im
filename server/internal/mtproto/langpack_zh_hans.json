@@ -185,7 +185,7 @@
   },
   "lng_action_direct_messages_paid": {
     "plural": true,
-    "zh": "频道已开启付费私信，每条消息需支付 {count} 积分。"
+    "zh": "频道已开启私信额度校验，每条消息消耗 {count} 额度。"
   },
   "lng_action_game_score": {
     "plural": true,
@@ -389,11 +389,11 @@
   },
   "lng_action_gift_premium_about": {
     "plural": false,
-    "zh": "发电报专属高级功能订阅。"
+    "zh": "发电报账号扩展配额。"
   },
   "lng_action_gift_premium_months": {
     "plural": true,
-    "zh": "{count} 个月高级功能"
+    "zh": "{count} 个月扩展配额"
   },
   "lng_action_gift_received": {
     "plural": false,
@@ -581,11 +581,11 @@
   },
   "lng_action_giveaway_started": {
     "plural": false,
-    "zh": "{from} 刚刚面向订阅者发起了一场发电报高级功能订阅抽奖。"
+    "zh": "{from} 刚刚面向频道订阅者发起了一场发电报扩展权益活动。"
   },
   "lng_action_giveaway_started_group": {
     "plural": false,
-    "zh": "{from} 刚刚面向群组成员发起了一场发电报高级功能订阅抽奖。"
+    "zh": "{from} 刚刚面向群组成员发起了一场发电报扩展权益活动。"
   },
   "lng_action_gram_transfer_amount": {
     "plural": true,
@@ -1809,7 +1809,7 @@
   },
   "lng_admin_log_filter_sub_extend": {
     "plural": false,
-    "zh": "订阅续费"
+    "zh": "成员延期"
   },
   "lng_admin_log_filter_subscribers_new": {
     "plural": false,
@@ -2365,7 +2365,7 @@
   },
   "lng_ai_compose_flood_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报扩展设置"
   },
   "lng_ai_compose_flood_text": {
     "plural": false,
@@ -2533,7 +2533,7 @@
   },
   "lng_ai_compose_tone_saved_limit_link": {
     "plural": false,
-    "zh": "高级功能"
+    "zh": "服务器配额"
   },
   "lng_ai_compose_tone_share": {
     "plural": false,
@@ -2609,11 +2609,11 @@
   },
   "lng_animated_emoji_subscribe_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报"
   },
   "lng_animated_emoji_text": {
     "plural": false,
-    "zh": "订阅**发电报高级功能**即可解锁此表情。"
+    "zh": "可在**发电报**服务器设置中查看此表情的可用状态。"
   },
   "lng_approximate": {
     "plural": false,
@@ -2917,7 +2917,7 @@
   },
   "lng_article_premium_choice_about_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报扩展设置"
   },
   "lng_article_premium_choice_plain": {
     "plural": false,
@@ -2933,7 +2933,7 @@
   },
   "lng_article_premium_required_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报扩展设置"
   },
   "lng_article_submit_empty": {
     "plural": false,
@@ -4281,7 +4281,7 @@
   },
   "lng_bots_create_limit_link": {
     "plural": false,
-    "zh": "高级功能"
+    "zh": "服务器配额"
   },
   "lng_bots_password_confirm_check_about": {
     "plural": false,
@@ -4973,7 +4973,7 @@
   },
   "lng_channel_earn_history_out_button": {
     "plural": false,
-    "zh": "在区块链浏览器中查看"
+    "zh": "查看记录详情"
   },
   "lng_channel_earn_history_out_failed": {
     "plural": false,
@@ -5077,19 +5077,19 @@
   },
   "lng_channel_invite_subscription_about": {
     "plural": false,
-    "zh": "确定要以每月 {price} 订阅 {channel} 吗？"
+    "zh": "确定要按 {price} 条件加入频道 {channel} 吗？"
   },
   "lng_channel_invite_subscription_button": {
     "plural": false,
-    "zh": "订阅"
+    "zh": "加入频道"
   },
   "lng_channel_invite_subscription_terms": {
     "plural": false,
-    "zh": "订阅即表示您同意{link}。"
+    "zh": "加入即表示您同意{link}。"
   },
   "lng_channel_invite_subscription_title": {
     "plural": false,
-    "zh": "订阅频道"
+    "zh": "加入频道"
   },
   "lng_channel_mute": {
     "plural": false,
@@ -6897,7 +6897,7 @@
   },
   "lng_context_copy_wallet_address": {
     "plural": false,
-    "zh": "复制钱包地址"
+    "zh": "复制账号地址"
   },
   "lng_context_delete_all_files": {
     "plural": false,
@@ -7009,7 +7009,7 @@
   },
   "lng_context_make_paid": {
     "plural": false,
-    "zh": "设为付费内容"
+    "zh": "设为受限内容"
   },
   "lng_context_mark_read": {
     "plural": false,
@@ -7833,43 +7833,43 @@
   },
   "lng_dialogs_suggestions_credits_sub_low_about": {
     "plural": false,
-    "zh": "余额不足，无法支付您的订阅费用。"
+    "zh": "当前可用额度不足，请联系服务器管理员调整。"
   },
   "lng_dialogs_suggestions_credits_sub_low_title": {
     "plural": true,
-    "zh": "{emoji} 订阅 {channels} 需要 {count} 积分"
+    "zh": "{emoji} 加入 {channels} 需要 {count} 额度"
   },
   "lng_dialogs_suggestions_premium_annual_about": {
     "plural": false,
-    "zh": "立即订阅发电报高级功能年付方案即可享受折扣优惠。"
+    "zh": "当前服务器已为全员开放基础及扩展功能，无需额外办理。"
   },
   "lng_dialogs_suggestions_premium_annual_title": {
     "plural": false,
-    "zh": "订阅发电报高级功能享 {text} 优惠"
+    "zh": "发电报功能说明（{text}）"
   },
   "lng_dialogs_suggestions_premium_grace_about": {
     "plural": false,
-    "zh": "别错过专属特权功能。"
+    "zh": "当前账号权限状态可在设置中查看。"
   },
   "lng_dialogs_suggestions_premium_grace_title": {
     "plural": false,
-    "zh": "⚠️ 您的高级功能订阅即将到期！"
+    "zh": "⚠️ 您的扩展配额即将到期！"
   },
   "lng_dialogs_suggestions_premium_restore_about": {
     "plural": false,
-    "zh": "您的发电报高级功能最近已到期，点击此处续费。"
+    "zh": "您的扩展配额已到期，请联系服务器管理员调整。"
   },
   "lng_dialogs_suggestions_premium_restore_title": {
     "plural": false,
-    "zh": "重新订阅高级功能最高享 {text} 优惠"
+    "zh": "扩展配额状态提示（{text}）"
   },
   "lng_dialogs_suggestions_premium_upgrade_about": {
     "plural": false,
-    "zh": "立即升级至发电报高级功能年付方案即可享受折扣优惠。"
+    "zh": "当前服务器功能配额由管理员统一配置，无需额外升级。"
   },
   "lng_dialogs_suggestions_premium_upgrade_title": {
     "plural": false,
-    "zh": "订阅发电报高级功能享 {text} 优惠"
+    "zh": "发电报配额说明（{text}）"
   },
   "lng_dialogs_suggestions_userpics_about": {
     "plural": false,
@@ -8069,7 +8069,7 @@
   },
   "lng_disable_sharing_unlock": {
     "plural": false,
-    "zh": "通过发电报高级功能解锁"
+    "zh": "由服务器管理员统一配置"
   },
   "lng_dlg_filter": {
     "plural": false,
@@ -8341,15 +8341,15 @@
   },
   "lng_edit_lastseen_hide_read_time_about": {
     "plural": false,
-    "zh": "对无法查看您上线时间的联系人隐藏您的消息已读时间。开启此项后，您也无法查看对方的已读时间（除非已开通发电报高级功能）。\n\n此设置不影响群聊。"
+    "zh": "对无法查看您上线时间的联系人隐藏您的消息已读时间。开启此项后，您也无法查看对方的已读时间。\n\n此设置不影响群聊。"
   },
   "lng_edit_lastseen_subscribe": {
     "plural": false,
-    "zh": "订阅发电报高级功能"
+    "zh": "联系服务器管理员"
   },
   "lng_edit_lastseen_subscribe_about": {
     "plural": false,
-    "zh": "订阅高级功能后，即使您对他人隐藏了自己的最后上线和已读时间，您仍然可以查看对方的对应状态（除非对方单独限制了您）。"
+    "zh": "如已获管理员授权，即使您对他人隐藏了自己的最后上线和已读时间，仍可查看对方的对应状态（除非对方单独限制了您）。"
   },
   "lng_edit_limit_reached": {
     "plural": true,
@@ -8525,7 +8525,7 @@
   },
   "lng_edit_privacy_contacts_and_premium": {
     "plural": false,
-    "zh": "联系人与高级功能用户"
+    "zh": "联系人与认证用户"
   },
   "lng_edit_privacy_everyone": {
     "plural": false,
@@ -8549,7 +8549,7 @@
   },
   "lng_edit_privacy_exceptions_premium_and": {
     "plural": false,
-    "zh": "高级功能用户与 {users}"
+    "zh": "认证用户与 {users}"
   },
   "lng_edit_privacy_forwards_always_empty": {
     "plural": false,
@@ -8637,7 +8637,7 @@
   },
   "lng_edit_privacy_gifts_premium": {
     "plural": false,
-    "zh": "高级功能订阅"
+    "zh": "账号权益"
   },
   "lng_edit_privacy_gifts_restricted": {
     "plural": false,
@@ -8729,7 +8729,7 @@
   },
   "lng_edit_privacy_lastseen_warning": {
     "plural": false,
-    "zh": "除非您订阅了高级功能，否则您也无法查看未向其分享上线状态的用户之最后上线或在线状态，仅会显示大致时间（近期上线、一周内、一个月内）。"
+    "zh": "如果您隐藏了自己的上线状态，也无法查看未向其分享上线状态的用户之最后上线或在线状态，仅会显示大致时间（近期上线、一周内、一个月内）。"
   },
   "lng_edit_privacy_miniapps": {
     "plural": false,
@@ -8749,7 +8749,7 @@
   },
   "lng_edit_privacy_paid": {
     "plural": false,
-    "zh": "付费"
+    "zh": "受限"
   },
   "lng_edit_privacy_phone_number_always_empty": {
     "plural": false,
@@ -8793,11 +8793,11 @@
   },
   "lng_edit_privacy_premium": {
     "plural": false,
-    "zh": "高级功能用户"
+    "zh": "认证用户"
   },
   "lng_edit_privacy_premium_status": {
     "plural": false,
-    "zh": "所有发电报高级功能订阅用户"
+    "zh": "所有发电报认证用户"
   },
   "lng_edit_privacy_profile_photo_always_empty": {
     "plural": false,
@@ -8981,7 +8981,7 @@
   },
   "lng_effect_premium_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报扩展设置"
   },
   "lng_effect_send": {
     "plural": false,
@@ -9997,7 +9997,7 @@
   },
   "lng_filters_enable_tags_about_premium": {
     "plural": false,
-    "zh": "订阅 **{link}** 即可在聊天列表中为每个聊天显示所属文件夹标签。"
+    "zh": "在 **{link}** 中可为聊天列表中的每个对话显示所属文件夹标签。"
   },
   "lng_filters_exclude": {
     "plural": false,
@@ -12129,11 +12129,11 @@
   },
   "lng_group_invite_subscription": {
     "plural": false,
-    "zh": "需按月付费订阅"
+    "zh": "需按条件申请加入"
   },
   "lng_group_invite_subscription_about": {
     "plural": false,
-    "zh": "向通过此链接加入您频道的用户收取月度订阅费用。{link}"
+    "zh": "对通过此链接加入您频道的用户启用入群条件校验。{link}"
   },
   "lng_group_invite_subscription_about_link": {
     "plural": false,
@@ -12149,7 +12149,7 @@
   },
   "lng_group_invite_subscription_info_subtitle": {
     "plural": false,
-    "zh": "订阅费用"
+    "zh": "加入条件"
   },
   "lng_group_invite_subscription_info_title": {
     "plural": false,
@@ -12169,7 +12169,7 @@
   },
   "lng_group_invite_subscription_toast": {
     "plural": false,
-    "zh": "如需修改订阅费用，请使用新价格创建一条新的邀请链接。"
+    "zh": "如需修改入群条件，请创建一条新的邀请链接。"
   },
   "lng_group_invite_title": {
     "plural": false,
@@ -12753,23 +12753,23 @@
   },
   "lng_invite_status_disabled": {
     "plural": false,
-    "zh": "仅限高级功能用户"
+    "zh": "仅限认证用户"
   },
   "lng_invite_upgrade_channel_invite": {
     "plural": true,
-    "zh": "{users} 仅接受来自联系人和**高级功能**用户的频道邀请。"
+    "zh": "{users} 仅接受来自联系人和**认证**用户的频道邀请。"
   },
   "lng_invite_upgrade_channel_write": {
     "plural": true,
-    "zh": "{users} 仅接受来自联系人和**高级功能**用户的消息与频道邀请。"
+    "zh": "{users} 仅接受来自联系人和**认证**用户的消息与频道邀请。"
   },
   "lng_invite_upgrade_group_invite": {
     "plural": true,
-    "zh": "{users} 仅接受来自联系人和**高级功能**用户的群组邀请。"
+    "zh": "{users} 仅接受来自联系人和**认证**用户的群组邀请。"
   },
   "lng_invite_upgrade_group_write": {
     "plural": true,
-    "zh": "{users} 仅接受来自联系人和**高级功能**用户的消息与群组邀请。"
+    "zh": "{users} 仅接受来自联系人和**认证**用户的消息与群组邀请。"
   },
   "lng_invite_upgrade_or": {
     "plural": false,
@@ -12777,7 +12777,7 @@
   },
   "lng_invite_upgrade_title": {
     "plural": false,
-    "zh": "升级至高级功能"
+    "zh": "当前配额限制"
   },
   "lng_invite_upgrade_users_few": {
     "plural": false,
@@ -13157,11 +13157,11 @@
   },
   "lng_lastseen_premium_button": {
     "plural": false,
-    "zh": "订阅发电报高级功能"
+    "zh": "联系服务器管理员"
   },
   "lng_lastseen_premium_title": {
     "plural": false,
-    "zh": "升级至高级功能"
+    "zh": "当前配额限制"
   },
   "lng_lastseen_show_about": {
     "plural": false,
@@ -13237,11 +13237,11 @@
   },
   "lng_limit_download_subscribe_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报服务器配置"
   },
   "lng_limit_upload_subscribe_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报服务器配置"
   },
   "lng_limits_increase": {
     "plural": false,
@@ -14069,11 +14069,11 @@
   },
   "lng_manage_peer_reactions_paid": {
     "plural": false,
-    "zh": "启用付费表情回应"
+    "zh": "启用扩展表情回应"
   },
   "lng_manage_peer_reactions_paid_about": {
     "plural": false,
-    "zh": "开启后，订阅者可使用发电报积分对帖子作出回应。{link}"
+    "zh": "开启后，频道成员可使用扩展表情对帖子作出回应。{link}"
   },
   "lng_manage_peer_reactions_paid_link": {
     "plural": false,
@@ -14945,7 +14945,7 @@
   },
   "lng_messages_privacy_about": {
     "plural": false,
-    "zh": "您可以限制非联系人且未订阅高级功能的用户向您发送消息。"
+    "zh": "您可以限制非联系人且未认证的用户向您发送消息。"
   },
   "lng_messages_privacy_charge": {
     "plural": false,
@@ -14965,19 +14965,19 @@
   },
   "lng_messages_privacy_premium": {
     "plural": false,
-    "zh": "仅 {link} 的订阅用户可选择此项。"
+    "zh": "此项设置由 {link} 统一管理。"
   },
   "lng_messages_privacy_premium_about": {
     "plural": false,
-    "zh": "立即订阅以修改此设置，并解锁发电报高级功能的更多专属权益。"
+    "zh": "此隐私选项由服务器管理员统一管理，请联系管理员了解详情。"
   },
   "lng_messages_privacy_premium_button": {
     "plural": false,
-    "zh": "订阅发电报高级功能"
+    "zh": "联系服务器管理员"
   },
   "lng_messages_privacy_premium_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报管理员"
   },
   "lng_messages_privacy_price": {
     "plural": false,
@@ -14997,7 +14997,7 @@
   },
   "lng_messages_privacy_restricted": {
     "plural": false,
-    "zh": "我的联系人与高级功能用户"
+    "zh": "我的联系人与认证用户"
   },
   "lng_messages_privacy_subtitle": {
     "plural": false,
@@ -15277,7 +15277,7 @@
   },
   "lng_new_contact_about_status_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报"
   },
   "lng_new_contact_add": {
     "plural": false,
@@ -17137,7 +17137,7 @@
   },
   "lng_posts_need_subscribe": {
     "plural": false,
-    "zh": "全局帖子搜索属于高级功能。"
+    "zh": "全局帖子搜索受服务器策略控制。"
   },
   "lng_posts_remaining": {
     "plural": true,
@@ -17153,7 +17153,7 @@
   },
   "lng_posts_subscribe": {
     "plural": false,
-    "zh": "订阅高级功能"
+    "zh": "联系服务器管理员"
   },
   "lng_posts_subtitle": {
     "plural": false,
@@ -17441,7 +17441,7 @@
   },
   "lng_profile_gift_premium": {
     "plural": false,
-    "zh": "赠送高级功能"
+    "zh": "赠送账号权益"
   },
   "lng_profile_hide_participants": {
     "plural": false,
@@ -18073,11 +18073,11 @@
   },
   "lng_readtime_premium_button": {
     "plural": false,
-    "zh": "订阅发电报高级功能"
+    "zh": "联系服务器管理员"
   },
   "lng_readtime_premium_title": {
     "plural": false,
-    "zh": "升级至高级功能"
+    "zh": "当前配额限制"
   },
   "lng_readtime_show_about": {
     "plural": false,
@@ -18873,11 +18873,11 @@
   },
   "lng_request_user_premium_no": {
     "plural": false,
-    "zh": "该用户不能已订阅高级功能。"
+    "zh": "该用户不能具备扩展认证身份。"
   },
   "lng_request_user_premium_yes": {
     "plural": false,
-    "zh": "该用户必须已订阅高级功能。"
+    "zh": "该用户必须具备扩展认证身份。"
   },
   "lng_request_user_title": {
     "plural": false,
@@ -19145,7 +19145,7 @@
   },
   "lng_rich_paste_toast_premium_link": {
     "plural": false,
-    "zh": "订阅高级功能"
+    "zh": "联系服务器管理员"
   },
   "lng_rich_paste_toast_undo": {
     "plural": false,
@@ -19749,7 +19749,7 @@
   },
   "lng_schedule_repeat_promo_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报服务器设置"
   },
   "lng_schedule_repeat_weekly": {
     "plural": false,
@@ -20133,11 +20133,11 @@
   },
   "lng_send_as_premium_required": {
     "plural": false,
-    "zh": "订阅{link}即可在群聊中以您的频道身份发表评论。"
+    "zh": "可通过{link}配置在群聊中以频道身份发表评论。"
   },
   "lng_send_as_premium_required_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报服务器设置"
   },
   "lng_send_as_title": {
     "plural": false,
@@ -20157,7 +20157,7 @@
   },
   "lng_send_charges_stars_go": {
     "plural": false,
-    "zh": "购买积分"
+    "zh": "查看额度"
   },
   "lng_send_charges_stars_text": {
     "plural": false,
@@ -20205,15 +20205,15 @@
   },
   "lng_send_non_premium_go": {
     "plural": false,
-    "zh": "开通高级功能"
+    "zh": "联系管理员"
   },
   "lng_send_non_premium_message_toast": {
     "plural": false,
-    "zh": "**{user}** 仅接收来自联系人和 {link} 订阅者的消息。"
+    "zh": "**{user}** 仅接收来自联系人和 {link} 认证成员的消息。"
   },
   "lng_send_non_premium_message_toast_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报"
   },
   "lng_send_non_premium_story": {
     "plural": false,
@@ -20221,7 +20221,7 @@
   },
   "lng_send_non_premium_text": {
     "plural": false,
-    "zh": "订阅**高级功能**\n即可向 {user} 发送消息。"
+    "zh": "当前仅允许联系人或**认证成员**\n向 {user} 发送消息。"
   },
   "lng_send_non_premium_unlock": {
     "plural": false,
@@ -21021,7 +21021,7 @@
   },
   "lng_settings_currency": {
     "plural": false,
-    "zh": "金币收益"
+    "zh": "账号统计"
   },
   "lng_settings_current_version": {
     "plural": false,
@@ -21197,11 +21197,11 @@
   },
   "lng_settings_generic_subscribe": {
     "plural": false,
-    "zh": "订阅 {link} 以使用此设置。"
+    "zh": "请联系 {link} 以启用此设置。"
   },
   "lng_settings_generic_subscribe_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "服务器管理员"
   },
   "lng_settings_gift_premium": {
     "plural": false,
@@ -21389,7 +21389,7 @@
   },
   "lng_settings_passcode_lock_off_wallet": {
     "plural": false,
-    "zh": "您的钱包仍受此密码保护，仅关闭了启动锁定。"
+    "zh": "您的本地密钥仍受此密码保护，仅关闭了启动锁定。"
   },
   "lng_settings_passcode_title": {
     "plural": false,
@@ -21397,7 +21397,7 @@
   },
   "lng_settings_passcode_wallet_about": {
     "plural": false,
-    "zh": "此密码用于保护存储在此设备上的钱包密钥。"
+    "zh": "此密码用于保护存储在此设备上的本地密钥。"
   },
   "lng_settings_passkey_unknown": {
     "plural": false,
@@ -21593,11 +21593,11 @@
   },
   "lng_settings_privacy_premium": {
     "plural": false,
-    "zh": "仅 {link} 订阅用户可限制接收语音消息。"
+    "zh": "语音消息接收限制由 {link} 策略控制。"
   },
   "lng_settings_privacy_premium_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报服务器"
   },
   "lng_settings_privacy_title": {
     "plural": false,
@@ -22533,7 +22533,7 @@
   },
   "lng_similar_channels_premium_all_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报服务器设置"
   },
   "lng_similar_channels_show_more": {
     "plural": false,
@@ -23389,7 +23389,7 @@
   },
   "lng_stealth_mode_unlock_about": {
     "plural": false,
-    "zh": "订阅发电报高级功能，即可隐身浏览动态且不出现在浏览记录中。"
+    "zh": "当前服务器暂不支持隐身浏览动态。"
   },
   "lng_sticker_premium_text": {
     "plural": false,
@@ -24053,7 +24053,7 @@
   },
   "lng_story_entities_premium": {
     "plural": false,
-    "zh": "仅发电报高级功能订阅用户可在动态文案中使用富文本格式。"
+    "zh": "动态文案支持使用富文本格式与链接。"
   },
   "lng_story_keep": {
     "plural": false,
@@ -24149,7 +24149,7 @@
   },
   "lng_story_period_premium_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报"
   },
   "lng_story_post_as": {
     "plural": false,
@@ -24573,19 +24573,19 @@
   },
   "lng_sure_logout_wallet_local": {
     "plural": true,
-    "zh": "您有 {count} 个 Gram 钱包的密钥仅存储在此设备上，没有发电报云端备份。继续操作将销毁这些密钥，此后只能通过助记词恢复。"
+    "zh": "您有 {count} 组本地安全密钥仅存储在此设备上，没有发电报云端备份。继续操作将清除这些密钥，此后只能通过恢复短语找回。"
   },
   "lng_sure_logout_wallet_parked": {
     "plural": true,
-    "zh": "此设备还保存着另外 {count} 个 Gram 钱包的密钥。继续操作将销毁它们，只有记录了助记词才能恢复这些钱包。"
+    "zh": "此设备还保存着另外 {count} 组本地安全密钥。继续操作将清除它们，只有记录了恢复短语才能找回。"
   },
   "lng_sure_logout_wallet_rotating": {
     "plural": true,
-    "zh": "此设备上有 {count} 项钱包密钥更改尚未确认，其新密钥仅保存在本地且发电报没有备份。继续操作将销毁这些密钥——如果更改生效，只能通过新的助记词恢复该钱包。"
+    "zh": "此设备上有 {count} 项本地密钥更改尚未确认，其新密钥仅保存在本地且发电报没有备份。继续操作将清除这些密钥——如果更改生效，只能通过新的恢复短语找回。"
   },
   "lng_sure_logout_wallet_unknown": {
     "plural": false,
-    "zh": "如果此设备保存有任何 Gram 钱包密钥，继续操作将销毁它们，此后只能通过发电报备份或您的助记词恢复。"
+    "zh": "如果此设备保存有任何本地安全密钥，继续操作将清除它们，此后只能通过发电报云端备份或您的恢复短语找回。"
   },
   "lng_sure_save_language": {
     "plural": false,
@@ -24905,7 +24905,7 @@
   },
   "lng_todo_add_premium": {
     "plural": false,
-    "zh": "仅 {link} 订阅者可以添加任务。"
+    "zh": "是否可添加任务由 {link} 策略控制。"
   },
   "lng_todo_add_title": {
     "plural": false,
@@ -24961,7 +24961,7 @@
   },
   "lng_todo_create_premium": {
     "plural": false,
-    "zh": "仅 {link} 订阅者可以创建任务清单。"
+    "zh": "是否可创建任务清单由 {link} 策略控制。"
   },
   "lng_todo_create_settings": {
     "plural": false,
@@ -24981,7 +24981,7 @@
   },
   "lng_todo_mark_premium": {
     "plural": false,
-    "zh": "仅 {link} 订阅者可以将任务标记为已完成。"
+    "zh": "是否可标记任务完成由 {link} 策略控制。"
   },
   "lng_todo_mark_restricted": {
     "plural": false,
@@ -24993,7 +24993,7 @@
   },
   "lng_todo_premium_link": {
     "plural": false,
-    "zh": "发电报高级功能"
+    "zh": "发电报服务器"
   },
   "lng_todo_title": {
     "plural": false,
@@ -25657,7 +25657,7 @@
   },
   "lng_username_purchase_available": {
     "plural": false,
-    "zh": "抱歉，此链接已被注册，但可供购买。{link}"
+    "zh": "抱歉，此链接已被占用，请联系管理员处理。{link}"
   },
   "lng_username_purchase_available_link": {
     "plural": false,

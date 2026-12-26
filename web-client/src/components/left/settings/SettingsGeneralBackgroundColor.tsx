@@ -5,7 +5,9 @@ import { getActions, withGlobal } from '../../../global';
 
 import type { ThemeKey } from '../../../types';
 import type { RealTouchEvent } from '../../../util/captureEvents';
+import { SettingsScreens } from '../../../types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { buildColor, type Color, convertColor } from '../../../lib/color';
 import { selectChatWallpaperSettings, selectTheme } from '../../../global/selectors';
 import buildClassName from '../../../util/buildClassName';
@@ -19,6 +21,7 @@ import {
 import { RESET_WALLPAPER_SETTINGS } from '../../../util/wallpaper';
 
 import useFlag from '../../../hooks/useFlag';
+import useForceUpdate from '../../../hooks/useForceUpdate';
 import useHistoryBack from '../../../hooks/useHistoryBack';
 import useLastCallback from '../../../hooks/useLastCallback';
 
@@ -69,7 +72,17 @@ const SettingsGeneralBackgroundColor = ({
   theme,
   backgroundColor,
 }: OwnProps & StateProps) => {
-  const { setThemeSettings } = getActions();
+  const { setThemeSettings, openSettingsScreen } = getActions();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowChatThemes = fdbFlags.isAllowed('allow_chat_themes');
+  const allowChatThemesRef = useRef(allowChatThemes);
+  allowChatThemesRef.current = allowChatThemes;
+
+  useEffect(() => {
+    if (isActive && !allowChatThemes) {
+      openSettingsScreen({ screen: SettingsScreens.General });
+    }
+  }, [isActive, allowChatThemes, openSettingsScreen]);
 
   const themeRef = useRef<ThemeKey>();
   themeRef.current = theme;
@@ -86,6 +99,7 @@ const SettingsGeneralBackgroundColor = ({
   }, [color]);
 
   const [isDragging, markIsDragging, unmarkIsDragging] = useFlag();
+  const forceUpdate = useForceUpdate();
   const [rgbInput, setRgbInput] = useState('');
   const [hexInput, setHexInput] = useState('');
 
@@ -94,6 +108,17 @@ const SettingsGeneralBackgroundColor = ({
 
   // Setup: cache rects, subscribe for drag events
   useEffect(() => {
+    if (!allowChatThemes || !isActive || !colorPickerRef.current || !huePickerRef.current) {
+      colorCtxRef.current = undefined;
+      rectsRef.current = undefined;
+      return undefined;
+    }
+    const hadValidRects = Boolean(
+      rectsRef.current
+      && rectsRef.current.colorRect.width > 0
+      && rectsRef.current.colorRect.height > 0
+      && rectsRef.current.hueRect.width > 0,
+    );
     function updateRects() {
       const colorBounds = colorPickerRef.current!.getBoundingClientRect();
       const hueBounds = huePickerRef.current!.getBoundingClientRect();
@@ -114,11 +139,22 @@ const SettingsGeneralBackgroundColor = ({
       return rectsRef.current;
     }
 
-    updateRects();
+    const nextRects = updateRects();
+    if (
+      !hadValidRects
+      && nextRects.colorRect.width > 0
+      && nextRects.colorRect.height > 0
+      && nextRects.hueRect.width > 0
+    ) {
+      forceUpdate();
+    }
 
     function handleColorDrag(e: MouseEvent | RealTouchEvent) {
       const rects = updateRects();
       const { colorRect } = rects;
+      if (colorRect.width <= 1 || colorRect.height <= 1 || rects.hueRect.width <= 1) {
+        return true;
+      }
       const colorPosition = [
         Math.min(Math.max(0, e.pageX! - colorRect.left), colorRect.width - 1),
         Math.min(Math.max(0, e.pageY! - colorRect.top), colorRect.height - 1),
@@ -132,7 +168,7 @@ const SettingsGeneralBackgroundColor = ({
       return true;
     }
 
-    captureEvents(colorPickerRef.current!, {
+    const unbindColor = captureEvents(colorPickerRef.current!, {
       onCapture: handleColorDrag,
       onDrag: handleColorDrag,
       onRelease: unmarkIsDragging,
@@ -143,6 +179,9 @@ const SettingsGeneralBackgroundColor = ({
 
     function handleHueDrag(e: MouseEvent | RealTouchEvent) {
       const rects = updateRects();
+      if (rects.colorRect.width <= 1 || rects.colorRect.height <= 1 || rects.hueRect.width <= 1) {
+        return true;
+      }
       const { colorPosition } = buildPositionsFromColor(colorRef.current, rects);
       const huePosition = Math.min(Math.max(0, e.pageX! - rects.hueRect.left), rects.hueRect.width - 1);
 
@@ -152,7 +191,7 @@ const SettingsGeneralBackgroundColor = ({
       return true;
     }
 
-    captureEvents(huePickerRef.current!, {
+    const unbindHue = captureEvents(huePickerRef.current!, {
       onCapture: handleHueDrag,
       onDrag: handleHueDrag,
       onRelease: unmarkIsDragging,
@@ -160,10 +199,23 @@ const SettingsGeneralBackgroundColor = ({
       selectorToPreventScroll: '.SettingsGeneralBackgroundColor',
       withCursor: true,
     });
-  }, [markIsDragging, unmarkIsDragging]);
 
-  const { colorPosition = [0, 0], huePosition = 0 } = rectsRef.current
-    ? buildPositionsFromColor(color, rectsRef.current) : {};
+    return () => {
+      unbindColor?.();
+      unbindHue?.();
+      colorCtxRef.current = undefined;
+      rectsRef.current = undefined;
+    };
+  }, [allowChatThemes, isActive, markIsDragging, unmarkIsDragging]);
+
+  const hasValidRects = Boolean(
+    rectsRef.current
+    && rectsRef.current.colorRect.width > 0
+    && rectsRef.current.colorRect.height > 0
+    && rectsRef.current.hueRect.width > 0,
+  );
+  const { colorPosition = [0, 0], huePosition = 0 } = hasValidRects
+    ? buildPositionsFromColor(color, rectsRef.current!) : {};
   const hex = buildHexFromColor(color);
   const [hueCoord] = convertColor(color, 'hsv').coords;
   const hue = hueCoord || 0;
@@ -179,7 +231,7 @@ const SettingsGeneralBackgroundColor = ({
     setRgbInput(rgb.join(', '));
     setHexInput(hexColor);
 
-    if (!isFirstRunRef.current) {
+    if (!isFirstRunRef.current && allowChatThemesRef.current) {
       const patternColor = getPatternColor(color);
       // The reset removes gradient and pattern fields so the selected color remains solid
       setThemeSettings({
@@ -194,13 +246,15 @@ const SettingsGeneralBackgroundColor = ({
 
   // Redraw color picker when hue changes
   useEffect(() => {
-    drawColor(colorPickerRef.current!.firstChild as HTMLCanvasElement, hue, colorCtxRef, rectsRef);
-  }, [hue]);
+    if (!allowChatThemes || !isActive || !colorPickerRef.current) return;
+    drawColor(colorPickerRef.current.firstChild as HTMLCanvasElement, hue, colorCtxRef, rectsRef);
+  }, [allowChatThemes, isActive, hue]);
 
   // Initially draw hue picker
   useEffect(() => {
-    drawHue(huePickerRef.current!.firstChild as HTMLCanvasElement);
-  }, []);
+    if (!allowChatThemes || !isActive || !huePickerRef.current) return;
+    drawHue(huePickerRef.current.firstChild as HTMLCanvasElement);
+  }, [allowChatThemes, isActive]);
 
   const handleRgbChange = useLastCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const rgbValue = e.currentTarget.value.replace(/[^\d, ]/g, '').slice(0, RGB_INPUT_MAX_LENGTH);
@@ -246,6 +300,10 @@ const SettingsGeneralBackgroundColor = ({
     isActive,
     onBack: onReset,
   });
+
+  if (!allowChatThemes) {
+    return undefined;
+  }
 
   return (
     <div ref={containerRef} className={className}>
@@ -320,15 +378,30 @@ function drawColor(
   colorCtxRef: React.RefObject<CanvasRenderingContext2D | undefined>,
   rectsRef: React.RefObject<CanvasRects | undefined>,
 ) {
+  if (!canvas) return;
   let width: number;
   let height: number;
   let context: CanvasRenderingContext2D;
 
-  if (!colorCtxRef.current || !rectsRef.current) {
-    // First run
+  if (
+    !colorCtxRef.current
+    || !rectsRef.current
+    || !rectsRef.current.colorRect.width
+    || !rectsRef.current.colorRect.height
+    || canvas.width <= 0
+    || canvas.height <= 0
+  ) {
+    // First run or re-measure after hidden/inactive render
     width = canvas.offsetWidth;
     height = canvas.offsetHeight;
-    context = canvas.getContext('2d')!;
+    if (width <= 0 || height <= 0) {
+      return;
+    }
+    const nextContext = canvas.getContext('2d');
+    if (!nextContext) {
+      return;
+    }
+    context = nextContext;
 
     canvas.width = width;
     canvas.height = height;
@@ -337,6 +410,9 @@ function drawColor(
   } else {
     width = rectsRef.current.colorRect.width;
     height = rectsRef.current.colorRect.height;
+    if (width <= 0 || height <= 0) {
+      return;
+    }
     context = colorCtxRef.current;
   }
 
@@ -370,11 +446,14 @@ function drawColor(
 }
 
 function drawHue(canvas: HTMLCanvasElement) {
+  if (!canvas) return;
   const width = canvas.offsetWidth;
+  if (width <= 0) return;
   const height = 1;
+  const context = canvas.getContext('2d');
+  if (!context) return;
   canvas.width = width;
   canvas.height = height;
-  const context = canvas.getContext('2d')!;
 
   const imageData = context.createImageData(width, height);
   const pixels = imageData.data;

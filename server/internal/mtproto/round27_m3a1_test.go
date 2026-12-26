@@ -2263,7 +2263,7 @@ func TestRound27_Iter2_BroadcastAnonymityViewOnceAuthPrivacyAndEditGuards(t *tes
 	}
 
 	// 2c. Send view-once video document with Thumb -> burn -> verify thumb_path scrubbed (zero docFileID leak)!
-	vidBytes := []byte("0000ftypmp420000view-once-video-payload")
+	vidBytes := []byte("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomview-once-video-payload")
 	if _, err := callRPC(t, gw, s1, &tg.UploadSaveFilePartRequest{FileID: 9730205, FilePart: 0, Bytes: vidBytes}); err != nil {
 		t.Fatalf("upload video: %v", err)
 	}
@@ -3368,7 +3368,7 @@ func TestRound27_Iter3_SecurityHardeningAllEdgeCases(t *testing.T) {
 		voPhObj := voPhMsg.Media.(*tg.MessageMediaPhoto).Photo.(*tg.Photo)
 
 		if _, err := callRPC(t, gw, s1, &tg.UploadSaveFilePartRequest{
-			FileID: 974603, FilePart: 0, Bytes: []byte("0000ftypmp420000iter3-view-once-vid"),
+			FileID: 974603, FilePart: 0, Bytes: []byte("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomiter3-view-once-vid"),
 		}); err != nil {
 			t.Fatalf("upload view-once video: %v", err)
 		}
@@ -3632,7 +3632,7 @@ func TestRound27_Iter4_SHA256DedupTTLIsolationAndGranularLinkGuards(t *testing.T
 		checkRESTStatus(t, "1B-ii-legacy fresh normal photo alive", freshFromLegacyGoFID, http.StatusOK)
 
 		// 1B-iii: Permanent video to u3 -> same-bytes view-once video to u2 -> u2 burns -> u3's permanent video stays OK!
-		sharedMP4 := []byte("0000ftypmp420000r27-iter4-dedup-isolation-video-payload")
+		sharedMP4 := []byte("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomr27-iter4-dedup-isolation-video-payload")
 		if _, err := callRPC(t, gw, s1, &tg.UploadSaveFilePartRequest{FileID: 975109, FilePart: 0, Bytes: sharedMP4}); err != nil {
 			t.Fatalf("upload perm video: %v", err)
 		}

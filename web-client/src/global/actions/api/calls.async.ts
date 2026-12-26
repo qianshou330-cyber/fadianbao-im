@@ -11,6 +11,7 @@ import {
 } from '../../../lib/vibecalls';
 import { logDebugMessage } from '../../../util/debugConsole';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { callApi } from '../../../api/gramjs';
 import { addActionHandler, getGlobal, setGlobal } from '../../index';
 import {
@@ -89,14 +90,19 @@ addActionHandler('leaveGroupCall', async (global, actions, payload): Promise<voi
   }
 });
 
-addActionHandler('toggleGroupCallVideo', async (global): Promise<void> => {
+addActionHandler('toggleGroupCallVideo', async (global, actions, payload): Promise<void> => {
   const groupCall = selectActiveGroupCall(global);
   const user = selectUser(global, global.currentUserId!);
   if (!user || !groupCall) {
     return;
   }
 
-  await toggleStream('video');
+  const value = payload?.value !== undefined ? payload.value : !isStreamEnabled('video');
+  if (value && !fdbFeatureFlags.isAllowed('allow_video_call')) {
+    return;
+  }
+
+  await toggleStream('video', value);
 
   await callApi('editGroupCallParticipant', {
     call: groupCall,
@@ -170,6 +176,9 @@ addActionHandler('toggleGroupCallPresentation', async (global, actions, payload)
 
   const value = payload?.value !== undefined ? payload?.value : !isStreamEnabled('presentation');
   if (value) {
+    if (!fdbFeatureFlags.isAllowed('allow_screen_share')) {
+      return;
+    }
     const params = await startSharingScreen();
     if (!params) {
       return;
@@ -197,6 +206,11 @@ addActionHandler('connectToActiveGroupCall', async (global, actions, payload): P
   const { tabId = getCurrentTabId() } = payload || {};
   const groupCall = selectActiveGroupCall(global);
   if (!groupCall) return;
+
+  if (!fdbFeatureFlags.isAllowed('allow_group_call')) {
+    actions.leaveGroupCall({ tabId });
+    return;
+  }
 
   if (groupCall.connectionState === 'discarded') {
     actions.showNotification({ message: { key: 'VoiceChatInactive' }, tabId });

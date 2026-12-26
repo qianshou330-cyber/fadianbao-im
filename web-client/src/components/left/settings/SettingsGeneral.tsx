@@ -118,12 +118,14 @@ const SettingsGeneral = ({
           testId="text-size-slider"
           onChange={handleMessageTextSizeChange}
         />
-        <Row
-          before={<RowIcon name="appearance-filled" color="orange" />}
-          title={lang('ChatBackground')}
-          dividerInset={RowDividerInset.IconCompact}
-          onClick={() => openSettingsScreen({ screen: SettingsScreens.GeneralChatBackground })}
-        />
+        {allowChatThemes && (
+          <Row
+            before={<RowIcon name="appearance-filled" color="orange" />}
+            title={lang('ChatBackground')}
+            dividerInset={RowDividerInset.IconCompact}
+            onClick={() => openSettingsScreen({ screen: SettingsScreens.GeneralChatBackground })}
+          />
+        )}
       </Island>
 
       <IslandTitle dir={lang.isRtl ? 'rtl' : undefined}>{lang('ColorTheme')}</IslandTitle>

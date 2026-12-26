@@ -26,9 +26,13 @@ captureInitialLocation();
 
 export function resolveBrandedInitialHashTarget(navigation: string, origin: string): string | undefined {
   const cleanOrigin = origin.replace(/\/+$/, '');
-  const msgHashMatch = navigation.match(/^\/?msg\/([^/?#]+)\/(\d+)$/i);
+  const msgHashMatch = navigation.match(/^\/?msg\/([^/?#]+)\/([1-9]\d*)$/i);
   if (msgHashMatch) {
     return `${cleanOrigin}/#msg/${msgHashMatch[1]}/${msgHashMatch[2]}`;
+  }
+  const storyHashMatch = navigation.match(/^\/?u\/([^/?#]+)\/s\/([1-9]\d*)$/i);
+  if (storyHashMatch) {
+    return `https://aiwl2027.com/u/${storyHashMatch[1]}/s/${storyHashMatch[2]}`;
   }
   const brandedHashMatch = navigation.match(/^\/?(u|join|joinchat|contact|addlist|call)\/([^/?#]+)$/i);
   if (brandedHashMatch) {

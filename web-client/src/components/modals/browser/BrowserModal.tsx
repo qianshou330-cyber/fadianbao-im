@@ -30,6 +30,7 @@ import { copyTextToClipboard } from '../../../util/clipboard';
 import { getColorLuma } from '../../../util/colors';
 import { formatPercent } from '../../../util/text/textFormat';
 import windowSize from '../../../util/windowSize';
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import {
   getMiniAppOriginalUrl,
   isOfficialMiniAppBotId,
@@ -118,9 +119,14 @@ const BrowserModal = ({
     updateWebApp,
     openMoreAppsTab,
     closeMoreAppsTab,
+    closeBrowserCloseConfirmationModal,
     updateBrowserCachedPosition,
     updateBrowserCachedSize,
   } = getActions();
+
+  const fdbFlags = useFdbFeatureFlags();
+  const allowMiniApps = fdbFlags.isAllowed('allow_mini_apps');
+  const hasNotifiedMiniAppsRevokedRef = useRef(false);
 
   const [getMaximizedStateSize, setMaximizedStateSize] = useSignal(cachedSize || DEFAULT_MAXIMIZED_STATE_SIZE);
 
@@ -137,6 +143,40 @@ const BrowserModal = ({
   const {
     openedTabs, activeTabKey, openedOrderedKeys, sessionKeys, isMoreAppsTabActive,
   } = modal || {};
+
+  useEffect(() => {
+    if (allowMiniApps) {
+      hasNotifiedMiniAppsRevokedRef.current = false;
+      return;
+    }
+    const webAppKeys = openedTabs
+      ? Object.entries(openedTabs)
+        .filter(([, tab]) => tab.type === 'webApp')
+        .map(([key]) => key)
+      : [];
+    if (!webAppKeys.length && !isMoreAppsTabActive) return;
+
+    webAppKeys.forEach((key) => {
+      closeBrowserTab({ key, skipClosingConfirmation: true });
+    });
+    if (isMoreAppsTabActive) {
+      closeMoreAppsTab();
+    }
+    closeBrowserCloseConfirmationModal({});
+    if (!hasNotifiedMiniAppsRevokedRef.current) {
+      hasNotifiedMiniAppsRevokedRef.current = true;
+      showNotification({ message: '管理员已禁用小程序应用' });
+    }
+  }, [
+    allowMiniApps,
+    openedTabs,
+    isMoreAppsTabActive,
+    closeBrowserTab,
+    closeMoreAppsTab,
+    closeBrowserCloseConfirmationModal,
+    showNotification,
+  ]);
+
   const activeBrowserTab = activeTabKey ? openedTabs?.[activeTabKey] : undefined;
   const activeWebApp = activeBrowserTab?.type === 'webApp' ? activeBrowserTab.webApp : undefined;
   const instantViewFontSizePercentage = getInstantViewFontSizePercentage(instantViewFontSizeAdjust);
@@ -831,7 +871,7 @@ const BrowserModal = ({
             </Button>
           )}
 
-          {!isMoreAppsTabActive && renderMoreAppsButton()}
+          {allowMiniApps && !isMoreAppsTabActive && renderMoreAppsButton()}
 
           {!isMoreAppsTabActive && activeWebApp?.url && (
             <Button

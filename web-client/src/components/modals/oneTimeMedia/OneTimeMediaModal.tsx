@@ -1,10 +1,10 @@
-import { memo } from '../../../lib/teact/teact';
+import { memo, useEffect, useRef } from '../../../lib/teact/teact';
 import { getActions, getGlobal } from '../../../global';
 
 import type { TabState } from '../../../global/types';
 
-import { isOwnMessage } from '../../../global/helpers';
-import { selectTheme } from '../../../global/selectors';
+import { hasMessageTtl, isOwnMessage } from '../../../global/helpers';
+import { selectChatMessage, selectTheme } from '../../../global/selectors';
 import buildClassName from '../../../util/buildClassName';
 
 import useCurrentOrPrev from '../../../hooks/useCurrentOrPrev';
@@ -27,10 +27,31 @@ const OneTimeMediaModal = ({
 }: OwnProps) => {
   const {
     closeOneTimeMediaModal,
+    markMessagesRead,
   } = getActions();
 
   const lang = useLang();
   const message = useCurrentOrPrev(modal?.message, true);
+  const markedKeyRef = useRef<string>();
+
+  useEffect(() => {
+    const activeMsg = modal?.message;
+    if (!activeMsg || isOwnMessage(activeMsg) || !hasMessageTtl(activeMsg)) {
+      return;
+    }
+    const key = `${activeMsg.chatId}:${activeMsg.id}`;
+    if (markedKeyRef.current === key) return;
+    const latest = selectChatMessage(getGlobal(), activeMsg.chatId, activeMsg.id);
+    if (latest && latest.content.action?.type === 'expired') {
+      markedKeyRef.current = key;
+      return;
+    }
+    markedKeyRef.current = key;
+    markMessagesRead({
+      chatId: activeMsg.chatId,
+      messageIds: [activeMsg.id],
+    });
+  }, [modal?.message, markMessagesRead]);
 
   const {
     shouldRender,

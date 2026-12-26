@@ -263,7 +263,7 @@ const FdbCallOverlay = () => {
               >
                 {callState.isMuted ? '已静音' : '静音'}
               </button>
-              {callState.isVideo && (
+              {callState.isVideo && (isAllowed('allow_video_call') || !callState.isCameraOff) && (
                 <button
                   type="button"
                   onClick={() => void webrtcCallManager.toggleCamera()}

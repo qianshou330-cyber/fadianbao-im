@@ -1070,11 +1070,12 @@ func (s *PostgresStore) GetAuditMessage(ctx context.Context, messageID string) (
 }
 
 func (s *PostgresStore) MarkMessageEdited(ctx context.Context, messageID, newPayloadJSON, editHistoryJSON string) error {
+	linkPreviewJSON := deriveLinkPreviewJSONFromPayload(newPayloadJSON)
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE message_audit_logs
-		SET payload_json = $2, is_edited = TRUE, edit_history_json = $3
+		SET payload_json = $2, is_edited = TRUE, edit_history_json = $3, link_preview_json = $4
 		WHERE message_id = $1
-	`, messageID, newPayloadJSON, editHistoryJSON)
+	`, messageID, newPayloadJSON, editHistoryJSON, linkPreviewJSON)
 	if err != nil {
 		return err
 	}

@@ -51,7 +51,6 @@ const Reactions = ({
   metaChildren,
   observeIntersection,
   noRecentReactors,
-  isCurrentUserPremium,
   tags,
   availableReactions,
   withAnimatedEmoji,
@@ -62,7 +61,6 @@ const Reactions = ({
     addLocalPaidReaction,
     updateMiddleSearch,
     performMiddleSearch,
-    openPremiumModal,
     resetLocalPaidReactions,
     showNotification,
     openFrozenAccountModal,
@@ -118,13 +116,6 @@ const Reactions = ({
       return;
     }
     if (areTags) {
-      if (!isCurrentUserPremium) {
-        openPremiumModal({
-          initialSection: 'saved_tags',
-        });
-        return;
-      }
-
       updateMiddleSearch({ chatId: message.chatId, threadId, update: { savedTag: reaction } });
       performMiddleSearch({ chatId: message.chatId, threadId });
       return;
@@ -228,7 +219,7 @@ const Reactions = ({
             isChosen={isChosen}
             reaction={reaction.reaction as ApiReaction}
             tag={tag}
-            withContextMenu={isCurrentUserPremium}
+            withContextMenu
             onClick={handleClick}
             onRemove={handleRemoveReaction}
             observeIntersection={observeIntersection}

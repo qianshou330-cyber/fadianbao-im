@@ -146,11 +146,13 @@ export const SETTINGS_SEARCH_SECTIONS: SettingsSearchSection[] = [
     parent: SettingsScreens.General,
     titleKey: 'ChatBackground',
     keywordsKey: 'SettingsKeywordsChatBackground',
+    requires: 'isChatBackgroundAvailable',
   },
   {
     screen: SettingsScreens.GeneralChatBackgroundColor,
     parent: SettingsScreens.GeneralChatBackground,
     titleKey: 'SetColor',
+    requires: 'isChatBackgroundAvailable',
   },
   {
     screen: SettingsScreens.QuickReaction,

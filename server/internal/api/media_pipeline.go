@@ -156,25 +156,9 @@ func (s *Server) SignMediaURLIfLocal(rawURL string) string {
 	if s == nil || u == "" {
 		return u
 	}
-	idx := strings.Index(u, "/api/v1/media/")
-	if idx < 0 {
+	fid, variant := parseStrictMediaURLAPI(u)
+	if fid == "" {
 		return u
-	}
-	rest := u[idx+len("/api/v1/media/"):]
-	if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
-		rest = rest[:qIdx]
-	}
-	if hIdx := strings.IndexByte(rest, '#'); hIdx >= 0 {
-		rest = rest[:hIdx]
-	}
-	parts := strings.Split(strings.Trim(rest, "/"), "/")
-	if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
-		return u
-	}
-	fid := strings.TrimSpace(parts[0])
-	variant := ""
-	if len(parts) >= 2 {
-		variant = normalizeMediaVariant(parts[1])
 	}
 	return s.signMediaURL(fid, variant)
 }

@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	ServerVersion     = "4.6.18"
-	ServerVersionCode = 478
+	ServerVersion     = "4.6.19"
+	ServerVersionCode = 479
 )
 
 // ComputeUserFdbID returns the canonical self-owned numeric ID shared across Web, Desktop, Android, and iOS.

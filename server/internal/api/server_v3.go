@@ -2212,6 +2212,11 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	if req.JoinRequestRequired != nil && *req.JoinRequestRequired {
+		if !s.requireFeature(w, r, "allow_group_join_requests") {
+			return
+		}
+	}
 	var reqVideoFID, reqVideoURL string
 	if req.VideoFileID != nil {
 		reqVideoFID = strings.TrimSpace(*req.VideoFileID)
@@ -2892,6 +2897,10 @@ func (s *Server) handleAddChannelComment(w http.ResponseWriter, r *http.Request)
 	}
 	if code, msg := ValidateMessageLength(req.Text, false); code != "" {
 		writeValidationErr(w, code, msg)
+		return
+	}
+	if code, errMsg := s.checkGroupStructuredMediaAndLinksAllowed(r.Context(), claims, grp, false, textOrEntitiesContainURL(req.Text, nil)); code != 0 {
+		writeErr(w, code, errMsg)
 		return
 	}
 	u, _ := s.store.GetUserByUID(r.Context(), claims.UID)

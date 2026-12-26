@@ -19,8 +19,8 @@ import (
 )
 
 func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
-	if fdbLangPackVersion != 10 {
-		t.Fatalf("expected fdbLangPackVersion == 10, got %d", fdbLangPackVersion)
+	if fdbLangPackVersion != 11 {
+		t.Fatalf("expected fdbLangPackVersion == 11, got %d", fdbLangPackVersion)
 	}
 
 	gw, _, _, _, _, _, cleanup := newTestGateway(t)
@@ -66,7 +66,7 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 		}
 	}
 
-	// 3. langpack.getLangPack (tdesktop full v10 pack vs android/ios empty non-clobbering delta)
+	// 3. langpack.getLangPack (tdesktop full v11 pack vs android/ios empty non-clobbering delta)
 	lpRes, err := callRPC(t, gw, s1, &tg.LangpackGetLangPackRequest{
 		LangPack: "tdesktop",
 		LangCode: "zh-hans",
@@ -78,11 +78,11 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected *tg.LangPackDifference, got %T", lpRes)
 	}
-	if lpDiff.Version != 10 || lpDiff.FromVersion != 0 || lpDiff.LangCode != "zh-hans" {
+	if lpDiff.Version != 11 || lpDiff.FromVersion != 0 || lpDiff.LangCode != "zh-hans" {
 		t.Fatalf("unexpected tdesktop getLangPack metadata: from=%d ver=%d code=%q", lpDiff.FromVersion, lpDiff.Version, lpDiff.LangCode)
 	}
 	if len(lpDiff.Strings) < 6511 {
-		t.Fatalf("expected >= 6511 strings in tdesktop v10 pack, got %d", len(lpDiff.Strings))
+		t.Fatalf("expected >= 6511 strings in tdesktop v11 pack, got %d", len(lpDiff.Strings))
 	}
 	pluralCount := 0
 	for _, item := range lpDiff.Strings {
@@ -107,8 +107,8 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 			t.Fatalf("langpack.getLangPack(%s) failed: %v", mobPack, err)
 		}
 		mobDiff := mobRes.(*tg.LangPackDifference)
-		if mobDiff.Version != 10 || len(mobDiff.Strings) != 0 {
-			t.Fatalf("expected %s getLangPack Version=10 Strings=0, got v=%d len=%d", mobPack, mobDiff.Version, len(mobDiff.Strings))
+		if mobDiff.Version != 11 || len(mobDiff.Strings) != 0 {
+			t.Fatalf("expected %s getLangPack Version=11 Strings=0, got v=%d len=%d", mobPack, mobDiff.Version, len(mobDiff.Strings))
 		}
 	}
 
@@ -206,29 +206,7 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 		t.Fatalf("unexpected lng_premium_summary_new_badge: %q", gotFlat["lng_premium_summary_new_badge"])
 	}
 
-	// 5. langpack.getDifference: v9 -> v10 returns full pack; v10 -> v10 returns 0 strings; mobile returns 0 strings
-	diff9Res, err := callRPC(t, gw, s1, &tg.LangpackGetDifferenceRequest{
-		LangPack:    "tdesktop",
-		LangCode:    "zh-hans",
-		FromVersion: 9,
-	})
-	if err != nil {
-		t.Fatalf("langpack.getDifference(from=9) failed: %v", err)
-	}
-	diff9 := diff9Res.(*tg.LangPackDifference)
-	if diff9.FromVersion != 9 || diff9.Version != 10 || len(diff9.Strings) < 6511 {
-		t.Fatalf("expected from=9 -> v10 full pack (>=6511), got from=%d ver=%d len=%d", diff9.FromVersion, diff9.Version, len(diff9.Strings))
-	}
-	diff9Plurals := 0
-	for _, it := range diff9.Strings {
-		if _, ok := it.(*tg.LangPackStringPluralized); ok {
-			diff9Plurals++
-		}
-	}
-	if diff9Plurals < 376 {
-		t.Fatalf("expected >= 376 pluralized entries in v9->v10 diff, got %d", diff9Plurals)
-	}
-
+	// 5. langpack.getDifference: v10 -> v11 returns full pack; v11 -> v11 returns 0 strings; mobile returns 0 strings
 	diff10Res, err := callRPC(t, gw, s1, &tg.LangpackGetDifferenceRequest{
 		LangPack:    "tdesktop",
 		LangCode:    "zh-hans",
@@ -238,22 +216,44 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 		t.Fatalf("langpack.getDifference(from=10) failed: %v", err)
 	}
 	diff10 := diff10Res.(*tg.LangPackDifference)
-	if diff10.FromVersion != 10 || diff10.Version != 10 || len(diff10.Strings) != 0 {
-		t.Fatalf("expected from=10 -> v10 empty strings, got from=%d ver=%d len=%d", diff10.FromVersion, diff10.Version, len(diff10.Strings))
+	if diff10.FromVersion != 10 || diff10.Version != 11 || len(diff10.Strings) < 6511 {
+		t.Fatalf("expected from=10 -> v11 full pack (>=6511), got from=%d ver=%d len=%d", diff10.FromVersion, diff10.Version, len(diff10.Strings))
+	}
+	diff10Plurals := 0
+	for _, it := range diff10.Strings {
+		if _, ok := it.(*tg.LangPackStringPluralized); ok {
+			diff10Plurals++
+		}
+	}
+	if diff10Plurals < 376 {
+		t.Fatalf("expected >= 376 pluralized entries in v10->v11 diff, got %d", diff10Plurals)
+	}
+
+	diff11Res, err := callRPC(t, gw, s1, &tg.LangpackGetDifferenceRequest{
+		LangPack:    "tdesktop",
+		LangCode:    "zh-hans",
+		FromVersion: 11,
+	})
+	if err != nil {
+		t.Fatalf("langpack.getDifference(from=11) failed: %v", err)
+	}
+	diff11 := diff11Res.(*tg.LangPackDifference)
+	if diff11.FromVersion != 11 || diff11.Version != 11 || len(diff11.Strings) != 0 {
+		t.Fatalf("expected from=11 -> v11 empty strings, got from=%d ver=%d len=%d", diff11.FromVersion, diff11.Version, len(diff11.Strings))
 	}
 
 	for _, mobPack := range []string{"android", "ios"} {
 		mobDiffRes, err := callRPC(t, gw, s1, &tg.LangpackGetDifferenceRequest{
 			LangPack:    mobPack,
 			LangCode:    "zh-hans",
-			FromVersion: 9,
+			FromVersion: 10,
 		})
 		if err != nil {
-			t.Fatalf("langpack.getDifference(%s, from=9) failed: %v", mobPack, err)
+			t.Fatalf("langpack.getDifference(%s, from=10) failed: %v", mobPack, err)
 		}
 		mobDiff := mobDiffRes.(*tg.LangPackDifference)
-		if mobDiff.Version != 10 || len(mobDiff.Strings) != 0 {
-			t.Fatalf("expected %s diff Version=10 Strings=0, got v=%d len=%d", mobPack, mobDiff.Version, len(mobDiff.Strings))
+		if mobDiff.Version != 11 || len(mobDiff.Strings) != 0 {
+			t.Fatalf("expected %s diff Version=11 Strings=0, got v=%d len=%d", mobPack, mobDiff.Version, len(mobDiff.Strings))
 		}
 	}
 }
@@ -387,10 +387,13 @@ func parseWindowsLangStrings(path string) (map[string]winLangBase, error) {
 }
 
 func TestRound27_LangPackV10_ZeroCommercialBrandLeaks(t *testing.T) {
-	commRe := regexp.MustCompile(`(?i)cocoon\.org|cocoon|telegram\.org|telegram|t\.me|fragment|toncoin|\bton\b|stars|premium`)
+	commRe := regexp.MustCompile(`(?i)cocoon\.org|cocoon|telegram\.org|telegram|t\.me|fragment|toncoin|\bton\b|stars|premium|gram`)
 	bannedLiterals := []string{
 		"ANGLE", "Direct3D", "OpenGL", "MTProxy", "无效 JSON",
 		"发电报 API", "Fragment", "Toncoin", "{telegram}", "telegram.org",
+		"Gram", "钱包", "助记词", "区块链", "高级功能", "付费", "内购", "会员", "充值",
+		"订阅发电报高级功能", "订阅高级功能", "开通高级功能", "升级至高级功能",
+		"购买积分", "金币收益", "可供购买", "专属特权", "订阅费用", "订阅续费", "付费订阅",
 	}
 
 	checkValue := func(src, key, val string) {

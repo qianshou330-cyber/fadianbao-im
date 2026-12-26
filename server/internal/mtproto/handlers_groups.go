@@ -2668,6 +2668,49 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Chats:   []tg.ChatClass{ch},
 			Date:    int(time.Now().Unix()),
 		}, true, nil
+
+	case tg.ChannelsGetAdminedPublicChannelsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChannelsGetAdminedPublicChannelsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		chats := make([]tg.ChatClass, 0)
+		if !req.ByLocation && g.store != nil {
+			groups, _ := g.store.ListGroupsForUser(r.ctx, me.UID)
+			for i := range groups {
+				grp := &groups[i]
+				if strings.TrimSpace(grp.PublicUsername) == "" {
+					continue
+				}
+				if req.ForPersonal && grp.Kind != models.GroupKindChannel {
+					continue
+				}
+				if !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
+					continue
+				}
+				chats = append(chats, g.mapChannel(r.ctx, grp, me.UID))
+			}
+		}
+		return &tg.MessagesChats{Chats: chats}, true, nil
+
+	case tg.ChannelsCheckSearchPostsFloodRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.ChannelsCheckSearchPostsFloodRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		return &tg.SearchPostsFlood{
+			QueryIsFree: true,
+			TotalDaily:  100,
+			Remains:     100,
+			StarsAmount: 0,
+		}, true, nil
 	}
 	return nil, false, nil
 }

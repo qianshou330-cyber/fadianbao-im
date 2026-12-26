@@ -14,6 +14,7 @@ import (
 
 	"fadianbao/server/internal/models"
 	"fadianbao/server/internal/sfu"
+	"fadianbao/server/internal/wshub"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
@@ -318,7 +319,7 @@ func hydratePeerMetaFromStore(gc *models.GroupCall, p models.GroupCallParticipan
 		PresentationSSRCs:      presSSRCs,
 		PresentationSSRCGroups: filterNonAudioSSRCGroups(ssrcBlob.PresentationSSRCGroups, audioU32),
 		Muted:                  p.IsMuted,
-		CanSelfUnmute:          p.CanSelfUnmute || !p.IsMuted || p.UID == gc.CreatorUID,
+		CanSelfUnmute:          p.CanSelfUnmute || !p.IsMuted,
 		RaiseHandRating:        p.RaiseHandRating,
 		VideoOn:                p.IsVideoOn,
 		VideoPaused:            p.VideoPaused,
@@ -330,7 +331,52 @@ func hydratePeerMetaFromStore(gc *models.GroupCall, p models.GroupCallParticipan
 	}
 }
 
-func (g *Gateway) ensureGroupCallMetaLocked(gc *models.GroupCall) *mtGroupCallMeta {
+func (g *Gateway) syncGroupCallMetaFromStoreLocked(meta *mtGroupCallMeta, gc *models.GroupCall) map[string]int {
+	if meta == nil || gc == nil {
+		return nil
+	}
+	if gc.Title != "" {
+		meta.Title = gc.Title
+	}
+	meta.JoinMuted = gc.JoinMuted
+	meta.MessagesEnabled = false
+	if gc.Version > meta.Version {
+		meta.Version = gc.Version
+	}
+	if meta.Peers == nil {
+		meta.Peers = make(map[string]*mtGroupCallPeerMeta, len(gc.Participants))
+	}
+	storeUIDs := make(map[string]struct{}, len(gc.Participants))
+	for _, p := range gc.Participants {
+		storeUIDs[p.UID] = struct{}{}
+		hydrated := hydratePeerMetaFromStore(gc, p)
+		if prev := meta.Peers[p.UID]; prev != nil {
+			hydrated.VolumeByAdmin = prev.VolumeByAdmin
+			hydrated.VideoJoined = prev.VideoJoined
+			if prev.ActiveDate > hydrated.ActiveDate {
+				hydrated.ActiveDate = prev.ActiveDate
+			}
+		}
+		meta.Peers[p.UID] = hydrated
+	}
+	var leftPeers map[string]int
+	for uid, prev := range meta.Peers {
+		if _, alive := storeUIDs[uid]; !alive {
+			if leftPeers == nil {
+				leftPeers = make(map[string]int)
+			}
+			src := 0
+			if prev != nil {
+				src = prev.Source
+			}
+			leftPeers[uid] = src
+			delete(meta.Peers, uid)
+		}
+	}
+	return leftPeers
+}
+
+func (g *Gateway) ensureAndSyncGroupCallMetaLocked(gc *models.GroupCall) (*mtGroupCallMeta, map[string]int) {
 	if g.groupCallByID == nil {
 		g.groupCallByID = make(map[int64]*mtGroupCallMeta)
 	}
@@ -338,23 +384,9 @@ func (g *Gateway) ensureGroupCallMetaLocked(gc *models.GroupCall) *mtGroupCallMe
 		g.groupCallByCallID = make(map[string]*mtGroupCallMeta)
 	}
 	if existing, ok := g.groupCallByCallID[gc.CallID]; ok && existing != nil {
-		if gc.Title != "" && existing.Title == "" {
-			existing.Title = gc.Title
-		}
-		if gc.Version > existing.Version {
-			existing.Version = gc.Version
-		}
-		existing.MessagesEnabled = false
-		if existing.Peers == nil {
-			existing.Peers = make(map[string]*mtGroupCallPeerMeta)
-		}
-		for _, p := range gc.Participants {
-			if _, exists := existing.Peers[p.UID]; !exists {
-				existing.Peers[p.UID] = hydratePeerMetaFromStore(gc, p)
-			}
-		}
+		leftPeers := g.syncGroupCallMetaFromStoreLocked(existing, gc)
 		g.groupCallByID[existing.IntID] = existing
-		return existing
+		return existing, leftPeers
 	}
 	intID := gc.IntID
 	if intID == 0 {
@@ -384,6 +416,11 @@ func (g *Gateway) ensureGroupCallMetaLocked(gc *models.GroupCall) *mtGroupCallMe
 	}
 	g.groupCallByID[intID] = m
 	g.groupCallByCallID[gc.CallID] = m
+	return m, nil
+}
+
+func (g *Gateway) ensureGroupCallMetaLocked(gc *models.GroupCall) *mtGroupCallMeta {
+	m, _ := g.ensureAndSyncGroupCallMetaLocked(gc)
 	return m
 }
 
@@ -475,6 +512,9 @@ func (g *Gateway) lookupGroupCallMeta(ctx context.Context, input tg.InputGroupCa
 	if err != nil || gc == nil || !gc.IsActive {
 		return nil, nil, tgerr.New(400, "GROUPCALL_INVALID")
 	}
+	g.groupCallsMu.Lock()
+	g.syncGroupCallMetaFromStoreLocked(meta, gc)
+	g.groupCallsMu.Unlock()
 	return meta, gc, nil
 }
 
@@ -651,7 +691,7 @@ func (g *Gateway) buildTGGroupCallParticipantsDetailed(ctx context.Context, meta
 			joinedAt = int(time.Now().Unix())
 		}
 
-		canSelfUnmute := p.CanSelfUnmute || !p.IsMuted || p.UID == gc.CreatorUID
+		canSelfUnmute := p.CanSelfUnmute || !p.IsMuted
 
 		gp := tg.GroupCallParticipant{
 			Muted:         p.IsMuted,
@@ -878,6 +918,14 @@ func (g *Gateway) broadcastMTGroupCallUpdate(ctx context.Context, exclude sessio
 }
 
 func (g *Gateway) broadcastMTGroupCallParticipants(ctx context.Context, exclude sessionKey, grp *models.Group, meta *mtGroupCallMeta, gc *models.GroupCall, leftUID string, leftSource int) {
+	var leftPeers map[string]int
+	if leftUID != "" {
+		leftPeers = map[string]int{leftUID: leftSource}
+	}
+	g.broadcastMTGroupCallParticipantsWithLeft(ctx, exclude, grp, meta, gc, leftPeers)
+}
+
+func (g *Gateway) broadcastMTGroupCallParticipantsWithLeft(ctx context.Context, exclude sessionKey, grp *models.Group, meta *mtGroupCallMeta, gc *models.GroupCall, leftPeers map[string]int) {
 	if grp == nil {
 		return
 	}
@@ -889,24 +937,39 @@ func (g *Gateway) broadcastMTGroupCallParticipants(ctx context.Context, exclude 
 	g.pushUpdatesToUsers(uids, exclude, func(sessCtx context.Context, targetUID string) tg.UpdatesClass {
 		u, _ := g.store.GetUserByUID(sessCtx, targetUID)
 		parts, users, ver := g.buildTGGroupCallParticipants(sessCtx, meta, gc, u)
-		if leftUID != "" {
-			leftTGID := g.idMap.UserID(sessCtx, g.store, leftUID)
-			if lu, err := g.store.GetUserByUID(sessCtx, leftUID); err == nil && lu != nil {
-				tu := g.mapUser(sessCtx, lu, targetUID, lu.UID == targetUID)
-				leftTGID = tu.ID
-				users = append(users, tu)
+		if len(leftPeers) > 0 {
+			seenUserIDs := make(map[int64]struct{}, len(users))
+			for _, uc := range users {
+				if tu, ok := uc.(*tg.User); ok && tu != nil {
+					seenUserIDs[tu.ID] = struct{}{}
+				}
 			}
-			src := leftSource
-			if src == 0 {
-				src = deterministicPeerSSRC(gc.CallID, leftUID)
+			nowSec := int(time.Now().Unix())
+			for leftUID, leftSource := range leftPeers {
+				if leftUID == "" {
+					continue
+				}
+				leftTGID := g.idMap.UserID(sessCtx, g.store, leftUID)
+				if lu, err := g.store.GetUserByUID(sessCtx, leftUID); err == nil && lu != nil {
+					tu := g.mapUser(sessCtx, lu, targetUID, lu.UID == targetUID)
+					leftTGID = tu.ID
+					if _, dup := seenUserIDs[tu.ID]; !dup {
+						seenUserIDs[tu.ID] = struct{}{}
+						users = append(users, tu)
+					}
+				}
+				src := leftSource
+				if src == 0 {
+					src = deterministicPeerSSRC(gc.CallID, leftUID)
+				}
+				parts = append(parts, tg.GroupCallParticipant{
+					Left:   true,
+					Self:   leftUID == targetUID,
+					Peer:   &tg.PeerUser{UserID: leftTGID},
+					Date:   nowSec,
+					Source: src,
+				})
 			}
-			parts = append(parts, tg.GroupCallParticipant{
-				Left:   true,
-				Self:   leftUID == targetUID,
-				Peer:   &tg.PeerUser{UserID: leftTGID},
-				Date:   int(time.Now().Unix()),
-				Source: src,
-			})
 		}
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{
@@ -919,6 +982,39 @@ func (g *Gateway) broadcastMTGroupCallParticipants(ctx context.Context, exclude 
 			Users: users,
 			Date:  int(time.Now().Unix()),
 		}
+	})
+}
+
+// pushHubGroupCallEvent notifies Web A (via wshub.Hub) of MTProto-originated group call state changes.
+// MUST be called strictly outside g.groupCallsMu; carries origin="mtproto" to prevent MTProto bridge echo loops.
+func (g *Gateway) pushHubGroupCallEvent(ctx context.Context, eventType string, grp *models.Group, gc *models.GroupCall) {
+	if g.hub == nil || gc == nil {
+		return
+	}
+	groupID := gc.GroupID
+	if groupID == "" && grp != nil {
+		groupID = grp.GroupID
+	}
+	if groupID == "" {
+		return
+	}
+	uids := g.groupMemberUIDs(ctx, groupID, nil)
+	if len(uids) == 0 {
+		return
+	}
+	payload, err := json.Marshal(map[string]any{
+		"call":   gc,
+		"origin": "mtproto",
+	})
+	if err != nil {
+		return
+	}
+	g.hub.PushToUIDs(uids, wshub.Event{
+		Type:        eventType,
+		ChannelID:   groupID,
+		ChannelType: models.ChannelTypeGroup,
+		Payload:     payload,
+		Timestamp:   time.Now().UnixMilli(),
 	})
 }
 
@@ -994,6 +1090,7 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 			_, _ = sc.CreateRoom(r.ctx, sfu.CreateRoomRequest{RoomID: gc.CallID, Title: title})
 		}
 		g.broadcastMTGroupCallUpdate(r.ctx, reqSessionKey(r), grp, meta, gc, false, 0)
+		g.pushHubGroupCallEvent(r.ctx, "group_call.updated", grp, gc)
 		chanTGID := g.idMap.GroupID(r.ctx, g.store, gid)
 		callObj := g.buildTGGroupCallObject(r.ctx, meta, gc, me, grp)
 		var chats []tg.ChatClass
@@ -1080,6 +1177,21 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 			src = deterministicPeerSSRC(gc.CallID, me.UID)
 		}
 
+		isMgrOrAdmin := (grp != nil && g.isGroupManager(r.ctx, grp, me)) || models.IsAdminRole(me.Role)
+		g.groupCallsMu.RLock()
+		joinMuted := gc.JoinMuted || meta.JoinMuted
+		g.groupCallsMu.RUnlock()
+		wasAdminMuted := false
+		for _, sp := range gc.Participants {
+			if sp.UID == me.UID && sp.IsMuted && !sp.CanSelfUnmute {
+				wasAdminMuted = true
+				break
+			}
+		}
+		forceMuted := !isMgrOrAdmin && (joinMuted || wasAdminMuted)
+		effectiveMuted := req.Muted || forceMuted
+		canSelfUnmute := isMgrOrAdmin || (!joinMuted && !wasAdminMuted)
+
 		var connRespJSON string
 		sc := g.groupCallSFUClient()
 		if sc == nil {
@@ -1089,7 +1201,7 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 		joinResp, sfuErr := sc.JoinTelegramPeer(r.ctx, gc.CallID, sfu.JoinTelegramPeerRequest{
 			PeerID:               me.UID,
 			UserID:               me.UID,
-			Muted:                req.Muted,
+			Muted:                effectiveMuted,
 			HasVideo:             wantVideo,
 			OfferIncludeVideo:    true,
 			DisallowVideo:        !allowVideo,
@@ -1117,21 +1229,20 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 			videoGroups, videoSSRCs = collectMTJoinSSRCGroups(parsedPayload, outAudioSSRC)
 		}
 
-		updated, err := g.store.JoinGroupCall(r.ctx, gc.CallID, me.UID, req.Muted, wantVideo)
+		updated, err := g.store.JoinGroupCall(r.ctx, gc.CallID, me.UID, effectiveMuted, wantVideo)
 		if err != nil {
 			_, _ = sc.LeavePeer(r.ctx, gc.CallID, sfu.LeavePeerRequest{PeerID: me.UID})
 			return nil, true, tgerr.New(500, "GROUPCALL_JOIN_FAILED")
 		}
 		nowUnix := int(time.Now().Unix())
 		g.groupCallsMu.Lock()
-		canSelfUnmute := !meta.JoinMuted || (grp != nil && g.isGroupManager(r.ctx, grp, me)) || models.IsAdminRole(me.Role)
 		pm := &mtGroupCallPeerMeta{
 			UID:               me.UID,
 			Source:            src,
 			OutboundAudioSSRC: outAudioSSRC,
 			VideoSSRCs:        videoSSRCs,
 			VideoSSRCGroups:   cloneMTSSRCGroups(videoGroups),
-			Muted:             req.Muted,
+			Muted:             effectiveMuted,
 			CanSelfUnmute:     canSelfUnmute,
 			VideoJoined:       videoJoined,
 			VideoOn:           wantVideo,
@@ -1152,6 +1263,7 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 		}
 
 		g.broadcastMTGroupCallParticipants(r.ctx, reqSessionKey(r), grp, meta, updated, "", 0)
+		g.pushHubGroupCallEvent(r.ctx, "group_call.updated", grp, updated)
 		parts, users, _ := g.buildTGGroupCallParticipants(r.ctx, meta, updated, me)
 		var chats []tg.ChatClass
 		if grp != nil {
@@ -1237,9 +1349,11 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 				dur = 0
 			}
 			g.broadcastMTGroupCallUpdate(r.ctx, reqSessionKey(r), grp, meta, updated, true, dur)
+			g.pushHubGroupCallEvent(r.ctx, "group_call.ended", grp, updated)
 		} else if updated != nil {
 			g.persistGroupCallMeta(r.ctx, meta, updated)
 			g.broadcastMTGroupCallParticipants(r.ctx, reqSessionKey(r), grp, meta, updated, me.UID, leftSrc)
+			g.pushHubGroupCallEvent(r.ctx, "group_call.updated", grp, updated)
 		}
 		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
 
@@ -1281,6 +1395,7 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 			dur = 0
 		}
 		g.broadcastMTGroupCallUpdate(r.ctx, reqSessionKey(r), grp, meta, gc, true, dur)
+		g.pushHubGroupCallEvent(r.ctx, "group_call.ended", grp, gc)
 		chanTGID := g.idMap.GroupID(r.ctx, g.store, gc.GroupID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{
@@ -1431,9 +1546,11 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 
+		var existingP models.GroupCallParticipant
 		targetInCall := false
 		for _, sp := range gc.Participants {
 			if sp.UID == targetUID {
+				existingP = sp
 				targetInCall = true
 				break
 			}
@@ -1441,11 +1558,20 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 		if !targetInCall {
 			return nil, true, tgerr.New(400, "USER_NOT_PARTICIPANT")
 		}
+		// SRV-07: Non-admin editing another participant's playback volume is strictly local-only;
+		// acknowledge without mutating shared pm.Volume, persisting to store, bumping Version, or broadcasting.
+		if targetUID != me.UID && !isMgrOrAdmin && onlyVolumeEdit {
+			return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+		}
 
 		var mutedPtr, handPtr, videoPtr *bool
 		if req.Flags.Has(0) {
 			v := req.Muted
 			mutedPtr = &v
+		}
+		// SRV-06: Enforce admin mute / join_muted (can_self_unmute=false) against non-admin self-unmute.
+		if mutedPtr != nil && !*mutedPtr && targetUID == me.UID && !isMgrOrAdmin && existingP.IsMuted && !existingP.CanSelfUnmute {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		if req.Flags.Has(2) {
 			v := req.RaiseHand
@@ -1583,6 +1709,7 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 		}
 
 		g.broadcastMTGroupCallParticipants(r.ctx, reqSessionKey(r), grp, meta, updated, "", 0)
+		g.pushHubGroupCallEvent(r.ctx, "group_call.updated", grp, updated)
 		parts, users, _ := g.buildTGGroupCallParticipants(r.ctx, meta, updated, me)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{
@@ -1629,6 +1756,7 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 			gc = refreshed
 		}
 		g.broadcastMTGroupCallUpdate(r.ctx, reqSessionKey(r), grp, meta, gc, false, 0)
+		g.pushHubGroupCallEvent(r.ctx, "group_call.updated", grp, gc)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{
 				&tg.UpdateGroupCall{
@@ -1676,6 +1804,7 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 			gc = refreshed
 		}
 		g.broadcastMTGroupCallUpdate(r.ctx, reqSessionKey(r), grp, meta, gc, false, 0)
+		g.pushHubGroupCallEvent(r.ctx, "group_call.updated", grp, gc)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{
 				&tg.UpdateGroupCall{
@@ -1862,6 +1991,7 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 		}
 
 		g.broadcastMTGroupCallParticipants(r.ctx, reqSessionKey(r), grp, meta, updated, "", 0)
+		g.pushHubGroupCallEvent(r.ctx, "group_call.updated", grp, updated)
 		parts, users, _ := g.buildTGGroupCallParticipants(r.ctx, meta, updated, me)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{
@@ -1952,6 +2082,7 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 		}
 
 		g.broadcastMTGroupCallParticipants(r.ctx, reqSessionKey(r), grp, meta, updated, "", 0)
+		g.pushHubGroupCallEvent(r.ctx, "group_call.updated", grp, updated)
 		parts, users, _ := g.buildTGGroupCallParticipants(r.ctx, meta, updated, me)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{

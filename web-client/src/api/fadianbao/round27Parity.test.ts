@@ -48,7 +48,7 @@ function resetFlagsToDefaults() {
   });
 }
 
-describe('Round 27 Web A v4.6.18 Parity Suite', () => {
+describe('Round 27 Web A v4.6.19 Parity Suite', () => {
   beforeEach(() => {
     resetFlagsToDefaults();
   });
@@ -62,11 +62,11 @@ describe('Round 27 Web A v4.6.18 Parity Suite', () => {
   });
 
   describe('1. Version bump & 64 boolean feature flags', () => {
-    it('bumps version to 4.6.18 in appUpdater and public/fdb-version.json', () => {
-      expect(FDB_CLIENT_VERSION).toBe('4.6.18');
+    it('bumps version to 4.6.19 in appUpdater and public/fdb-version.json', () => {
+      expect(FDB_CLIENT_VERSION).toBe('4.6.19');
       const manifest = JSON.parse(readFileSync(VERSION_MANIFEST_PATH, 'utf8'));
-      expect(manifest.version).toBe('4.6.18');
-      expect(String(manifest.changelog)).toContain('v4.6.18');
+      expect(manifest.version).toBe('4.6.19');
+      expect(String(manifest.changelog)).toContain('v4.6.19');
     });
 
     it('defines exactly 64 boolean flags with locked defaults and global non-bypass on allow_custom_proxy', () => {
@@ -266,7 +266,8 @@ describe('Round 27 Web A v4.6.18 Parity Suite', () => {
       expect(restFwd.forwardInfo?.hiddenUserName).toBe('External Sender');
       expect(restFwd.forwardInfo?.isChannelPost).toBe(false);
 
-      const channelFwd = mapGoAuditMessageToApiMessage({
+      // Signed broadcast channel post (Contract W1-5 / WEB-08)
+      const signedBroadcastFwd = mapGoAuditMessageToApiMessage({
         message_id: 'm_fwd_3',
         tg_msg_id: 203,
         channel_id: 'g_fwd',
@@ -276,19 +277,65 @@ describe('Round 27 Web A v4.6.18 Parity Suite', () => {
         payload_json: JSON.stringify({
           type: 1,
           text: 'channel post',
+          fwd_from_is_broadcast: true,
           fwd_from_channel_id: 'g_news',
           fwd_from_post_id: 77,
           fwd_from_name: 'News Desk',
+          fwd_post_author: 'Editor A',
         }),
       }, tgChatId, 'u_me', 'g_fwd');
 
-      expect(channelFwd.forwardInfo).toMatchObject({
+      expect(signedBroadcastFwd.forwardInfo).toMatchObject({
         isChannelPost: true,
         fromChatId: goGroupIdToTgId('g_news'),
         fromId: goGroupIdToTgId('g_news'),
         channelPostId: 77,
-        postAuthorTitle: 'News Desk',
+        postAuthorTitle: 'Editor A',
       });
+
+      // Unsigned broadcast channel post (never duplicate channel name as postAuthorTitle)
+      const unsignedBroadcastFwd = mapGoAuditMessageToApiMessage({
+        message_id: 'm_fwd_4',
+        tg_msg_id: 204,
+        channel_id: 'g_fwd',
+        channel_type: 2,
+        from_uid: 'u_bob',
+        msg_type: 1,
+        payload_json: JSON.stringify({
+          type: 1,
+          text: 'unsigned channel post',
+          fwd_from_is_broadcast: true,
+          fwd_from_channel_id: 'g_news',
+          fwd_from_post_id: 78,
+          fwd_from_name: 'News Desk',
+        }),
+      }, tgChatId, 'u_me', 'g_fwd');
+
+      expect(unsignedBroadcastFwd.forwardInfo?.isChannelPost).toBe(true);
+      expect(unsignedBroadcastFwd.forwardInfo?.fromId).toBe(goGroupIdToTgId('g_news'));
+      expect(unsignedBroadcastFwd.forwardInfo?.postAuthorTitle).toBeUndefined();
+
+      // Non-broadcast group forward (isChannelPost must be false and fromId prefers fwd_from_uid)
+      const groupFwd = mapGoAuditMessageToApiMessage({
+        message_id: 'm_fwd_5',
+        tg_msg_id: 205,
+        channel_id: 'g_fwd',
+        channel_type: 2,
+        from_uid: 'u_bob',
+        msg_type: 1,
+        payload_json: JSON.stringify({
+          type: 1,
+          text: 'group forward',
+          fwd_from_channel_id: 'g_grp',
+          fwd_from_uid: 'u_orig',
+          fwd_from_name: 'Alice',
+        }),
+      }, tgChatId, 'u_me', 'g_fwd');
+
+      expect(groupFwd.forwardInfo?.isChannelPost).toBe(false);
+      expect(groupFwd.forwardInfo?.fromChatId).toBe(goGroupIdToTgId('g_grp'));
+      expect(groupFwd.forwardInfo?.fromId).toBe(goUserIdToTgId('u_orig'));
+      expect(groupFwd.forwardInfo?.postAuthorTitle).toBeUndefined();
     });
 
     it('maps msgType=12 dice, msgType=3 audio vs document, msgType=4 real waveform, msgType=10/call_event phoneCall, Blockquote canCollapse, comments, location, contact, and session dedup', () => {
@@ -1005,7 +1052,7 @@ describe('Round 27 Web A v4.6.18 Parity Suite', () => {
       });
       const origFetch = globalThis.fetch;
       globalThis.fetch = vi.fn().mockImplementation(
-        () => Promise.resolve(new Response(new Blob(['fake-jpeg-bytes'], { type: 'image/jpeg' }))),
+        () => Promise.resolve(new Response('fake-jpeg-bytes', { headers: { 'content-type': 'image/jpeg' } })),
       ) as any;
       try {
         await dispatchFdbMethod('editMessage', [{

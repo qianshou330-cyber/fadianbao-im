@@ -14,6 +14,7 @@ import { applyPerformanceSettings } from '../../../util/perfomanceSettings';
 import switchTheme, { hasActiveThemeTransition } from '../../../util/switchTheme';
 import { buildThemePalette, isThemePaletteTransitionSafe, updatePeerColors } from '../../../util/theme';
 import { removeWallpaperBlobIfUnused, updateSelectedWallpaperBlobs } from '../../../util/wallpaper/storage';
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { callApi, setShouldEnableDebugLog } from '../../../api/gramjs';
 import { addTabStateResetterAction } from '../../helpers/meta';
 import {
@@ -249,6 +250,12 @@ addActionHandler('openLeftColumnContent', (global, actions, payload): ActionRetu
 addActionHandler('openSettingsScreen', (global, actions, payload): ActionReturnType => {
   const { screen, highlight, tabId = getCurrentTabId() } = payload;
   const tabState = selectTabState(global, tabId);
+  const isBackgroundBlocked = (
+    screen === SettingsScreens.GeneralChatBackground
+    || screen === SettingsScreens.GeneralChatBackgroundColor
+  ) && !fdbFeatureFlags.isAllowed('allow_chat_themes');
+  const effectiveScreen = isBackgroundBlocked ? SettingsScreens.General : screen;
+  const effectiveHighlight = isBackgroundBlocked ? undefined : highlight;
 
   actions.loadPrivacySettings({ skipIfCached: true });
   // Force settings only if new screen is passed, do not on resets
@@ -256,8 +263,8 @@ addActionHandler('openSettingsScreen', (global, actions, payload): ActionReturnT
   return updateTabState(global, {
     leftColumn: {
       ...tabState.leftColumn,
-      settingsScreen: screen || SettingsScreens.Main,
-      settingsHighlight: highlight,
+      settingsScreen: effectiveScreen || SettingsScreens.Main,
+      settingsHighlight: effectiveHighlight,
     },
   }, tabId);
 });

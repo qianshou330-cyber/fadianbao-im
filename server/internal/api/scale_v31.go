@@ -1138,6 +1138,7 @@ func (s *Server) handleRescheduleMessage(w http.ResponseWriter, r *http.Request)
 			effMsgType = models.MsgTypeText
 		}
 		isGIF := false
+		hasBuiltinGIFRef := false
 		fid, _ := req.Payload["file_id"].(string)
 		rawURL, _ := req.Payload["url"].(string)
 		if strings.TrimSpace(fid) != "" || strings.TrimSpace(rawURL) != "" {
@@ -1161,6 +1162,8 @@ func (s *Server) handleRescheduleMessage(w http.ResponseWriter, r *http.Request)
 				Kind:         firstStringField(req.Payload, "kind"),
 				IsGIF:        req.Payload["is_gif"] == true,
 				IsAnimated:   req.Payload["is_animated"] == true,
+				IsRound:      req.Payload["is_round"] == true || req.Payload["round_message"] == true,
+				IsOriginal:   req.Payload["is_original"] == true,
 				NoSound:      req.Payload["no_sound"] == true,
 				ThumbURL:     firstStringField(req.Payload, "thumb_url"),
 				PreviewURL:   firstStringField(req.Payload, "preview_url"),
@@ -1170,10 +1173,25 @@ func (s *Server) handleRescheduleMessage(w http.ResponseWriter, r *http.Request)
 				HasSpoiler:   hasSpoilerPtr,
 			}
 			var ok bool
-			effMsgType, isGIF, ok = s.validateAndApplyReplacementMedia(w, r, claims, existing, patch)
+			effMsgType, isGIF, hasBuiltinGIFRef, ok = s.validateAndApplyReplacementMediaWithGIFRef(w, r, claims, existing, patch)
 			if !ok {
 				return
 			}
+		} else {
+			hasBuiltinGIFRef = hasPayloadBuiltinGIFRef(existing)
+			existingMF, _ := s.resolvePayloadMapMediaFile(r.Context(), existing)
+			isGIF = s.isAuthoritativeGIFMedia(
+				r.Context(),
+				effMsgType,
+				existingMF,
+				existing["is_gif"] == true || existing["is_animated"] == true,
+				firstStringField(existing, "kind"),
+				firstStringField(existing, "mime_type"),
+				firstStringField(existing, "builtin_gif_id"),
+				firstStringField(existing, "url"),
+				firstStringField(existing, "media_url"),
+				existing,
+			)
 		}
 		if txt, hasTxt := req.Payload["text"].(string); hasTxt {
 			existing["text"] = txt
@@ -1195,7 +1213,17 @@ func (s *Server) handleRescheduleMessage(w http.ResponseWriter, r *http.Request)
 		}
 		if sm.ChannelType == models.ChannelTypeGroup {
 			if g, gErr := s.store.GetGroup(r.Context(), sm.ChannelID); gErr == nil && g != nil {
+				hasLink := existing["link_preview"] != nil || textOrEntitiesContainURL(firstStringField(existing, "text"), existing["entities"])
+				if code, errMsg := s.checkGroupStructuredMediaAndLinksAllowed(r.Context(), claims, g, false, hasLink); code != 0 {
+					writeErr(w, code, errMsg)
+					return
+				}
 				if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, g, effMsgType, isGIF, false); code != 0 {
+					writeErr(w, code, errMsg)
+					return
+				}
+				reschedMF, _ := s.resolvePayloadMapMediaFile(r.Context(), existing)
+				if code, errMsg := s.checkGroupPayloadMediaRestrictions(r.Context(), claims, g, existing, reschedMF, hasBuiltinGIFRef); code != 0 {
 					writeErr(w, code, errMsg)
 					return
 				}

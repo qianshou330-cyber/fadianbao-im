@@ -3144,7 +3144,9 @@ export interface ActionPayloads {
     isPageUnload?: boolean;
   } & WithTabId) | undefined;
 
-  toggleGroupCallVideo: undefined;
+  toggleGroupCallVideo: {
+    value?: boolean;
+  } | undefined;
   requestToSpeak: {
     value: boolean;
   } | undefined;

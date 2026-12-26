@@ -4,6 +4,7 @@ import { getActions } from '../../../../global';
 
 import type { Signal } from '../../../../util/signals';
 
+import { useFdbFeatureFlags } from '../../../../api/fadianbao/featureFlags';
 import { requestMeasure } from '../../../../lib/fasterdom/fasterdom';
 import { IS_ANDROID, IS_TOUCH_ENV } from '../../../../util/browser/windowEnvironment';
 import { captureEvents, SwipeDirection } from '../../../../util/captureEvents';
@@ -43,11 +44,19 @@ export default function useOuterHandlers(
   isEphemeral?: boolean,
 ) {
   const { updateDraftReplyInfo, sendDefaultReaction } = getActions();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowReactions = fdbFlags.isAllowed('allow_reactions');
 
   const [shouldRenderQuickReaction, markRenderQuickReaction] = useFlag();
   const [isQuickReactionVisible, markQuickReactionVisible, unmarkQuickReactionVisible] = useFlag();
   const [isSwiped, markSwiped, unmarkSwiped] = useFlag();
   const doubleTapTimeoutRef = useRef<number>();
+
+  useEffect(() => {
+    if (!allowReactions) {
+      unmarkQuickReactionVisible();
+    }
+  }, [allowReactions, unmarkQuickReactionVisible]);
 
   function handleMouseDown(e: React.MouseEvent<HTMLDivElement, MouseEvent>) {
     preventMessageInputBlur(e);
@@ -55,6 +64,10 @@ export default function useOuterHandlers(
   }
 
   const handleMouseMove = useThrottledCallback((e: React.MouseEvent) => {
+    if (!allowReactions) {
+      unmarkQuickReactionVisible();
+      return;
+    }
     const quickReactionContainer = quickReactionRef.current;
     if (!quickReactionContainer) {
       markRenderQuickReaction();
@@ -75,11 +88,11 @@ export default function useOuterHandlers(
     } else {
       unmarkQuickReactionVisible();
     }
-  }, [quickReactionRef], requestMeasure);
+  }, [allowReactions, quickReactionRef], requestMeasure);
 
   const handleSendQuickReaction = useLastCallback((e: React.MouseEvent<HTMLDivElement, MouseEvent>) => {
     e.stopPropagation();
-    if (isEphemeral) return;
+    if (isEphemeral || !allowReactions) return;
     sendDefaultReaction({
       chatId,
       messageId,
@@ -104,7 +117,7 @@ export default function useOuterHandlers(
   }
 
   function handleDoubleTap() {
-    if (isEphemeral) return;
+    if (isEphemeral || !allowReactions) return;
     sendDefaultReaction({
       chatId,
       messageId,

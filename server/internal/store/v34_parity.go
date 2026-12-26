@@ -1671,9 +1671,14 @@ func (s *PostgresStore) SetUserPrivacyRule(ctx context.Context, uid, key string,
 func (s *PostgresStore) GetUserGlobalPrivacy(ctx context.Context, uid string) (models.GlobalPrivacySettings, error) {
 	var raw string
 	var g models.GlobalPrivacySettings
-	if err := s.pool.QueryRow(ctx, `SELECT global_privacy_json FROM users WHERE uid = $1`, uid).Scan(&raw); err == nil {
-		_ = json.Unmarshal([]byte(raw), &g)
+	err := s.pool.QueryRow(ctx, `SELECT global_privacy_json FROM users WHERE uid = $1`, uid).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return g, nil
+		}
+		return g, err
 	}
+	_ = json.Unmarshal([]byte(raw), &g)
 	return g, nil
 }
 

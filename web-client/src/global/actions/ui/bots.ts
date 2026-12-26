@@ -2,6 +2,7 @@ import type { ApiChatType } from '../../../api/types';
 import type { BotAppPermissions } from '../../../types';
 import type { ActionReturnType } from '../../types';
 
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
 import { selectTabBrowserState } from '../../helpers';
 import { addTabStateResetterAction } from '../../helpers/meta';
@@ -27,6 +28,7 @@ addActionHandler('openBrowserTab', (global, actions, payload): ActionReturnType 
   } = payload;
 
   if (!tab) return;
+  if (tab.type === 'webApp' && !fdbFeatureFlags.isAllowed('allow_mini_apps')) return;
 
   global = getGlobal();
   global = addBrowserTabToOpenList(global, tab, true, true, tabId);
@@ -41,6 +43,7 @@ addActionHandler('updateWebApp', (global, actions, payload): ActionReturnType =>
 });
 
 addActionHandler('openMoreAppsTab', (global, actions, payload): ActionReturnType => {
+  if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) return undefined;
   const { tabId = getCurrentTabId() } = payload || {};
 
   const tabState = selectTabState(global, tabId);

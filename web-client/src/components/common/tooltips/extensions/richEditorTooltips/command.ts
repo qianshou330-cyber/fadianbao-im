@@ -71,7 +71,7 @@ function filterCommands(config: RichEditorTooltipsConfig, query: string) {
   const commands = context.botCommands && context.botCommands.length
     ? context.botCommands
     : context.chatBotCommands;
-  const quickReplies = context.isCurrentUserPremium
+  const quickReplies = context.allowQuickReplies
     ? Object.values(context.quickReplies || {}).filter(
       (quickReply) => !query || quickReply.shortcut.startsWith(query),
     )

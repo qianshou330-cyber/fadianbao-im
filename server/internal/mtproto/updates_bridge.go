@@ -467,12 +467,15 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 	// and media ACL invalidation events must always run even when no live MTProto session is currently attached.
 	isPtsCritical := evt.Type == "message.event" ||
 		evt.Type == "message.deleted" ||
+		evt.Type == "message.contents_read" ||
 		evt.Type == "history.cleared" ||
 		evt.Type == "noforwards.updated" ||
 		evt.Type == "todo.updated" ||
 		evt.Type == "pin.updated" ||
 		evt.Type == "group.deleted" ||
 		evt.Type == "group.updated" ||
+		evt.Type == "group_call.updated" ||
+		evt.Type == "group_call.ended" ||
 		evt.Type == "block.updated"
 	g.mu.RLock()
 	hasLive := len(g.liveSessions) > 0
@@ -538,6 +541,190 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			return &tg.UpdateShort{
 				Update: &tg.UpdateNewAuthorization{Unconfirmed: false, Hash: p.Hash},
 				Date:   now,
+			}
+		})
+		return
+
+	case "group_call.updated", "group_call.ended":
+		var p struct {
+			Call   *models.GroupCall `json:"call"`
+			Origin string            `json:"origin"`
+		}
+		if err := json.Unmarshal(evt.Payload, &p); err != nil || p.Origin == "mtproto" || p.Call == nil || p.Call.CallID == "" {
+			return
+		}
+		gc := p.Call
+		if fresh, err := g.store.GetGroupCall(ctx, p.Call.CallID); err == nil && fresh != nil {
+			gc = fresh
+		}
+		grp, err := g.store.GetGroup(ctx, gc.GroupID)
+		if err != nil || grp == nil {
+			return
+		}
+		if evt.Type == "group_call.ended" || !gc.IsActive {
+			g.groupCallsMu.Lock()
+			meta := g.groupCallByCallID[gc.CallID]
+			if meta == nil {
+				intID := gc.IntID
+				if intID == 0 {
+					intID = deterministicGroupCallID(gc.CallID)
+				}
+				createdAt := int(gc.CreatedAt.Unix())
+				if createdAt <= 0 {
+					createdAt = int(time.Now().Unix())
+				}
+				meta = &mtGroupCallMeta{
+					CallID:     gc.CallID,
+					IntID:      intID,
+					AccessHash: g.groupCallAccessHash(intID),
+					GroupID:    gc.GroupID,
+					Title:      gc.Title,
+					CreatedAt:  createdAt,
+				}
+			}
+			delete(g.groupCallByID, meta.IntID)
+			delete(g.groupCallByCallID, meta.CallID)
+			g.groupCallsMu.Unlock()
+
+			dur := int(time.Now().Unix()) - meta.CreatedAt
+			if dur < 0 {
+				dur = 0
+			}
+			g.broadcastMTGroupCallUpdate(ctx, sessionKey{}, grp, meta, gc, true, dur)
+			return
+		}
+
+		g.groupCallsMu.Lock()
+		meta, leftPeers := g.ensureAndSyncGroupCallMetaLocked(gc)
+		meta.Version++
+		g.groupCallsMu.Unlock()
+		if gc.IntID == 0 {
+			g.persistGroupCallMeta(ctx, meta, gc)
+		}
+		g.broadcastMTGroupCallUpdate(ctx, sessionKey{}, grp, meta, gc, false, 0)
+		g.broadcastMTGroupCallParticipantsWithLeft(ctx, sessionKey{}, grp, meta, gc, leftPeers)
+		return
+
+	case "message.contents_read":
+		var p struct {
+			MessageID   string `json:"message_id"`
+			TGMsgID     int    `json:"tg_msg_id"`
+			ChannelID   string `json:"channel_id"`
+			ChannelType uint8  `json:"channel_type"`
+			ReaderUID   string `json:"reader_uid"`
+			Burned      bool   `json:"burned"`
+			Origin      string `json:"origin"`
+		}
+		if err := json.Unmarshal(evt.Payload, &p); err != nil || p.Origin == "mtproto" {
+			return
+		}
+		var audit *models.AuditMessage
+		if strings.TrimSpace(p.MessageID) != "" {
+			if m, err := g.store.GetAuditMessage(ctx, p.MessageID); err == nil && m != nil {
+				audit = m
+			}
+		}
+		chType := p.ChannelType
+		if chType == 0 && audit != nil {
+			chType = audit.ChannelType
+		}
+		if chType == 0 {
+			chType = evt.ChannelType
+		}
+		chID := strings.TrimSpace(p.ChannelID)
+		if chID == "" && audit != nil {
+			chID = audit.ChannelID
+		}
+		if chID == "" {
+			chID = strings.TrimSpace(evt.ChannelID)
+		}
+		tgMsgID := p.TGMsgID
+		if tgMsgID <= 0 && audit != nil && audit.TGMsgID > 0 {
+			tgMsgID = audit.TGMsgID
+		}
+		if tgMsgID <= 0 && strings.TrimSpace(p.MessageID) != "" {
+			tgMsgID = g.idMap.MsgID(p.MessageID)
+		}
+		if tgMsgID <= 0 {
+			return
+		}
+		readerUID := strings.TrimSpace(p.ReaderUID)
+		if readerUID == "" {
+			readerUID = strings.TrimSpace(evt.FromUID)
+		}
+		senderUID := ""
+		if audit != nil {
+			senderUID = strings.TrimSpace(audit.FromUID)
+		}
+		seenTargets := make(map[string]struct{}, 4)
+		targets := make([]string, 0, 4)
+		addTarget := func(uid string) {
+			uid = strings.TrimSpace(uid)
+			if uid == "" {
+				return
+			}
+			if _, ok := seenTargets[uid]; ok {
+				return
+			}
+			seenTargets[uid] = struct{}{}
+			targets = append(targets, uid)
+		}
+		addTarget(readerUID)
+		addTarget(senderUID)
+		if chType != models.ChannelTypeGroup && strings.HasPrefix(chID, "p:") {
+			parts := strings.Split(chID, ":")
+			if len(parts) == 3 {
+				addTarget(parts[1])
+				addTarget(parts[2])
+			}
+		}
+		if len(targets) == 0 {
+			for _, u := range uids {
+				addTarget(u)
+			}
+		}
+		if len(targets) == 0 {
+			return
+		}
+		now := int(time.Now().Unix())
+		if chType == models.ChannelTypeGroup {
+			tgChID := g.idMap.GroupID(ctx, g.store, chID)
+			if tgChID == 0 {
+				return
+			}
+			upd := &tg.UpdateChannelReadMessagesContents{
+				ChannelID: tgChID,
+				Messages:  []int{tgMsgID},
+			}
+			g.pushUpdatesToUsers(targets, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{upd},
+					Date:    now,
+				}
+			})
+			return
+		}
+		raw, _ := json.Marshal(ptsLogDeletePayload{TGIDs: []int{tgMsgID}})
+		g.pushDMUpdatesSerialized(ctx, targets, sessionKey{}, func(sessCtx context.Context, viewerUID string, hasLive bool) tg.UpdatesClass {
+			pts := g.advanceUserPtsLogged(sessCtx, viewerUID, 1, &models.MTProtoPtsLogEntry{
+				Kind:        "read_contents",
+				ChannelType: models.ChannelTypePerson,
+				PtsCount:    1,
+				PayloadJSON: string(raw),
+			})
+			if !hasLive {
+				return nil
+			}
+			upd := &tg.UpdateReadMessagesContents{
+				Messages: []int{tgMsgID},
+				Pts:      pts,
+				PtsCount: 1,
+			}
+			upd.SetDate(now)
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{upd},
+				Date:    now,
+				Seq:     0,
 			}
 		})
 		return

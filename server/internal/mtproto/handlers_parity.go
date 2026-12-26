@@ -1115,6 +1115,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_shared_folders") {
+			return nil, true, tgerr.New(403, "SHARED_FOLDERS_DISABLED_BY_ADMIN")
+		}
 		var req tg.ChatlistsCheckChatlistInviteRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
@@ -1987,6 +1990,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_forum_topics") {
+			return nil, true, tgerr.New(403, "FORUM_TOPICS_DISABLED_BY_ADMIN")
+		}
 		var req tg.MessagesEditForumTopicRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
@@ -2041,6 +2047,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_forum_topics") {
+			return nil, true, tgerr.New(403, "FORUM_TOPICS_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesUpdatePinnedForumTopicRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -2448,6 +2457,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return &tg.StoriesStoryViews{Views: []tg.StoryViews{}, Users: []tg.UserClass{}}, true, nil
+		}
 		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 		if err != nil || rp.ChannelType != models.ChannelTypePerson || rp.TargetID == "" {
 			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
@@ -2551,6 +2563,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return nil, true, tgerr.New(403, "STORIES_DISABLED_BY_ADMIN")
 		}
 		var req tg.StoriesTogglePinnedRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -2756,6 +2771,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		var req tg.StoriesGetStoriesArchiveRequest
 		_ = req.Decode(r.buf)
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return &tg.StoriesStories{Count: 0, Stories: []tg.StoryItemClass{}, Users: []tg.UserClass{}}, true, nil
+		}
 		list, _ := g.store.ListUserStories(r.ctx, me.UID, me.UID, true)
 		total := len(list)
 		page := g.paginateStoriesByOffsetID(list, req.OffsetID, req.Limit)
@@ -2773,6 +2791,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return nil, true, tgerr.New(403, "STORIES_DISABLED_BY_ADMIN")
 		}
 		var req tg.StoriesReadStoriesRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -2812,6 +2833,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return nil, true, tgerr.New(403, "STORIES_DISABLED_BY_ADMIN")
+		}
 		var req tg.StoriesIncrementStoryViewsRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
@@ -2834,6 +2858,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.StoriesGetStoryViewsListRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return &tg.StoriesStoryViewsList{Views: []tg.StoryViewClass{}, Users: []tg.UserClass{}}, true, nil
 		}
 		goID := g.idMap.ResolveGoMsgID(req.ID)
 		if goID == "" {
@@ -3048,6 +3075,70 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Hash:       int64(len(out) + 406),
 			Wallpapers: out,
 		}, true, nil
+
+	case tg.AccountGetWallPaperRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.AccountGetWallPaperRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_chat_themes") {
+			return nil, true, tgerr.New(403, "CHAT_THEMES_DISABLED_BY_ADMIN")
+		}
+		switch wpIn := req.Wallpaper.(type) {
+		case *tg.InputWallPaperSlug:
+			slug := strings.TrimSpace(wpIn.Slug)
+			for _, bw := range builtinWallpapers {
+				if bw.Slug == slug {
+					return buildBuiltinWallPaperNoFile(bw), true, nil
+				}
+			}
+			if g.store != nil {
+				if userWPs, uErr := g.store.ListUserWallpapers(r.ctx, me.UID); uErr == nil {
+					for _, uw := range userWPs {
+						if strings.TrimSpace(uw.Slug) == slug {
+							return g.buildWallPaperFromUserModel(r.ctx, uw), true, nil
+						}
+					}
+				}
+			}
+		case *tg.InputWallPaper:
+			for _, bw := range builtinWallpapers {
+				if bw.ID == wpIn.ID {
+					return buildBuiltinWallPaperNoFile(bw), true, nil
+				}
+			}
+			if g.store != nil {
+				if userWPs, uErr := g.store.ListUserWallpapers(r.ctx, me.UID); uErr == nil {
+					for _, uw := range userWPs {
+						wpID := int64(fnvPositive64("wp", uw.ID, 1_000_000, 820_000))
+						if wpID == wpIn.ID {
+							return g.buildWallPaperFromUserModel(r.ctx, uw), true, nil
+						}
+					}
+				}
+			}
+		case *tg.InputWallPaperNoFile:
+			for _, bw := range builtinWallpapers {
+				if bw.ID == wpIn.ID {
+					return buildBuiltinWallPaperNoFile(bw), true, nil
+				}
+			}
+			if g.store != nil {
+				if userWPs, uErr := g.store.ListUserWallpapers(r.ctx, me.UID); uErr == nil {
+					for _, uw := range userWPs {
+						wpID := int64(fnvPositive64("wp", uw.ID, 1_000_000, 820_000))
+						if wpID == wpIn.ID {
+							return g.buildWallPaperFromUserModel(r.ctx, uw), true, nil
+						}
+					}
+				}
+			}
+		}
+		return nil, true, tgerr.New(400, "WALLPAPER_INVALID")
 
 	case tg.AccountGetChatThemesRequestTypeID:
 		var req tg.AccountGetChatThemesRequest

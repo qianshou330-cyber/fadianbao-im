@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.18';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.19';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.18：Round 27 全链路深度对齐（历史回应/定时免打扰持久化、官方渐变聊天主题、转发头与 282 套内置大动态表情及 3D 骰子、内部深链与媒体/定时编辑、小程序 CloudStorage 桥接、SFU 多路视频与单人音量、64 项布尔总控零绕过）',
+          changelog: 'v4.6.19：Round 28 深度缺陷清零（修复回应列表与自定义表情回应、收藏夹标签与快捷回复全员解锁、全局防转发防复制全链路加固、深链域名白名单与动态链接校验、云草稿防自回声、群通话与小程序开关实时热撤、SFU 重协商与音视频防泄漏、阅后即焚跨端实时销毁）',
         }, null, 2),
       });
     },

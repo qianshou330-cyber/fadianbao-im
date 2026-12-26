@@ -1,5 +1,4 @@
 import { memo, useMemo, useRef } from '../../../../lib/teact/teact';
-import { getActions } from '../../../../global';
 
 import type {
   ApiAvailableReaction,
@@ -20,7 +19,6 @@ import useLang from '../../../../hooks/useLang';
 import useLastCallback from '../../../../hooks/useLastCallback';
 
 import Button from '../../../ui/Button';
-import Link from '../../../ui/Link';
 import ReactionSelectorCustomReaction from './ReactionSelectorCustomReaction';
 import ReactionSelectorReaction from './ReactionSelectorReaction';
 
@@ -68,23 +66,20 @@ const ReactionSelector = ({
   isReady,
   canPlayAnimatedEmojis,
   className,
-  isCurrentUserPremium,
   isInSavedMessages,
   isInStoryViewer,
   isForEffects,
   effectReactions,
   isWithPaidReaction,
-  onClose,
   onToggleReaction,
   onSendPaidReaction,
   onShowPaidReactionModal,
   onShowMore,
 }: OwnProps) => {
-  const { openPremiumModal } = getActions();
   const ref = useRef<HTMLDivElement>();
   const lang = useLang();
 
-  const areReactionsLocked = isInSavedMessages && !isCurrentUserPremium && !isInStoryViewer;
+  const areReactionsLocked = false;
 
   const shouldUseCurrentReactions = Boolean(reactionsLimit
     && currentReactions && currentReactions.length >= reactionsLimit);
@@ -157,25 +152,8 @@ const ReactionSelector = ({
     });
   });
 
-  const handleOpenPremiumModal = useLastCallback(() => {
-    onClose?.();
-    openPremiumModal({
-      initialSection: 'saved_tags',
-    });
-  });
-
   const hintText = useMemo(() => {
     if (isInSavedMessages) {
-      if (!isCurrentUserPremium) {
-        return lang('SubscribeTagAbout', {
-          link: (
-            <Link isPrimary onClick={handleOpenPremiumModal}>
-              {lang('SubscribeTagLink')}
-            </Link>
-          ),
-        }, { withNodes: true });
-      }
-
       return lang('SavedTagReactionsHint2');
     }
 
@@ -188,7 +166,7 @@ const ReactionSelector = ({
     }
 
     return undefined;
-  }, [isCurrentUserPremium, isInSavedMessages, isInStoryViewer, lang, isForEffects]);
+  }, [isInSavedMessages, isInStoryViewer, lang, isForEffects]);
 
   if (!reactionsToRender.length) return undefined;
 

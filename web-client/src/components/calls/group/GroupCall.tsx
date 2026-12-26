@@ -10,6 +10,7 @@ import type {
 } from '../../../lib/vibecalls';
 import type { VideoParticipant } from './hooks/useGroupCallVideoLayout';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { IS_SCREENSHARE_SUPPORTED } from '../../../lib/vibecalls';
 import { selectChat, selectTabState } from '../../../global/selectors';
 import {
@@ -131,12 +132,35 @@ const GroupCall = ({
   const [isEndGroupCallModal, setIsEndGroupCallModal] = useState(false);
   const [shouldEndGroupCall, setShouldEndGroupCall] = useState(false);
 
+  const fdbFlags = useFdbFeatureFlags();
+  const allowGroupCall = fdbFlags.isAllowed('allow_group_call');
+  const allowVideoCall = fdbFlags.isAllowed('allow_video_call');
+  const allowScreenShare = fdbFlags.isAllowed('allow_screen_share');
+
   const hasVideo = meParticipant?.hasVideoStream;
   const hasPresentation = meParticipant?.hasPresentationStream;
   const hasAudioStream = meParticipant?.hasAudioStream;
   const isConnecting = connectionState !== 'connected';
   const canSelfUnmute = meParticipant?.canSelfUnmute;
   const canRequestToSpeak = !canSelfUnmute && !hasAudioStream;
+
+  useEffect(() => {
+    if (!allowGroupCall) {
+      closeConfirmLeaveModal();
+      leaveGroupCall({ shouldDiscard: false });
+      return;
+    }
+    if (!allowVideoCall && hasVideo) {
+      toggleGroupCallVideo({ value: false });
+    }
+    if (!allowScreenShare && hasPresentation) {
+      toggleGroupCallPresentation({ value: false });
+    }
+  }, [
+    allowGroupCall, allowVideoCall, allowScreenShare,
+    hasVideo, hasPresentation, closeConfirmLeaveModal,
+    leaveGroupCall, toggleGroupCallVideo, toggleGroupCallPresentation,
+  ]);
 
   useEffect(() => {
     if (connectionState === 'connected') {
@@ -178,6 +202,7 @@ const GroupCall = ({
   });
 
   const handleClickVideo = useLastCallback(() => {
+    if (!hasVideo && !allowVideoCall) return;
     toggleGroupCallVideo();
   });
 
@@ -204,6 +229,7 @@ const GroupCall = ({
   });
 
   const handleToggleGroupCallPresentation = useLastCallback(() => {
+    if (!hasPresentation && !allowScreenShare) return;
     toggleGroupCallPresentation();
   });
 
@@ -452,35 +478,39 @@ const GroupCall = ({
       </div>
 
       <div className={styles.actions}>
-        <Button
-          round
-          size="default"
-          ripple
-          className={buildClassName(
-            styles.actionButton,
-            !hasAudioStream && styles.muted,
-            canRequestToSpeak && styles.canRequestToSpeak,
-          )}
-          onClick={handleClickVideo}
-          ariaLabel={lang(hasVideo ? 'CallStopVideo' : 'CallStartVideo')}
-          disabled={isConnecting}
-          iconName={!hasVideo ? 'video-stop' : 'video'}
-        />
+        {allowVideoCall && (
+          <Button
+            round
+            size="default"
+            ripple
+            className={buildClassName(
+              styles.actionButton,
+              !hasAudioStream && styles.muted,
+              canRequestToSpeak && styles.canRequestToSpeak,
+            )}
+            onClick={handleClickVideo}
+            ariaLabel={lang(hasVideo ? 'CallStopVideo' : 'CallStartVideo')}
+            disabled={isConnecting}
+            iconName={!hasVideo ? 'video-stop' : 'video'}
+          />
+        )}
 
-        <Button
-          round
-          size="default"
-          ripple
-          className={buildClassName(
-            styles.actionButton,
-            !hasAudioStream && styles.muted,
-            canRequestToSpeak && styles.canRequestToSpeak,
-          )}
-          onClick={handleToggleGroupCallPresentation}
-          ariaLabel={lang(hasPresentation ? 'GroupCallScreenShareStop' : 'VoipChatStartScreenCapture')}
-          disabled={isConnecting || !IS_SCREENSHARE_SUPPORTED}
-          iconName={!hasPresentation ? 'share-screen-stop' : 'share-screen'}
-        />
+        {allowScreenShare && (
+          <Button
+            round
+            size="default"
+            ripple
+            className={buildClassName(
+              styles.actionButton,
+              !hasAudioStream && styles.muted,
+              canRequestToSpeak && styles.canRequestToSpeak,
+            )}
+            onClick={handleToggleGroupCallPresentation}
+            ariaLabel={lang(hasPresentation ? 'GroupCallScreenShareStop' : 'VoipChatStartScreenCapture')}
+            disabled={isConnecting || !IS_SCREENSHARE_SUPPORTED}
+            iconName={!hasPresentation ? 'share-screen-stop' : 'share-screen'}
+          />
+        )}
 
         <MicrophoneButton className={styles.actionButton} />
 

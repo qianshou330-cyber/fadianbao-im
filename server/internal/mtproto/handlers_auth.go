@@ -1449,14 +1449,17 @@ func (g *Gateway) handleBindTempAuthKey(r *reqCtx, req *tg.AuthBindTempAuthKeyRe
 		return nil, true, tgerr.New(500, "INTERNAL")
 	}
 	if !ok || permEntry == nil {
-		// P1-MTP-1: Structured rate-limited logging and non-logout 400 error code (TEMP_AUTH_KEY_EMPTY) so clients
-		// cleanly re-negotiate temp/perm DH binding instead of hitting a spurious permanent logout loop.
+		// SRV-P0-01 (Contract A): Permanent auth key is confirmed absent in store (lookupErr == nil).
+		// Return 400 ENCRYPTED_MESSAGE_INVALID per tgnet/MTProtoKit/tdesktop PFS spec so stale clients
+		// reset their dead perm key cleanly instead of looping infinitely on TEMP_AUTH_KEY_EMPTY.
+		// Transient DB errors still return 500 INTERNAL (:1449), and post-decryption temp/session
+		// mismatches still return 400 TEMP_AUTH_KEY_EMPTY (:1503).
 		nowSec := time.Now().Unix()
 		lastSec := g.permNotFoundLogAt.Load()
 		if nowSec-lastSec >= 5 && g.permNotFoundLogAt.CompareAndSwap(lastSec, nowSec) {
 			log.Printf("[mtproto] bindTempAuthKey perm_not_found perm=%d temp=%d", req.PermAuthKeyID, r.session.AuthKeyID64)
 		}
-		return nil, true, tgerr.New(400, "TEMP_AUTH_KEY_EMPTY")
+		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
 	}
 
 	var msgKey bin.Int128
@@ -1701,20 +1704,82 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 	return res
 }
 
+func isValidMediaVariantSegmentMT(seg string) bool {
+	switch strings.ToLower(strings.TrimSpace(seg)) {
+	case "", "orig", "m", "x", "s", "l", "thumb", "poster", "preview", "raw", "faststart":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasUnsafeURLCharsOrTraversalMT(raw string, parsed *url.URL) bool {
+	if raw == "" || parsed == nil {
+		return true
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < 0x20 || c == 0x7f || c == '\\' {
+			return true
+		}
+	}
+	if parsed.Opaque != "" {
+		return true
+	}
+	if parsed.Scheme != "" {
+		if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+			return true
+		}
+		if parsed.Host == "" {
+			return true
+		}
+	} else if parsed.Host != "" {
+		// Reject protocol-relative //host/... URLs.
+		return true
+	}
+	escPath := strings.ToLower(parsed.EscapedPath())
+	if strings.Contains(escPath, "%2e") || strings.Contains(escPath, "%2f") || strings.Contains(escPath, "%5c") {
+		return true
+	}
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func extractMediaFileIDFromURL(rawURL string) string {
-	s := strings.TrimSpace(rawURL)
-	if s == "" {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
 		return ""
 	}
-	if idx := strings.Index(s, "/api/v1/media/"); idx >= 0 {
-		rest := s[idx+len("/api/v1/media/"):]
-		if q := strings.IndexAny(rest, "?#/"); q >= 0 {
-			rest = rest[:q]
-		}
-		return strings.TrimSpace(rest)
+	parsed, err := url.Parse(raw)
+	if err != nil || hasUnsafeURLCharsOrTraversalMT(raw, parsed) {
+		return ""
 	}
-	if !strings.Contains(s, "/") && len(s) >= 6 {
-		return s
+	p := parsed.Path
+	if strings.HasPrefix(p, "/api/v1/media/") {
+		rest := strings.TrimPrefix(p, "/api/v1/media/")
+		if rest == "" || strings.HasPrefix(rest, "/") {
+			return ""
+		}
+		segs := strings.Split(rest, "/")
+		if len(segs) > 2 {
+			return ""
+		}
+		fid := strings.TrimSpace(segs[0])
+		if fid == "" || fid == "." || fid == ".." || strings.ContainsAny(fid, " \t\r\n?#\\") {
+			return ""
+		}
+		if len(segs) == 2 && !isValidMediaVariantSegmentMT(segs[1]) {
+			return ""
+		}
+		return fid
+	}
+	if parsed.Scheme == "" && parsed.Host == "" && parsed.RawQuery == "" && parsed.Fragment == "" &&
+		parsed.Path == raw && !strings.ContainsAny(raw, "/\\?# \t\r\n:") && len(raw) >= 6 {
+		return raw
 	}
 	return ""
 }

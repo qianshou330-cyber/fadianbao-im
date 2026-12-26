@@ -107,25 +107,78 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			continue
 		}
 		isAnimatedPayload, _ := payload["is_animated"].(bool)
+		isGIFFlagPayload, _ := payload["is_gif"].(bool)
 		payloadMime, _ := payload["mime_type"].(string)
 		payloadKind, _ := payload["kind"].(string)
-		payloadFileID, _ := payload["file_id"].(string)
 		payloadBuiltinGIF, _ := payload["builtin_gif_id"].(string)
-		var attachedMF *models.MediaFile
-		if strings.TrimSpace(payloadFileID) != "" {
-			if mf, mErr := s.store.GetMediaFile(ctx, strings.TrimSpace(payloadFileID)); mErr == nil && mf != nil {
-				attachedMF = mf
-				if strings.EqualFold(mf.Kind, "gif") {
-					isAnimatedPayload = true
+		attachedMF, _ := s.resolvePayloadMapMediaFile(ctx, payload)
+		payloadURL, _ := payload["url"].(string)
+		payloadMediaURL, _ := payload["media_url"].(string)
+		hasBuiltinGIFRef := hasPayloadBuiltinGIFRef(payload)
+		isGIFPayload := s.isAuthoritativeGIFMedia(ctx, msgType, attachedMF, isAnimatedPayload || isGIFFlagPayload, payloadKind, payloadMime, payloadBuiltinGIF, payloadURL, payloadMediaURL, payload)
+		if !isGIFPayload {
+			if attachedMF != nil && strings.TrimSpace(attachedMF.MimeType) != "" {
+				if strings.EqualFold(strings.TrimSpace(payloadMime), "image/gif") && !strings.EqualFold(strings.TrimSpace(attachedMF.MimeType), "image/gif") {
+					payload["mime_type"] = attachedMF.MimeType
+				}
+			}
+			delete(payload, "is_gif")
+			delete(payload, "builtin_gif_id")
+			if msgType != models.MsgTypeSticker {
+				delete(payload, "is_animated")
+			}
+			if strings.EqualFold(strings.TrimSpace(payloadKind), "gif") {
+				delete(payload, "kind")
+			}
+		}
+
+		isRoundPayload, _ := payload["is_round"].(bool)
+		if !isRoundPayload {
+			isRoundPayload, _ = payload["round_message"].(bool)
+		}
+		if !isRoundPayload && (strings.EqualFold(strings.TrimSpace(payloadKind), "video_note") || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note"))) {
+			isRoundPayload = true
+		}
+		isOrigImage, _ := payload["is_original"].(bool)
+		effMime := authoritativeEffectiveMime(attachedMF, payloadMime)
+		mediaKindLower := strings.ToLower(strings.TrimSpace(firstStringField(payload, "media_kind")))
+		kindLower := strings.ToLower(strings.TrimSpace(payloadKind))
+		_, hasGeoMap := payload["geo"].(map[string]any)
+		_, hasLocMap := payload["location"].(map[string]any)
+		_, hasContactMap := payload["contact"].(map[string]any)
+		isLocPayload := hasGeoMap || hasLocMap || kindLower == "location" || kindLower == "geo" || kindLower == "geo_live" || kindLower == "venue" ||
+			mediaKindLower == "geo" || mediaKindLower == "geo_live" || mediaKindLower == "venue"
+		isContactPayload := hasContactMap || kindLower == "contact" || mediaKindLower == "contact"
+
+		senderClaims := &Claims{UID: sender.UID, Role: sender.Role}
+		flagBlocked := false
+		for _, feat := range s.requiredBroadcastFeatureFlags(msgType, isGIFPayload, isRoundPayload, isLocPayload, isContactPayload, isOrigImage, effMime) {
+			if !s.checkFeature(ctx, senderClaims, feat) {
+				flagBlocked = true
+				break
+			}
+		}
+		if !flagBlocked && !isGIFPayload && hasBuiltinGIFRef && !s.checkFeature(ctx, senderClaims, "allow_stickers_and_gif") {
+			flagBlocked = true
+		}
+		if !flagBlocked {
+			for _, feat := range s.requiredSecondaryPayloadFeatureFlags(ctx, msgType, payload, attachedMF) {
+				if !s.checkFeature(ctx, senderClaims, feat) {
+					flagBlocked = true
+					break
 				}
 			}
 		}
-		isGIFPayload := isAnimatedPayload ||
-			strings.EqualFold(strings.TrimSpace(payloadKind), "gif") ||
-			strings.EqualFold(strings.TrimSpace(payloadMime), "image/gif") ||
-			strings.TrimSpace(payloadBuiltinGIF) != ""
-
-		senderClaims := &Claims{UID: sender.UID, Role: sender.Role}
+		if !flagBlocked && (intFromAny(payload["ttl_seconds"]) > 0 || intFromAny(payload["media_ttl"]) > 0) && !s.checkFeature(ctx, senderClaims, "allow_auto_delete") {
+			flagBlocked = true
+		}
+		if !flagBlocked && strings.TrimSpace(firstStringField(payload, "effect_id")) != "" && !s.checkFeature(ctx, senderClaims, "allow_message_effects") {
+			flagBlocked = true
+		}
+		if flagBlocked {
+			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "feature disabled by admin")
+			continue
+		}
 		if sm.ChannelType == models.ChannelTypePerson {
 			if models.IsSystemUser(sm.ChannelID, "") {
 				_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "system service channel is read-only")
@@ -147,7 +200,17 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 					continue
 				}
 				if grp, gErr := s.store.GetGroup(ctx, sm.ChannelID); gErr == nil && grp != nil {
+					_, hasLP := payload["link_preview"]
+					hasLink := hasLP || textOrEntitiesContainURL(firstStringField(payload, "text"), payload["entities"])
+					if code, msg := s.checkGroupStructuredMediaAndLinksAllowed(ctx, senderClaims, grp, isLocPayload || isContactPayload, hasLink); code != 0 {
+						_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
+						continue
+					}
 					if code, msg := s.checkGroupSendRestrictions(ctx, senderClaims, grp, msgType, isGIFPayload, false); code != 0 {
+						_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
+						continue
+					}
+					if code, msg := s.checkGroupPayloadMediaRestrictions(ctx, senderClaims, grp, payload, attachedMF, hasBuiltinGIFRef); code != 0 {
 						_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
 						continue
 					}
@@ -162,12 +225,20 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
 			continue
 		}
+		prevTodoMsgID := firstStringField(payload, "message_id")
 		sanitizeClientMessagePayload(payload, sender.Nickname)
 		msgID := uuid.NewString()
 		payload["message_id"] = msgID
 		payload["from_uid"] = sm.OwnerUID
 		payload["scheduled_id"] = sm.ID
 		payload["sent_at"] = time.Now().UTC().Format(time.RFC3339)
+
+		if msgType == models.MsgTypeTodoList {
+			if _, tErr := s.cloneOrCreateTodoListForDelivery(ctx, prevTodoMsgID, msgID, sm.ChannelID, sm.ChannelType, sm.OwnerUID, payload, false); tErr != nil {
+				_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", tErr.Error())
+				continue
+			}
+		}
 
 		var expiresAt *time.Time
 		if effTTL := s.resolveEffectiveAutoDeleteTTL(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, 0); effTTL > 0 {
@@ -244,6 +315,86 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 		dispatched++
 	}
 	return dispatched
+}
+
+func (s *Server) cloneOrCreateTodoListForDelivery(
+	ctx context.Context,
+	srcMsgID, newMsgID, targetChannelID string,
+	targetChannelType uint8,
+	creatorUID string,
+	payload map[string]any,
+	resetCompletion bool,
+) (*models.TodoList, error) {
+	if s == nil || s.store == nil || strings.TrimSpace(newMsgID) == "" {
+		return nil, nil
+	}
+	var src *models.TodoList
+	if id := strings.TrimSpace(srcMsgID); id != "" {
+		if t, err := s.store.GetTodoList(ctx, id); err == nil && t != nil {
+			src = t
+		}
+	}
+	if src == nil && payload != nil {
+		if todoMap, ok := payload["todo"].(map[string]any); ok && todoMap != nil {
+			if oldID := strings.TrimSpace(firstStringField(todoMap, "message_id")); oldID != "" && oldID != srcMsgID {
+				if t, err := s.store.GetTodoList(ctx, oldID); err == nil && t != nil {
+					src = t
+				}
+			}
+			if src == nil {
+				if b, err := json.Marshal(todoMap); err == nil {
+					var parsed models.TodoList
+					if uErr := json.Unmarshal(b, &parsed); uErr == nil && (len(parsed.Items) > 0 || strings.TrimSpace(parsed.Title) != "") {
+						src = &parsed
+					}
+				}
+			}
+		}
+	}
+	if src == nil || len(src.Items) == 0 {
+		return nil, nil
+	}
+	items := make([]models.TodoItem, 0, len(src.Items))
+	for i, it := range src.Items {
+		itemID := it.ItemID
+		if itemID <= 0 {
+			itemID = i + 1
+		}
+		cp := models.TodoItem{
+			ItemID:    itemID,
+			Title:     it.Title,
+			SortOrder: i,
+		}
+		if !resetCompletion {
+			cp.CompletedBy = it.CompletedBy
+			if it.CompletedAt != nil {
+				ts := *it.CompletedAt
+				cp.CompletedAt = &ts
+			}
+		}
+		items = append(items, cp)
+	}
+	cloned := &models.TodoList{
+		MessageID:         newMsgID,
+		ChannelID:         targetChannelID,
+		ChannelType:       targetChannelType,
+		CreatorUID:        creatorUID,
+		Title:             src.Title,
+		OthersCanAppend:   src.OthersCanAppend,
+		OthersCanComplete: src.OthersCanComplete,
+		Items:             items,
+		CreatedAt:         time.Now().UTC(),
+	}
+	if err := s.store.CreateTodoList(ctx, cloned); err != nil {
+		return nil, err
+	}
+	if payload != nil {
+		payload["todo"] = cloned
+		if strings.TrimSpace(firstStringField(payload, "text")) == "" && strings.TrimSpace(cloned.Title) != "" {
+			payload["text"] = "📋 " + cloned.Title
+		}
+	}
+	return cloned, nil
 }
 
 func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
@@ -485,15 +636,32 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 		ChannelType uint8  `json:"channel_type"`
 	}
 	type forwardMsg struct {
-		FromName string `json:"from_name"`
-		Text     string `json:"text"`
-		MsgType  int    `json:"msg_type"`
-		MediaURL string `json:"media_url"`
-		URL      string `json:"url"`
-		ThumbURL string `json:"thumb_url"`
-		FileName string `json:"file_name"`
-		FileID   string `json:"file_id"`
-		MimeType string `json:"mime_type"`
+		FromName           string         `json:"from_name"`
+		Text               string         `json:"text"`
+		MsgType            int            `json:"msg_type"`
+		MediaURL           string         `json:"media_url"`
+		URL                string         `json:"url"`
+		ThumbURL           string         `json:"thumb_url"`
+		FileName           string         `json:"file_name"`
+		FileID             string         `json:"file_id"`
+		MimeType           string         `json:"mime_type"`
+		Kind               string         `json:"kind,omitempty"`
+		MediaKind          string         `json:"media_kind,omitempty"`
+		IsGIF              bool           `json:"is_gif,omitempty"`
+		IsAnimated         bool           `json:"is_animated,omitempty"`
+		IsRound            bool           `json:"is_round,omitempty"`
+		IsOriginal         bool           `json:"is_original,omitempty"`
+		BuiltinGIFID       string         `json:"builtin_gif_id,omitempty"`
+		SourceMessageID    string         `json:"-"`
+		RawPayload         map[string]any `json:"-"`
+		FwdFromIsBroadcast bool           `json:"-"`
+		FwdFromChannelID   string         `json:"-"`
+		FwdPostAuthor      string         `json:"-"`
+		FwdDate            int64          `json:"-"`
+		FwdFromPostID      int            `json:"-"`
+		IsLocation         bool           `json:"-"`
+		IsContact          bool           `json:"-"`
+		HasBuiltinGIFRef   bool           `json:"-"`
 	}
 	var req struct {
 		Targets     []forwardTarget `json:"targets"`
@@ -641,30 +809,103 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 			}
 			var pm map[string]any
 			_ = json.Unmarshal([]byte(audit.PayloadJSON), &pm)
-			fromName, _ := pm["from_name"].(string)
-			if fromName == "" {
-				if origU, err := s.store.GetUserByUID(r.Context(), audit.FromUID); err == nil && origU != nil {
-					fromName = origU.Nickname
-					if fromName == "" {
-						fromName = origU.Username
+			if pm == nil {
+				pm = map[string]any{}
+			}
+			if intFromAny(pm["ttl_seconds"]) > 0 || intFromAny(pm["media_ttl"]) > 0 {
+				writeErr(w, http.StatusForbidden, "阅后即焚消息禁止转发")
+				return
+			}
+			if ttlRead, _ := pm["ttl_read"].(bool); ttlRead {
+				writeErr(w, http.StatusForbidden, "阅后即焚消息禁止转发")
+				return
+			}
+			effMsgType := audit.MsgType
+			if emt := intFromAny(pm["edited_msg_type"]); emt > 0 {
+				effMsgType = emt
+			} else if pt := intFromAny(pm["type"]); pt > 0 && effMsgType == 0 {
+				effMsgType = pt
+			}
+
+			var fromName, fwdChannelID, fwdPostAuthor string
+			var fwdIsBroadcast bool
+			var fwdFromPostID int
+			if audit.ChannelType == models.ChannelTypeGroup {
+				if srcGrp, gErr := s.store.GetGroup(r.Context(), audit.ChannelID); gErr == nil && srcGrp != nil && srcGrp.Kind == models.GroupKindChannel {
+					fwdIsBroadcast = true
+					fwdChannelID = srcGrp.GroupID
+					fromName = srcGrp.Name
+					fwdFromPostID = audit.TGMsgID
+					if srcGrp.SignaturesEnabled {
+						fwdPostAuthor = firstStringField(pm, "post_author", "from_name")
+						if fwdPostAuthor == "" {
+							if origU, uErr := s.store.GetUserByUID(r.Context(), audit.FromUID); uErr == nil && origU != nil {
+								fwdPostAuthor = origU.Nickname
+								if fwdPostAuthor == "" {
+									fwdPostAuthor = origU.Username
+								}
+							}
+						}
 					}
 				}
 			}
+			if !fwdIsBroadcast {
+				if prevBcast, _ := pm["fwd_from_is_broadcast"].(bool); prevBcast {
+					fwdIsBroadcast = true
+					fwdChannelID = firstStringField(pm, "fwd_from_channel_id")
+					fromName = firstStringField(pm, "fwd_from_name", "forwarded_from")
+					fwdPostAuthor = firstStringField(pm, "fwd_post_author")
+					fwdFromPostID = intFromAny(pm["fwd_from_post_id"])
+				} else {
+					fromName, _ = pm["from_name"].(string)
+					if fromName == "" {
+						if origU, err := s.store.GetUserByUID(r.Context(), audit.FromUID); err == nil && origU != nil {
+							fromName = origU.Nickname
+							if fromName == "" {
+								fromName = origU.Username
+							}
+						}
+					}
+				}
+			}
+
 			txt, _ := pm["text"].(string)
-			mediaURL, _ := pm["url"].(string)
+			mediaURL := firstStringField(pm, "url", "media_url")
 			thumbURL, _ := pm["thumb_url"].(string)
 			fileName, _ := pm["file_name"].(string)
-			fileID, _ := pm["file_id"].(string)
+			fileID := firstStringField(pm, "file_id", "media_file_id")
 			mimeType, _ := pm["mime_type"].(string)
+			kindStr := firstStringField(pm, "kind")
+			mediaKindStr := firstStringField(pm, "media_kind")
+			isGIFVal, _ := pm["is_gif"].(bool)
+			isAnimVal, _ := pm["is_animated"].(bool)
+			isRoundVal, _ := pm["is_round"].(bool)
+			if !isRoundVal {
+				isRoundVal, _ = pm["round_message"].(bool)
+			}
+			isOrigVal, _ := pm["is_original"].(bool)
 			loaded = append(loaded, forwardMsg{
-				FromName: fromName,
-				Text:     txt,
-				MsgType:  audit.MsgType,
-				MediaURL: mediaURL,
-				ThumbURL: thumbURL,
-				FileName: fileName,
-				FileID:   fileID,
-				MimeType: mimeType,
+				FromName:           fromName,
+				Text:               txt,
+				MsgType:            effMsgType,
+				MediaURL:           mediaURL,
+				ThumbURL:           thumbURL,
+				FileName:           fileName,
+				FileID:             fileID,
+				MimeType:           mimeType,
+				Kind:               kindStr,
+				MediaKind:          mediaKindStr,
+				IsGIF:              isGIFVal,
+				IsAnimated:         isAnimVal,
+				IsRound:            isRoundVal,
+				IsOriginal:         isOrigVal,
+				SourceMessageID:    audit.MessageID,
+				RawPayload:         pm,
+				FwdFromIsBroadcast: fwdIsBroadcast,
+				FwdFromChannelID:   fwdChannelID,
+				FwdPostAuthor:      fwdPostAuthor,
+				FwdDate:            audit.CreatedAt.Unix(),
+				FwdFromPostID:      fwdFromPostID,
 			})
 		}
 		if len(loaded) > 0 {
@@ -681,8 +922,13 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// P0-R23-SRV-3: Validate every req.Messages entry against strict client MsgType allowlist,
+	// P0-R23-SRV-3 + SRV-15: Validate every req.Messages entry against strict client MsgType allowlist,
 	// anti-bomb payload rules, feature flags, and media ownership/protect_content authorization.
+	type fwdMsgMeta struct {
+		mf           *models.MediaFile
+		checkPayload map[string]any
+	}
+	msgMeta := make([]fwdMsgMeta, len(req.Messages))
 	for i := range req.Messages {
 		m := &req.Messages[i]
 		typeCheckMap := map[string]any{}
@@ -699,20 +945,47 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(m.MediaURL) == "" && strings.TrimSpace(m.URL) != "" {
 			m.MediaURL = m.URL
 		}
+		var attachedMF *models.MediaFile
 		if strings.TrimSpace(m.FileID) != "" || strings.TrimSpace(m.MediaURL) != "" {
-			if _, code, msg := s.authorizeMediaRef(r.Context(), claims, m.FileID, m.MediaURL); code != 0 {
+			mf, code, msg := s.authorizeMediaRef(r.Context(), claims, m.FileID, m.MediaURL)
+			if code != 0 {
 				writeErr(w, code, msg)
 				return
 			}
+			attachedMF = mf
 		}
 		checkPayload := map[string]any{
-			"type":      m.MsgType,
-			"text":      m.Text,
-			"file_name": m.FileName,
-			"file_id":   m.FileID,
-			"media_url": m.MediaURL,
-			"url":       m.URL,
-			"thumb_url": m.ThumbURL,
+			"type":           m.MsgType,
+			"text":           m.Text,
+			"file_name":      m.FileName,
+			"file_id":        m.FileID,
+			"media_url":      m.MediaURL,
+			"url":            m.URL,
+			"thumb_url":      m.ThumbURL,
+			"builtin_gif_id": m.BuiltinGIFID,
+		}
+		if strings.TrimSpace(m.Kind) != "" {
+			checkPayload["kind"] = strings.TrimSpace(m.Kind)
+		}
+		if m.IsRound {
+			checkPayload["is_round"] = true
+		}
+		if m.IsOriginal {
+			checkPayload["is_original"] = true
+		}
+		if m.RawPayload != nil {
+			for _, k := range []string{
+				"items", "media", "attachments",
+				"media_file_id", "thumb_file_id", "video_file_id", "sticker_id", "gif_id",
+				"thumb_url", "preview_url", "display_url", "poster_url", "avatar_url", "avatar_video_url",
+				"builtin_gif_id", "is_round", "round_message",
+			} {
+				if v, ok := m.RawPayload[k]; ok && v != nil {
+					if cur, exists := checkPayload[k]; !exists || cur == "" {
+						checkPayload[k] = v
+					}
+				}
+			}
 		}
 		if code, msg := ValidatePayloadAntiBomb(checkPayload, m.MsgType); code != "" {
 			writeValidationErr(w, code, msg)
@@ -722,9 +995,88 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, code, msg)
 			return
 		}
+		if attachedMF == nil {
+			attachedMF, _ = s.resolvePayloadMediaFile(r.Context(), m.FileID, m.MediaURL)
+		}
+		if attachedMF == nil && strings.TrimSpace(m.URL) != "" && strings.TrimSpace(m.URL) != strings.TrimSpace(m.MediaURL) {
+			attachedMF, _ = s.resolvePayloadMediaFile(r.Context(), "", m.URL)
+		}
+		if attachedMF == nil && m.RawPayload != nil {
+			attachedMF, _ = s.resolvePayloadMapMediaFile(r.Context(), m.RawPayload)
+		}
+
+		kindLower := strings.ToLower(strings.TrimSpace(m.Kind))
+		mkLower := strings.ToLower(strings.TrimSpace(m.MediaKind))
+		effMime := authoritativeEffectiveMime(attachedMF, m.MimeType)
+		builtinGIFID := strings.TrimSpace(m.BuiltinGIFID)
+		if builtinGIFID == "" && m.RawPayload != nil {
+			builtinGIFID = strings.TrimSpace(firstStringField(m.RawPayload, "builtin_gif_id"))
+		}
+		hasBuiltinGIFRef := hasPayloadBuiltinGIFRef(checkPayload, m.URL, m.MediaURL, m.ThumbURL) || hasPayloadBuiltinGIFRef(m.RawPayload)
+		msgMeta[i] = fwdMsgMeta{mf: attachedMF, checkPayload: checkPayload}
+		isGIF := s.isAuthoritativeGIFMedia(r.Context(), m.MsgType, attachedMF, m.IsGIF || m.IsAnimated, kindLower, m.MimeType, builtinGIFID, m.URL, m.MediaURL, checkPayload)
+		if isGIF && m.RawPayload != nil {
+			if (attachedMF == nil && payloadHasNonBuiltinSecondaryMedia(m.RawPayload)) ||
+				(attachedMF != nil && s.payloadHasUnrelatedSecondaryMediaForMF(r.Context(), m.RawPayload, attachedMF)) {
+				isGIF = false
+			}
+		}
+		if code, msg := s.validatePayloadMediaKindCompatibility(r.Context(), m.MsgType, isGIF, checkPayload, attachedMF); code != 0 {
+			writeErr(w, code, msg)
+			return
+		}
+		isRound := m.IsRound || kindLower == "video_note" || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note"))
+		if isRound {
+			checkPayload["is_round"] = true
+			checkPayload["round_message"] = true
+		}
+		isLocation := kindLower == "location" || kindLower == "geo" || kindLower == "geo_live" || kindLower == "venue" ||
+			mkLower == "geo" || mkLower == "geo_live" || mkLower == "venue"
+		isContact := kindLower == "contact" || mkLower == "contact"
+		if m.RawPayload != nil {
+			if _, ok := m.RawPayload["geo"].(map[string]any); ok {
+				isLocation = true
+			}
+			if _, ok := m.RawPayload["location"].(map[string]any); ok {
+				isLocation = true
+			}
+			if _, ok := m.RawPayload["contact"].(map[string]any); ok {
+				isContact = true
+			}
+		}
+		m.IsGIF = isGIF
+		m.HasBuiltinGIFRef = hasBuiltinGIFRef
+		if !isGIF {
+			m.IsAnimated = false
+			m.BuiltinGIFID = ""
+		}
+		m.IsRound = isRound
+		m.IsLocation = isLocation
+		m.IsContact = isContact
+		if attachedMF != nil && strings.TrimSpace(attachedMF.MimeType) != "" {
+			m.MimeType = attachedMF.MimeType
+		} else if effMime != "" && m.MimeType == "" {
+			m.MimeType = effMime
+		}
+
 		if !req.MergeCard {
-			if feat := s.broadcastMediaFeatureFlag(m.MsgType); feat != "" {
+			for _, feat := range s.requiredBroadcastFeatureFlags(m.MsgType, isGIF, isRound, isLocation, isContact, m.IsOriginal, effMime) {
 				if !s.requireFeature(w, r, feat) {
+					return
+				}
+			}
+			if !isGIF && hasBuiltinGIFRef {
+				if !s.requireFeature(w, r, "allow_stickers_and_gif") {
+					return
+				}
+			}
+			if code, errMsg := s.checkSecondaryPayloadMediaFlags(r.Context(), claims, m.MsgType, checkPayload, attachedMF); code != 0 {
+				writeErr(w, code, errMsg)
+				return
+			}
+			if m.RawPayload != nil {
+				if code, errMsg := s.checkSecondaryPayloadMediaFlags(r.Context(), claims, m.MsgType, m.RawPayload, attachedMF); code != 0 {
+					writeErr(w, code, errMsg)
 					return
 				}
 			}
@@ -747,11 +1099,39 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if grp, err := s.store.GetGroup(r.Context(), t.ChannelID); err == nil && grp != nil {
-				for _, m := range req.Messages {
-					isGIF := strings.EqualFold(m.MimeType, "image/gif")
-					if code, msg := s.checkGroupSendRestrictions(r.Context(), claims, grp, m.MsgType, isGIF, false); code != 0 {
+				mergeTitleHasLink := req.MergeCard && textOrEntitiesContainURL(req.SourceTitle, nil)
+				for idx, m := range req.Messages {
+					var rawEntities any
+					hasLP := false
+					if m.RawPayload != nil {
+						rawEntities = m.RawPayload["entities"]
+						if lp, ok := m.RawPayload["link_preview"]; ok && lp != nil {
+							hasLP = true
+						}
+					}
+					hasLink := hasLP || textOrEntitiesContainURL(m.Text, rawEntities) || mergeTitleHasLink
+					if req.MergeCard && textOrEntitiesContainURL(m.FromName, nil) {
+						hasLink = true
+					}
+					if code, msg := s.checkGroupStructuredMediaAndLinksAllowed(r.Context(), claims, grp, m.IsLocation || m.IsContact, hasLink); code != 0 {
 						writeErr(w, code, msg)
 						return
+					}
+					if code, msg := s.checkGroupSendRestrictions(r.Context(), claims, grp, m.MsgType, m.IsGIF, false); code != 0 {
+						writeErr(w, code, msg)
+						return
+					}
+					if !req.MergeCard {
+						if code, msg := s.checkGroupPayloadMediaRestrictions(r.Context(), claims, grp, msgMeta[idx].checkPayload, msgMeta[idx].mf, m.HasBuiltinGIFRef); code != 0 {
+							writeErr(w, code, msg)
+							return
+						}
+						if m.RawPayload != nil {
+							if code, msg := s.checkGroupPayloadMediaRestrictions(r.Context(), claims, grp, m.RawPayload, msgMeta[idx].mf, m.HasBuiltinGIFRef); code != 0 {
+								writeErr(w, code, msg)
+								return
+							}
+						}
 					}
 				}
 			}
@@ -860,17 +1240,78 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 				"file_name":  m.FileName,
 				"sent_at":    time.Now().UTC().Format(time.RFC3339),
 			}
+			if m.RawPayload != nil {
+				for _, keepKey := range []string{
+					"kind", "media_kind", "is_gif", "is_animated", "no_sound", "is_round", "round_message",
+					"geo", "location", "venue", "contact", "dice", "emoji", "value",
+					"thumb_url", "preview_url", "display_url", "poster_url",
+					"width", "height", "duration_ms", "waveform", "entities",
+					"sticker_id", "pack_id", "builtin_gif_id", "todo",
+				} {
+					if v, exists := m.RawPayload[keepKey]; exists && v != nil {
+						payload[keepKey] = v
+					}
+				}
+			}
+			if m.ThumbURL != "" {
+				payload["thumb_url"] = m.ThumbURL
+			}
 			if m.FileID != "" {
 				payload["file_id"] = m.FileID
 			}
 			if m.MimeType != "" {
 				payload["mime_type"] = m.MimeType
 			}
-			if !req.HideSender && m.FromName != "" {
-				payload["forwarded_from"] = m.FromName
+			if m.IsGIF {
+				payload["is_gif"] = true
+				payload["is_animated"] = true
+			} else {
+				delete(payload, "is_gif")
+				delete(payload, "builtin_gif_id")
+				if mType != models.MsgTypeSticker {
+					delete(payload, "is_animated")
+				}
+				if kStr, _ := payload["kind"].(string); strings.EqualFold(strings.TrimSpace(kStr), "gif") {
+					delete(payload, "kind")
+				}
+			}
+			if m.IsRound {
+				payload["is_round"] = true
+				payload["round_message"] = true
+				payload["kind"] = "video_note"
+			}
+			if !req.HideSender {
+				if m.FwdFromIsBroadcast {
+					payload["fwd_from_is_broadcast"] = true
+					if m.FwdFromChannelID != "" {
+						payload["fwd_from_channel_id"] = m.FwdFromChannelID
+					}
+					if m.FromName != "" {
+						payload["fwd_from_name"] = m.FromName
+						payload["forwarded_from"] = m.FromName
+					}
+					if m.FwdDate > 0 {
+						payload["fwd_date"] = m.FwdDate
+					}
+					if m.FwdFromPostID > 0 {
+						payload["fwd_from_post_id"] = m.FwdFromPostID
+					}
+					if m.FwdPostAuthor != "" {
+						payload["fwd_post_author"] = m.FwdPostAuthor
+					}
+				} else if m.FromName != "" {
+					payload["forwarded_from"] = m.FromName
+					payload["fwd_from_name"] = m.FromName
+				}
 			}
 			if expiresAt != nil {
 				payload["expires_at"] = expiresAt.UTC().Format(time.RFC3339)
+			}
+			if mType == models.MsgTypeTodoList {
+				if _, tErr := s.cloneOrCreateTodoListForDelivery(r.Context(), m.SourceMessageID, msgID, tg.ChannelID, chType, claims.UID, payload, true); tErr != nil {
+					writeErr(w, http.StatusInternalServerError, "待办清单转发克隆失败")
+					return
+				}
 			}
 			raw, _ := json.Marshal(payload)
 			audit := &models.AuditMessage{
@@ -1399,28 +1840,36 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 		return
 	}
 	isAnimatedPayload, _ := req.Payload["is_animated"].(bool)
+	isGIFFlagPayload, _ := req.Payload["is_gif"].(bool)
 	payloadMime, _ := req.Payload["mime_type"].(string)
 	payloadKind, _ := req.Payload["kind"].(string)
-	payloadFileID, _ := req.Payload["file_id"].(string)
 	payloadBuiltinGIF, _ := req.Payload["builtin_gif_id"].(string)
-	var attachedMF *models.MediaFile
-	if strings.TrimSpace(payloadFileID) != "" {
-		if mf, mErr := s.store.GetMediaFile(r.Context(), strings.TrimSpace(payloadFileID)); mErr == nil && mf != nil {
-			attachedMF = mf
-			if strings.EqualFold(mf.Kind, "gif") {
-				isAnimatedPayload = true
+	attachedMF, _ := s.resolvePayloadMapMediaFile(r.Context(), req.Payload)
+	payloadURL, _ := req.Payload["url"].(string)
+	payloadMediaURL, _ := req.Payload["media_url"].(string)
+	hasBuiltinGIFRef := hasPayloadBuiltinGIFRef(req.Payload)
+	isGIFPayload := s.isAuthoritativeGIFMedia(r.Context(), msgType, attachedMF, isAnimatedPayload || isGIFFlagPayload, payloadKind, payloadMime, payloadBuiltinGIF, payloadURL, payloadMediaURL, req.Payload)
+	if !isGIFPayload {
+		if attachedMF != nil && strings.TrimSpace(attachedMF.MimeType) != "" {
+			if strings.EqualFold(strings.TrimSpace(payloadMime), "image/gif") && !strings.EqualFold(strings.TrimSpace(attachedMF.MimeType), "image/gif") {
+				req.Payload["mime_type"] = attachedMF.MimeType
 			}
 		}
+		delete(req.Payload, "is_gif")
+		delete(req.Payload, "builtin_gif_id")
+		if msgType != models.MsgTypeSticker {
+			delete(req.Payload, "is_animated")
+		}
+		if strings.EqualFold(strings.TrimSpace(payloadKind), "gif") {
+			delete(req.Payload, "kind")
+		}
 	}
-	isGIFPayload := isAnimatedPayload ||
-		strings.EqualFold(strings.TrimSpace(payloadKind), "gif") ||
-		strings.EqualFold(strings.TrimSpace(payloadMime), "image/gif") ||
-		strings.TrimSpace(payloadBuiltinGIF) != ""
 	if code, msg := s.validatePayloadMediaKindCompatibility(r.Context(), msgType, isGIFPayload, req.Payload, attachedMF); code != 0 {
 		writeErr(w, code, msg)
 		return
 	}
 	if isGIFPayload {
+		req.Payload["is_animated"] = true
 		if !s.requireFeature(w, r, "allow_stickers_and_gif") {
 			return
 		}
@@ -1430,20 +1879,45 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 			if !s.requireFeature(w, r, "allow_send_image") {
 				return
 			}
+			if orig, _ := req.Payload["is_original"].(bool); orig {
+				if !s.requireFeature(w, r, "allow_send_original_image") {
+					return
+				}
+			}
 		case models.MsgTypeFile:
 			if !s.requireFeature(w, r, "allow_send_file") {
 				return
+			}
+			effMime := authoritativeEffectiveMime(attachedMF, payloadMime)
+			if effMime == "image/gif" {
+				if !s.requireFeature(w, r, "allow_stickers_and_gif") {
+					return
+				}
+			} else if strings.HasPrefix(effMime, "image/") {
+				if !s.requireFeature(w, r, "allow_send_image") {
+					return
+				}
+				if !s.requireFeature(w, r, "allow_send_original_image") {
+					return
+				}
+			}
+			if strings.HasPrefix(effMime, "video/") {
+				if !s.requireFeature(w, r, "allow_send_video") {
+					return
+				}
 			}
 		case models.MsgTypeVoice:
 			if !s.requireFeature(w, r, "allow_send_voice") {
 				return
 			}
 		case models.MsgTypeVideoNote:
-			if !s.requireFeature(w, r, "allow_send_video") {
-				return
-			}
-			if isRound || strings.EqualFold(strings.TrimSpace(payloadKind), "video_note") || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note")) {
+			isRoundVideo := isRound || strings.EqualFold(strings.TrimSpace(payloadKind), "video_note") || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note"))
+			if isRoundVideo {
 				if !s.requireFeature(w, r, "allow_video_notes") {
+					return
+				}
+			} else {
+				if !s.requireFeature(w, r, "allow_send_video") {
 					return
 				}
 			}
@@ -1464,6 +1938,13 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 				return
 			}
 		}
+		if hasBuiltinGIFRef && !s.requireFeature(w, r, "allow_stickers_and_gif") {
+			return
+		}
+	}
+	if code, errMsg := s.checkSecondaryPayloadMediaFlags(r.Context(), claims, msgType, req.Payload, attachedMF); code != 0 {
+		writeErr(w, code, errMsg)
+		return
 	}
 	if effectID != "" && !s.requireFeature(w, r, "allow_message_effects") {
 		return
@@ -1473,11 +1954,16 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 	}
 	if req.ChannelType == models.ChannelTypeGroup {
 		if g, gErr := s.store.GetGroup(r.Context(), req.ChannelID); gErr == nil && g != nil {
-			if code, errMsg := s.checkGroupStructuredMediaAndLinksAllowed(r.Context(), claims, g, isStructuredMedia, hasLinkPreview); code != 0 {
+			hasLink := hasLinkPreview || textOrEntitiesContainURL(firstStringField(req.Payload, "text"), req.Payload["entities"])
+			if code, errMsg := s.checkGroupStructuredMediaAndLinksAllowed(r.Context(), claims, g, isStructuredMedia, hasLink); code != 0 {
 				writeErr(w, code, errMsg)
 				return
 			}
 			if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, g, msgType, isGIFPayload, false); code != 0 {
+				writeErr(w, code, errMsg)
+				return
+			}
+			if code, errMsg := s.checkGroupPayloadMediaRestrictions(r.Context(), claims, g, req.Payload, attachedMF, hasBuiltinGIFRef); code != 0 {
 				writeErr(w, code, errMsg)
 				return
 			}

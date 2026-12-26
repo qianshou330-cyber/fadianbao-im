@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,9 +22,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
 
 	"github.com/google/uuid"
 	"github.com/gotd/td/bin"
@@ -263,8 +266,8 @@ func isDirectUploadCompatible(mf *models.MediaFile, targetKind, targetDefaultMim
 			return true
 		}
 		return (dk == "image" || dk == "photo") && (dm == "image/webp" || dm == "image/png")
-	case "video", "video_note":
-		return (dk == "video" || dk == "video_note" || dk == "gif" || dk == "avatar") && strings.HasPrefix(dm, "video/")
+	case "video", "video_note", "roundvideo":
+		return (dk == "video" || dk == "video_note" || dk == "roundvideo" || dk == "gif" || dk == "avatar") && strings.HasPrefix(dm, "video/")
 	case "voice":
 		return (dk == "voice" || dk == "audio") && (strings.HasPrefix(dm, "audio/") || dm == "application/ogg")
 	case "gif":
@@ -954,6 +957,18 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 }
 
 func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID string, in tg.InputFileClass, thumbIn tg.InputFileClass, kind, defaultMime string, skipDedup bool) (*models.MediaFile, int, int, error) {
+	return g.commitInputFileWithPreCheck(ctx, uploaderUID, in, thumbIn, kind, defaultMime, skipDedup, nil)
+}
+
+func (g *Gateway) commitInputFileWithPreCheck(
+	ctx context.Context,
+	uploaderUID string,
+	in tg.InputFileClass,
+	thumbIn tg.InputFileClass,
+	kind, defaultMime string,
+	skipDedup bool,
+	preCommitCheck func(headBytes []byte, directMF *models.MediaFile) error,
+) (*models.MediaFile, int, int, error) {
 	var fileID int64
 	var partsCount int
 	var fileName string
@@ -983,22 +998,36 @@ func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID 
 		if err := g.checkTTLMediaReuseBlocked(ctx, directMF.FileID); err != nil {
 			return nil, 0, 0, err
 		}
-		if skipDedup {
-			// R27-Iter4: Never bind a view-once (TTL) message onto a shared/deduped direct-upload file_id;
-			// allocate an isolated MediaFile record with SHA256="" so burning it cannot affect any permanent copy.
+		if preCommitCheck != nil {
+			if err := preCommitCheck(nil, directMF); err != nil {
+				return nil, 0, 0, err
+			}
+		}
+		if skipDedup && (directMF.UploaderUID != uploaderUID || isPublicMTProtoMediaKind(directMF.Kind) || strings.EqualFold(directMF.Kind, "avatar") || strings.EqualFold(directMF.Kind, "story")) {
+			return nil, 0, 0, tgerr.New(403, "MEDIA_INVALID")
+		}
+		isolateDirectThumb := thumbIn != nil && (strings.EqualFold(kind, "file") || strings.EqualFold(kind, "sticker"))
+		if skipDedup || isolateDirectThumb {
+			// R27-Iter4 / R28-Iter9 (BreakI): Never bind a view-once (TTL) message OR a thumb-bearing
+			// file/sticker onto a shared/deduped direct-upload file_id; allocate an isolated MediaFile
+			// record with SHA256="" so burning or attaching ThumbKey never mutates or shadows the shared row.
 			cloned := *directMF
 			cloned.FileID = "m_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 			cloned.SHA256 = ""
+			if isolateDirectThumb {
+				cloned.ThumbKey = ""
+				cloned.ThumbSizeBytes = 0
+			}
 			cloned.CreatedAt = time.Now()
 			if err := g.store.SaveMediaFile(ctx, &cloned); err != nil {
 				return nil, 0, 0, err
 			}
-			if g.store != nil {
+			if skipDedup && g.store != nil {
 				_ = g.store.SetSystemKV(ctx, "ttl_media_file:"+cloned.FileID, uploaderUID)
 			}
 			directMF = &cloned
 		}
-		if thumbIn != nil {
+		if thumbIn != nil && !strings.EqualFold(kind, "voice") {
 			if tb, tErr := g.readUploadedFileBytes(uploaderUID, thumbIn, 2<<20); tErr == nil && validateMTProtoThumbBytes(tb) {
 				mediaDir := g.mediaDirPath()
 				if err := os.MkdirAll(mediaDir, 0o755); err == nil {
@@ -1010,7 +1039,7 @@ func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID 
 							directMF.ThumbSizeBytes = int64(len(tb))
 							changed = true
 						}
-						if directMF.PosterKey == "" && strings.EqualFold(directMF.Kind, "video") {
+						if directMF.PosterKey == "" && (strings.EqualFold(directMF.Kind, "video") || strings.EqualFold(directMF.Kind, "video_note") || strings.EqualFold(directMF.Kind, "roundvideo")) {
 							directMF.PosterKey = tKey
 							directMF.PosterSizeBytes = int64(len(tb))
 							changed = true
@@ -1154,9 +1183,9 @@ func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID 
 		return nil, 0, 0, err
 	}
 
-	// Optional client-uploaded thumbnail (e.g., JPEG/PNG/WebP preview for GIF or video)
+	// Optional client-uploaded thumbnail (e.g., JPEG/PNG/WebP preview for GIF or video; never voice)
 	var uploadedThumbBytes []byte
-	if thumbIn != nil {
+	if thumbIn != nil && !strings.EqualFold(kind, "voice") {
 		if tb, tErr := g.readUploadedFileBytes(uploaderUID, thumbIn, 2<<20); tErr == nil && validateMTProtoThumbBytes(tb) {
 			uploadedThumbBytes = tb
 		}
@@ -1169,6 +1198,13 @@ func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID 
 		// P1-SRV-6: Strictly restrict MTProto SHA-256 deduplication to the same uploader account
 		// so cross-user uploads never leak private filenames or overwrite another user's thumbnail.
 		if existing.UploaderUID != uploaderUID {
+			return false
+		}
+		// R28-Iter9 (BreakI): Refuse SHA-256 deduplication symmetrically in BOTH directions whenever
+		// a file/sticker upload carries a client thumbnail OR the existing row carries a ThumbKey —
+		// prevents retroactive in-place ThumbKey injection into clean group files/stickers and silent thumb overwrite.
+		if (strings.EqualFold(kind, "file") || strings.EqualFold(kind, "sticker")) &&
+			(thumbIn != nil || len(uploadedThumbBytes) > 0 || strings.TrimSpace(existing.ThumbKey) != "") {
 			return false
 		}
 		// R27-Iter4: Never deduplicate onto an active or burned view-once (TTL) media file.
@@ -1301,6 +1337,24 @@ func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID 
 			shaHex = hex.EncodeToString(hasher.Sum(nil))
 			if kind == "image" || kind == "avatar" || kind == "sticker" || kind == "file" || kind == "gif" {
 				w, h = detectImageDimsFromFile(stagingPath)
+			}
+		}
+
+		if kind == "gif" && !isAllowedGIFUploadBytes(headBytes, defaultMime) {
+			return nil, 0, 0, tgerr.New(400, "MEDIA_INVALID")
+		}
+		if kind == "sticker" && !isAllowedStickerUploadBytes(headBytes) {
+			return nil, 0, 0, tgerr.New(400, "MEDIA_INVALID")
+		}
+		if (kind == "video" || kind == "video_note" || kind == "roundvideo") && !isAllowedVideoUploadBytes(headBytes) {
+			return nil, 0, 0, tgerr.New(400, "MEDIA_INVALID")
+		}
+		if strings.EqualFold(kind, "voice") && !isAllowedVoiceUploadBytes(headBytes) {
+			return nil, 0, 0, tgerr.New(400, "MEDIA_INVALID")
+		}
+		if preCommitCheck != nil {
+			if err := preCommitCheck(headBytes, nil); err != nil {
+				return nil, 0, 0, err
 			}
 		}
 
@@ -1479,7 +1533,7 @@ func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID 
 					w, h = pw, ph
 				}
 			}
-		} else if kind == "video" || isVideoAvatar {
+		} else if kind == "video" || kind == "video_note" || kind == "roundvideo" || isVideoAvatar {
 			hasClientPoster := len(uploadedThumbBytes) > 0
 			if vRes, asyncNeeded := api.ProcessUploadedVideoFast(ctx, mediaDir, goFileID, relKey, fullPath, finalName, hasClientPoster); vRes != nil {
 				if !isVideoAvatar {
@@ -1536,9 +1590,9 @@ func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID 
 		}
 
 		storedSHA := shaHex
-		if skipDedup {
-			// R27-Iter4: Omit SHA-256 dedup indexing for view-once (TTL) uploads so they never shadow
-			// permanent media or get returned to any later upload across MemoryStore/Postgres/Direct-OSS.
+		if skipDedup || ((strings.EqualFold(kind, "file") || strings.EqualFold(kind, "sticker")) && thumbKey != "") {
+			// R27-Iter4 / R28-Iter9 (BreakI): Omit SHA-256 dedup indexing for view-once (TTL) uploads AND
+			// thumb-bearing file/sticker uploads so they never shadow clean uploads across MTProto/REST/Direct-OSS.
 			storedSHA = ""
 		}
 		mf := &models.MediaFile{
@@ -1641,6 +1695,24 @@ func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID 
 	sum := sha256.Sum256(assembled)
 	shaHex := hex.EncodeToString(sum[:])
 
+	if kind == "gif" && !isAllowedGIFUploadBytes(assembled, defaultMime) {
+		return nil, 0, 0, tgerr.New(400, "MEDIA_INVALID")
+	}
+	if kind == "sticker" && !isAllowedStickerUploadBytes(headBytes) {
+		return nil, 0, 0, tgerr.New(400, "MEDIA_INVALID")
+	}
+	if (kind == "video" || kind == "video_note" || kind == "roundvideo") && !isAllowedVideoUploadBytes(headBytes) {
+		return nil, 0, 0, tgerr.New(400, "MEDIA_INVALID")
+	}
+	if strings.EqualFold(kind, "voice") && !isAllowedVoiceUploadBytes(headBytes) {
+		return nil, 0, 0, tgerr.New(400, "MEDIA_INVALID")
+	}
+	if preCommitCheck != nil {
+		if err := preCommitCheck(headBytes, nil); err != nil {
+			return nil, 0, 0, err
+		}
+	}
+
 	// Reuse existing file on SHA-256 deduplication hit — strictly skipped for voice and view-once (skipDedup) so every voice/TTL message gets a fresh file_id!
 	if !skipDedup && !strings.EqualFold(kind, "voice") {
 		if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && canReuseExisting(existing) {
@@ -1727,7 +1799,7 @@ func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID 
 				w, h = pw, ph
 			}
 		}
-	} else if kind == "video" || isVideoAvatar {
+	} else if kind == "video" || kind == "video_note" || kind == "roundvideo" || isVideoAvatar {
 		hasClientPoster := len(uploadedThumbBytes) > 0
 		if vRes, asyncNeeded := api.ProcessUploadedVideoFast(ctx, mediaDir, goFileID, relKey, fullPath, finalName, hasClientPoster); vRes != nil {
 			if !isVideoAvatar {
@@ -1784,9 +1856,9 @@ func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID 
 	}
 
 	storedSHA := shaHex
-	if skipDedup {
-		// R27-Iter4: Omit SHA-256 dedup indexing for view-once (TTL) uploads so they never shadow
-		// permanent media or get returned to any later upload across MemoryStore/Postgres/Direct-OSS.
+	if skipDedup || ((strings.EqualFold(kind, "file") || strings.EqualFold(kind, "sticker")) && thumbKey != "") {
+		// R27-Iter4 / R28-Iter9 (BreakI): Omit SHA-256 dedup indexing for view-once (TTL) uploads AND
+		// thumb-bearing file/sticker uploads so they never shadow clean uploads across MTProto/REST/Direct-OSS.
 		storedSHA = ""
 	}
 	mf := &models.MediaFile{
@@ -1846,9 +1918,77 @@ func (g *Gateway) commitInputFileWithThumbOpts(ctx context.Context, uploaderUID 
 	return mf, w, h, nil
 }
 
+// canonicalMagicMIME derives the authoritative canonical MIME type directly from headBytes
+// magic headers regardless of client-declared MIME (e.g. application/x-binary or
+// application/octet-stream) so persisted MediaFile.MimeType is always trustworthy.
+func canonicalMagicMIME(headBytes []byte) string {
+	if len(headBytes) == 0 {
+		return ""
+	}
+	if len(headBytes) >= 6 && (string(headBytes[:6]) == "GIF87a" || string(headBytes[:6]) == "GIF89a") {
+		return "image/gif"
+	}
+	if len(headBytes) >= 4 &&
+		((headBytes[0] == 'I' && headBytes[1] == 'I' && headBytes[2] == 0x2a && headBytes[3] == 0x00) ||
+			(headBytes[0] == 'M' && headBytes[1] == 'M' && headBytes[2] == 0x00 && headBytes[3] == 0x2a)) {
+		return "image/tiff"
+	}
+	if (len(headBytes) >= 12 && bytes.Equal(headBytes[:12], []byte{0x00, 0x00, 0x00, 0x0c, 'j', 'P', ' ', ' ', 0x0d, 0x0a, 0x87, 0x0a})) ||
+		(len(headBytes) >= 4 && headBytes[0] == 0xff && headBytes[1] == 0x4f && headBytes[2] == 0xff && headBytes[3] == 0x51) {
+		return "image/jp2"
+	}
+	if isImageISOBMFF(headBytes) {
+		switch string(headBytes[8:12]) {
+		case "avif", "avis":
+			return "image/avif"
+		case "jp2 ", "jpx ":
+			return "image/jp2"
+		default:
+			return "image/heic"
+		}
+	}
+	if isAllowedVideoISOBMFF(headBytes) {
+		if string(headBytes[8:12]) == "qt  " {
+			return "video/quicktime"
+		}
+		return "video/mp4"
+	}
+	if len(headBytes) >= 4 && headBytes[0] == 0x1a && headBytes[1] == 0x45 && headBytes[2] == 0xdf && headBytes[3] == 0xa3 {
+		return "video/webm"
+	}
+	if len(headBytes) >= 12 && string(headBytes[0:4]) == "RIFF" && string(headBytes[8:12]) == "AVI " {
+		return "video/x-msvideo"
+	}
+	if len(headBytes) >= 4 && headBytes[0] == 'F' && headBytes[1] == 'L' && headBytes[2] == 'V' && headBytes[3] == 0x01 {
+		return "video/x-flv"
+	}
+	if len(headBytes) >= 4 && headBytes[0] == 0x00 && headBytes[1] == 0x00 && headBytes[2] == 0x01 && (headBytes[3] == 0xba || headBytes[3] == 0xb3) {
+		return "video/mpeg"
+	}
+	if isValidMPEGTSHeader(headBytes) {
+		return "video/mp2t"
+	}
+	trimmed := bytes.TrimPrefix(headBytes, []byte{0xef, 0xbb, 0xbf})
+	trimmedLower := strings.ToLower(strings.TrimSpace(string(trimmed)))
+	if strings.HasPrefix(trimmedLower, "<svg") ||
+		((strings.HasPrefix(trimmedLower, "<?xml") || strings.HasPrefix(trimmedLower, "<!doctype") || strings.HasPrefix(trimmedLower, "<!--")) &&
+			strings.Contains(trimmedLower, "<svg")) {
+		return "image/svg+xml"
+	}
+	sniffed := strings.ToLower(strings.TrimSpace(http.DetectContentType(headBytes)))
+	if semi := strings.IndexByte(sniffed, ';'); semi >= 0 {
+		sniffed = strings.TrimSpace(sniffed[:semi])
+	}
+	if strings.HasPrefix(sniffed, "image/") || strings.HasPrefix(sniffed, "video/") {
+		return sniffed
+	}
+	return ""
+}
+
 // normalizeCommittedMediaMeta enforces safe MIME types and extensions.
 // For voice messages, ALWAYS force audio/ogg + .ogg and never allow iOS's hardcoded "file.jpg" to poison MIME!
-// For non-voice files, only consult mime.TypeByExtension when defaultMime is empty or application/octet-stream.
+// For non-voice files, ALWAYS derive canonical image/video/gif MIME from magic bytes FIRST regardless of
+// client-declared MIME (such as application/x-binary or application/octet-stream).
 func normalizeCommittedMediaMeta(kind, defaultMime, fileName string, headBytes []byte) (finalName, mimeType, ext string) {
 	finalName = strings.TrimSpace(fileName)
 	if kind == "voice" {
@@ -1864,25 +2004,29 @@ func normalizeCommittedMediaMeta(kind, defaultMime, fileName string, headBytes [
 			finalName = "photo.jpg"
 		case "gif":
 			finalName = "animation.mp4"
-		case "video":
+		case "video", "video_note", "roundvideo":
 			finalName = "video.mp4"
 		default:
 			finalName = "file.bin"
 		}
 	}
-	mimeType = strings.TrimSpace(defaultMime)
-	if mimeType == "" || mimeType == "application/octet-stream" {
-		if e := filepath.Ext(finalName); e != "" {
-			if detected := mime.TypeByExtension(e); detected != "" {
-				mimeType = detected
+	if magicMIME := canonicalMagicMIME(headBytes); magicMIME != "" {
+		mimeType = magicMIME
+	} else {
+		mimeType = strings.TrimSpace(defaultMime)
+		if mimeType == "" || mimeType == "application/octet-stream" || mimeType == "application/x-binary" {
+			if e := filepath.Ext(finalName); e != "" {
+				if detected := mime.TypeByExtension(e); detected != "" {
+					mimeType = detected
+				}
 			}
 		}
-	}
-	if mimeType == "" || mimeType == "application/octet-stream" {
-		if len(headBytes) > 0 {
-			mimeType = http.DetectContentType(headBytes)
-		} else {
-			mimeType = "application/octet-stream"
+		if mimeType == "" || mimeType == "application/octet-stream" {
+			if len(headBytes) > 0 {
+				mimeType = http.DetectContentType(headBytes)
+			} else {
+				mimeType = "application/octet-stream"
+			}
 		}
 	}
 	finalName = api.NormalizeMediaFileNameForMIME(finalName, mimeType)
@@ -1913,8 +2057,385 @@ func normalizeCommittedMediaMeta(kind, defaultMime, fileName string, headBytes [
 	return finalName, mimeType, ext
 }
 
+// isAllowedVideoISOBMFF strictly validates an ISO BMFF ftyp box header (box size 12..512 and
+// explicit video/MP4/MOV major brand), rejecting still-image brands (avif/avis/heic/heix/hevc/hevx/
+// mif1/msf1/jp2 /jpx /crx ), audio-only brands (M4A /M4B ), and arbitrary ftypXXXX prefixes.
+func isAllowedVideoISOBMFF(data []byte) bool {
+	if len(data) < 12 || string(data[4:8]) != "ftyp" {
+		return false
+	}
+	boxSize := binary.BigEndian.Uint32(data[0:4])
+	if boxSize < 12 || boxSize > 512 {
+		return false
+	}
+	switch string(data[8:12]) {
+	case "isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso7", "iso8",
+		"mp41", "mp42", "avc1", "M4V ", "qt  ",
+		"3gp4", "3gp5", "3gp6", "3gp7", "3gp8", "3gp9",
+		"3g2a", "3g2b", "3g2c",
+		"dash", "msdh", "msix", "msnv", "mp71", "f4v ", "mmp4", "cmfc", "hev1", "hvc1", "av01":
+		return true
+	default:
+		return false
+	}
+}
+
+func isImageISOBMFF(data []byte) bool {
+	if len(data) < 12 || string(data[4:8]) != "ftyp" {
+		return false
+	}
+	boxSize := binary.BigEndian.Uint32(data[0:4])
+	if boxSize < 12 || boxSize > 512 {
+		return false
+	}
+	switch string(data[8:12]) {
+	case "avif", "avis", "heic", "heix", "hevc", "hevx", "mif1", "msf1", "jp2 ", "jpx ":
+		return true
+	default:
+		return false
+	}
+}
+
+// isAllowedGIFUploadBytes enforces an explicit container-magic allowlist and MIME-vs-magic
+// consistency when kind == "gif" so attackers cannot smuggle static HEIC/AVIF/PNG/JPEG/TIFF/SVG
+// photos, M4A/OggS audio, PDFs, ELF binaries, or arbitrary ftypXXXX payloads as GIF animations.
+func isAllowedGIFUploadBytes(data []byte, clientMime string) bool {
+	isGIFMagic := len(data) >= 6 && (string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a")
+	mimeLower := strings.ToLower(strings.TrimSpace(clientMime))
+	if semi := strings.IndexByte(mimeLower, ';'); semi >= 0 {
+		mimeLower = strings.TrimSpace(mimeLower[:semi])
+	}
+	if mimeLower == "image/gif" {
+		return isGIFMagic
+	}
+	if mimeLower != "" && !strings.HasPrefix(mimeLower, "video/") {
+		return false
+	}
+	if isGIFMagic {
+		return true
+	}
+	if isAllowedVideoISOBMFF(data) {
+		return true
+	}
+	// WebM / Matroska EBML header
+	if len(data) >= 4 && data[0] == 0x1a && data[1] == 0x45 && data[2] == 0xdf && data[3] == 0xa3 {
+		return true
+	}
+	return false
+}
+
+// isAllowedStickerUploadBytes strictly limits kind == "sticker" uploads to PNG, WebP,
+// WebM video sticker, or gzip-compressed Lottie .tgs containers, rejecting PDF/ELF/HEIC/MP4.
+func isAllowedStickerUploadBytes(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	// PNG (\x89PNG\r\n\x1a\n)
+	if len(data) >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' &&
+		data[4] == 0x0d && data[5] == 0x0a && data[6] == 0x1a && data[7] == 0x0a {
+		return true
+	}
+	// WebP (RIFF....WEBP)
+	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return true
+	}
+	// WebM / Matroska EBML header
+	if data[0] == 0x1a && data[1] == 0x45 && data[2] == 0xdf && data[3] == 0xa3 {
+		return true
+	}
+	// Gzip-compressed .tgs Lottie sticker
+	if data[0] == 0x1f && data[1] == 0x8b {
+		return true
+	}
+	return false
+}
+
+// isValidMPEGTSHeader strictly validates 3 consecutive 188-byte MPEG-TS binary sync packets
+// (offsets 0, 188, 376 with TEI==0 and non-zero AFC) while rejecting GIF and plain ASCII/UTF-8 text.
+func isValidMPEGTSHeader(data []byte) bool {
+	if len(data) < 380 {
+		return false
+	}
+	if data[0] != 0x47 || data[188] != 0x47 || data[376] != 0x47 {
+		return false
+	}
+	if string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a" {
+		return false
+	}
+	for _, off := range [3]int{0, 188, 376} {
+		if (data[off+1]&0x80) != 0 || (data[off+3]&0x30) == 0 {
+			return false
+		}
+	}
+	limit := 380
+	for i := 0; i < limit; {
+		b := data[i]
+		if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b == 0x7f {
+			return true
+		}
+		if b < 0x80 {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(data[i:limit])
+		if r == utf8.RuneError && size == 1 {
+			if limit-i < 4 && !utf8.FullRune(data[i:limit]) {
+				break
+			}
+			return true
+		}
+		i += size
+	}
+	return false
+}
+
+// isAllowedVideoUploadBytes strictly limits kind == "video" / "video_note" uploads to
+// valid video container headers (ISO BMFF video brands, WebM/Matroska EBML, AVI, FLV,
+// MPEG-PS/elementary, or strict 3-packet binary MPEG-TS), rejecting PNG/PDF/ELF/HEIC/OggS/ASCII text.
+func isAllowedVideoUploadBytes(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	if isAllowedVideoISOBMFF(data) {
+		return true
+	}
+	// WebM / Matroska EBML header
+	if data[0] == 0x1a && data[1] == 0x45 && data[2] == 0xdf && data[3] == 0xa3 {
+		return true
+	}
+	// AVI (RIFF....AVI )
+	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "AVI " {
+		return true
+	}
+	// FLV (FLV\x01)
+	if data[0] == 'F' && data[1] == 'L' && data[2] == 'V' && data[3] == 0x01 {
+		return true
+	}
+	// MPEG-PS / MPEG-1/2 elementary video (\x00\x00\x01\xba or \x00\x00\x01\xb3)
+	if data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x01 && (data[3] == 0xba || data[3] == 0xb3) {
+		return true
+	}
+	// Strict 3-packet binary MPEG-TS (never matching GIF or plain ASCII/UTF-8 text)
+	if isValidMPEGTSHeader(data) {
+		return true
+	}
+	return false
+}
+
+// isAllowedVoiceUploadBytes strictly limits kind == "voice" uploads to genuine audio container
+// headers (Ogg, WebM/EBML, WAV, FLAC, MP3/ID3/MPEG sync, AAC ADTS, audio-only M4A/M4B ISOBMFF,
+// AMR/AMR-WB, CoreAudio CAF), rejecting PNG/JPEG/GIF/WebP/PDF/ELF/ZIP/HTML/plain-text & video MP4.
+func isAllowedVoiceUploadBytes(data []byte) bool {
+	if len(data) < 2 {
+		return false
+	}
+	// Ogg (Opus / Vorbis)
+	if len(data) >= 4 && string(data[0:4]) == "OggS" {
+		return true
+	}
+	// WebM / Matroska EBML header
+	if len(data) >= 4 && data[0] == 0x1a && data[1] == 0x45 && data[2] == 0xdf && data[3] == 0xa3 {
+		return true
+	}
+	// WAV (RIFF....WAVE)
+	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WAVE" {
+		return true
+	}
+	// FLAC
+	if len(data) >= 4 && string(data[0:4]) == "fLaC" {
+		return true
+	}
+	// MP3 ID3 tag
+	if len(data) >= 3 && string(data[0:3]) == "ID3" {
+		return true
+	}
+	// MPEG audio frame sync (MP1/MP2/MP3) or AAC ADTS frame sync
+	if data[0] == 0xff && (data[1]&0xe0) == 0xe0 && (data[1]&0x18) != 0x08 && (data[1]&0x06) != 0x00 {
+		return true
+	}
+	if data[0] == 0xff && (data[1]&0xf6) == 0xf0 {
+		return true
+	}
+	// Audio-only ISO BMFF (M4A / M4B ONLY — never video mp41/mp42/isom/qt  )
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		boxSize := binary.BigEndian.Uint32(data[0:4])
+		if boxSize >= 12 && boxSize <= 512 {
+			switch string(data[8:12]) {
+			case "M4A ", "M4B ":
+				return true
+			}
+		}
+	}
+	// AMR / AMR-WB
+	if (len(data) >= 6 && string(data[:6]) == "#!AMR\n") || (len(data) >= 9 && string(data[:9]) == "#!AMR-WB\n") {
+		return true
+	}
+	// CoreAudio CAF
+	if len(data) >= 4 && string(data[0:4]) == "caff" {
+		return true
+	}
+	return false
+}
+
+// detectUploadedMediaCategory ALWAYS inspects headBytes magic, fileName extension, and clientMime
+// regardless of client-declared MIME (such as application/x-binary or application/octet-stream).
+// Magic bytes take precedence over declared extension/MIME so real PNG/MP4/SVG/JP2/HEIC bytes
+// cannot masquerade under a spoofed filename or MIME type.
+func detectUploadedMediaCategory(headBytes []byte, fileName, clientMime string) string {
+	if len(headBytes) > 0 {
+		sniffed := strings.ToLower(strings.TrimSpace(http.DetectContentType(headBytes)))
+		if semi := strings.IndexByte(sniffed, ';'); semi >= 0 {
+			sniffed = strings.TrimSpace(sniffed[:semi])
+		}
+		isTIFF := len(headBytes) >= 4 &&
+			((headBytes[0] == 'I' && headBytes[1] == 'I' && headBytes[2] == 0x2a && headBytes[3] == 0x00) ||
+				(headBytes[0] == 'M' && headBytes[1] == 'M' && headBytes[2] == 0x00 && headBytes[3] == 0x2a))
+		isJP2 := (len(headBytes) >= 12 &&
+			bytes.Equal(headBytes[:12], []byte{0x00, 0x00, 0x00, 0x0c, 'j', 'P', ' ', ' ', 0x0d, 0x0a, 0x87, 0x0a})) ||
+			(len(headBytes) >= 4 && headBytes[0] == 0xff && headBytes[1] == 0x4f && headBytes[2] == 0xff && headBytes[3] == 0x51)
+		trimmed := bytes.TrimPrefix(headBytes, []byte{0xef, 0xbb, 0xbf})
+		trimmedLower := strings.ToLower(strings.TrimSpace(string(trimmed)))
+		isSVG := strings.HasPrefix(trimmedLower, "<svg") ||
+			((strings.HasPrefix(trimmedLower, "<?xml") || strings.HasPrefix(trimmedLower, "<!doctype") || strings.HasPrefix(trimmedLower, "<!--")) &&
+				strings.Contains(trimmedLower, "<svg"))
+
+		if (strings.HasPrefix(sniffed, "image/") && sniffed != "image/gif") || isTIFF || isJP2 || isSVG || isImageISOBMFF(headBytes) {
+			return "image"
+		}
+		isEBML := len(headBytes) >= 4 && headBytes[0] == 0x1a && headBytes[1] == 0x45 && headBytes[2] == 0xdf && headBytes[3] == 0xa3
+		isAVI := len(headBytes) >= 12 && string(headBytes[0:4]) == "RIFF" && string(headBytes[8:12]) == "AVI "
+		isFLV := len(headBytes) >= 4 && headBytes[0] == 'F' && headBytes[1] == 'L' && headBytes[2] == 'V' && headBytes[3] == 0x01
+		isMPEG := len(headBytes) >= 4 && headBytes[0] == 0x00 && headBytes[1] == 0x00 && headBytes[2] == 0x01 && (headBytes[3] == 0xba || headBytes[3] == 0xb3)
+		if strings.HasPrefix(sniffed, "video/") || isAllowedVideoISOBMFF(headBytes) || isEBML || isAVI || isFLV || isMPEG || isValidMPEGTSHeader(headBytes) {
+			return "video"
+		}
+		if len(headBytes) >= 6 && (string(headBytes[:6]) == "GIF87a" || string(headBytes[:6]) == "GIF89a") {
+			return "gif"
+		}
+	}
+
+	mimeLower := strings.ToLower(strings.TrimSpace(clientMime))
+	if semi := strings.IndexByte(mimeLower, ';'); semi >= 0 {
+		mimeLower = strings.TrimSpace(mimeLower[:semi])
+	}
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(fileName)))
+	if mimeLower == "image/gif" || ext == ".gif" {
+		return "gif"
+	}
+	if strings.HasPrefix(mimeLower, "image/") {
+		return "image"
+	}
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".heic", ".heif", ".avif", ".tif", ".tiff", ".svg", ".jp2", ".j2k", ".jpx", ".ico":
+		return "image"
+	}
+	if strings.HasPrefix(mimeLower, "video/") {
+		return "video"
+	}
+	switch ext {
+	case ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp", ".3g2", ".flv", ".f4v", ".ts", ".mpeg", ".mpg", ".ogv":
+		return "video"
+	}
+	return ""
+}
+
+func (g *Gateway) buildFileUploadPreCommitCheck(
+	ctx context.Context,
+	me *models.User,
+	rp *resolvedPeer,
+	kind string,
+	media *tg.InputMediaUploadedDocument,
+) func(headBytes []byte, directMF *models.MediaFile) error {
+	if kind != "file" || media == nil {
+		return nil
+	}
+	var names []string
+	switch f := media.File.(type) {
+	case *tg.InputFile:
+		if strings.TrimSpace(f.Name) != "" {
+			names = append(names, f.Name)
+		}
+	case *tg.InputFileBig:
+		if strings.TrimSpace(f.Name) != "" {
+			names = append(names, f.Name)
+		}
+	}
+	for _, attr := range media.Attributes {
+		if fn, ok := attr.(*tg.DocumentAttributeFilename); ok && strings.TrimSpace(fn.FileName) != "" {
+			names = append(names, fn.FileName)
+		}
+	}
+	if len(names) == 0 {
+		names = []string{""}
+	}
+	checkCat := func(cat string) error {
+		switch cat {
+		case "gif":
+			if !g.isFeatureAllowed(ctx, me, "allow_stickers_and_gif") {
+				return tgerr.New(403, "CHAT_SEND_GIFS_FORBIDDEN")
+			}
+			if rp != nil {
+				if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "gif", false); err != nil {
+					return err
+				}
+			}
+		case "image":
+			if !g.isFeatureAllowed(ctx, me, "allow_send_image") {
+				return tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+			}
+			if !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
+				return tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
+			}
+			if rp != nil {
+				if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false); err != nil {
+					return err
+				}
+			}
+		case "video":
+			if !g.isFeatureAllowed(ctx, me, "allow_send_video") {
+				return tgerr.New(403, "CHAT_SEND_VIDEOS_FORBIDDEN")
+			}
+			if rp != nil {
+				if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "video", false); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return func(headBytes []byte, directMF *models.MediaFile) error {
+		if directMF != nil {
+			dk := strings.ToLower(strings.TrimSpace(directMF.Kind))
+			if dk == "video" {
+				if err := checkCat("video"); err != nil {
+					return err
+				}
+			} else if dk == "image" || dk == "photo" || dk == "avatar" {
+				if err := checkCat("image"); err != nil {
+					return err
+				}
+			}
+			if dk != "gif" && strings.TrimSpace(directMF.ThumbKey) != "" {
+				if err := checkCat("image"); err != nil {
+					return err
+				}
+			}
+			if err := checkCat(detectUploadedMediaCategory(nil, directMF.FileName, directMF.MimeType)); err != nil {
+				return err
+			}
+		}
+		for _, name := range names {
+			if err := checkCat(detectUploadedMediaCategory(headBytes, name, media.MimeType)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
 // isGIFUploadedDocument detects GIF / silent looping animation uploads across Desktop, Android, and iOS
-// (NosoundVideo flag, image/gif MIME, DocumentAttributeAnimated, or .gif filename — excluding stickers/voice/round videos).
+// (image/gif MIME, or video/* with NosoundVideo/DocumentAttributeAnimated/.gif — excluding stickers/voice/round videos
+// and NEVER classifying static image/png, image/jpeg, image/webp, image/bmp, or application/pdf as GIF).
 func isGIFUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
 	if media == nil || media.ForceFile {
 		return false
@@ -1953,7 +2474,13 @@ func isGIFUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
 			hasGifExt = strings.EqualFold(filepath.Ext(strings.TrimSpace(f.Name)), ".gif")
 		}
 	}
-	return media.NosoundVideo || mt == "image/gif" || hasAnimated || hasGifExt
+	if mt == "image/gif" {
+		return true
+	}
+	if strings.HasPrefix(mt, "video/") {
+		return media.NosoundVideo || hasAnimated || hasGifExt
+	}
+	return false
 }
 
 func isImageUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
@@ -1961,12 +2488,15 @@ func isImageUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
 		return false
 	}
 	mt := strings.ToLower(strings.TrimSpace(media.MimeType))
-	if strings.HasPrefix(mt, "image/") {
+	if semi := strings.IndexByte(mt, ';'); semi >= 0 {
+		mt = strings.TrimSpace(mt[:semi])
+	}
+	if strings.HasPrefix(mt, "image/") && mt != "image/gif" {
 		return true
 	}
 	for _, attr := range media.Attributes {
 		switch attr.(type) {
-		case *tg.DocumentAttributeAudio, *tg.DocumentAttributeVideo, *tg.DocumentAttributeSticker, *tg.DocumentAttributeAnimated:
+		case *tg.DocumentAttributeAudio, *tg.DocumentAttributeVideo, *tg.DocumentAttributeSticker:
 			return false
 		}
 	}
@@ -2005,6 +2535,9 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		}
 		ttl, hasTTL := media.GetTTLSeconds()
 		isTTL := hasTTL && ttl > 0
+		if isTTL && !g.isFeatureAllowed(r.ctx, me, "allow_auto_delete") {
+			return nil, true, tgerr.New(403, "AUTO_DELETE_DISABLED_BY_ADMIN")
+		}
 		mf, w, h, err := g.commitInputFileWithThumbOpts(r.ctx, me.UID, media.File, nil, "image", "image/jpeg", isTTL)
 		if err != nil {
 			log.Printf("[mtproto] handleUploadMedia photo commitInputFile failed uid=%s err=%v", me.UID, err)
@@ -2029,30 +2562,53 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 
 	case *tg.InputMediaUploadedDocument:
 		kind := "file"
+		isSticker := false
 		roundMessage := false
+		isVoice := false
+		isVideo := false
 		isGIF := !media.ForceFile && isGIFUploadedDocument(media)
-		if isGIF {
-			kind = "gif"
-		} else if !media.ForceFile {
+		if !media.ForceFile {
+			if strings.EqualFold(strings.TrimSpace(media.MimeType), "application/x-tgsticker") {
+				isSticker = true
+			}
 			for _, attr := range media.Attributes {
 				switch a := attr.(type) {
 				case *tg.DocumentAttributeSticker:
-					kind = "sticker"
+					isSticker = true
 				case *tg.DocumentAttributeAudio:
 					if a.Voice {
-						kind = "voice"
+						isVoice = true
 					}
 				case *tg.DocumentAttributeVideo:
-					if kind != "sticker" {
-						kind = "video"
-						if a.RoundMessage {
-							roundMessage = true
-						}
+					isVideo = true
+					if a.RoundMessage {
+						roundMessage = true
 					}
 				}
 			}
+			if isSticker {
+				// R28-Iter9 (BreakJ): Strict sticker precedence regardless of attribute order.
+				kind = "sticker"
+				roundMessage = false
+				isGIF = false
+				isVoice = false
+			} else if roundMessage {
+				kind = "video_note"
+				isGIF = false
+				isVoice = false
+			} else if isGIF {
+				kind = "gif"
+				isVoice = false
+			} else if isVoice {
+				kind = "voice"
+			} else if isVideo {
+				kind = "video"
+			}
 		}
 		if kind == "file" && isImageUploadedDocument(media) {
+			if !g.isFeatureAllowed(r.ctx, me, "allow_send_image") {
+				return nil, true, tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+			}
 			if !g.isFeatureAllowed(r.ctx, me, "allow_send_original_image") {
 				return nil, true, tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
 			}
@@ -2065,8 +2621,28 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		}
 		ttl, hasTTL := media.GetTTLSeconds()
 		isTTL := hasTTL && ttl > 0
+		if isTTL && !g.isFeatureAllowed(r.ctx, me, "allow_auto_delete") {
+			return nil, true, tgerr.New(403, "AUTO_DELETE_DISABLED_BY_ADMIN")
+		}
+		if isTTL && (isPublicMTProtoMediaKind(kind) || strings.EqualFold(kind, "avatar") || strings.EqualFold(kind, "story")) {
+			return nil, true, tgerr.New(403, "MEDIA_INVALID")
+		}
 		thumbIn, _ := media.GetThumb()
-		mf, w, h, err := g.commitInputFileWithThumbOpts(r.ctx, me.UID, media.File, thumbIn, kind, media.MimeType, isTTL)
+		if thumbIn != nil {
+			switch kind {
+			case "voice":
+				if !g.isFeatureAllowed(r.ctx, me, "allow_send_image") || !g.isFeatureAllowed(r.ctx, me, "allow_send_original_image") {
+					return nil, true, tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+				}
+				// Voice notes never carry downloadable image thumbnails.
+				thumbIn = nil
+			case "file", "sticker":
+				if !g.isFeatureAllowed(r.ctx, me, "allow_send_image") || !g.isFeatureAllowed(r.ctx, me, "allow_send_original_image") {
+					return nil, true, tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+				}
+			}
+		}
+		mf, w, h, err := g.commitInputFileWithPreCheck(r.ctx, me.UID, media.File, thumbIn, kind, media.MimeType, isTTL, g.buildFileUploadPreCommitCheck(r.ctx, me, nil, kind, media))
 		if err != nil {
 			log.Printf("[mtproto] handleUploadMedia doc commitInputFile failed uid=%s kind=%s mime=%s err=%v", me.UID, kind, media.MimeType, err)
 			var rpcErr *tgerr.Error
@@ -2240,10 +2816,16 @@ func (g *Gateway) checkTTLMediaReuseBlocked(ctx context.Context, goFileID string
 	if g == nil || g.store == nil || goFileID == "" {
 		return nil
 	}
-	if burned, bErr := g.store.IsTTLMediaBurned(ctx, goFileID); bErr == nil && burned {
+	if burned, bErr := g.store.IsTTLMediaBurned(ctx, goFileID); bErr != nil {
+		return tgerr.New(500, "INTERNAL")
+	} else if burned {
 		return tgerr.New(400, "FILE_REFERENCE_EXPIRED")
 	}
-	if ownerUID, kvErr := g.store.GetSystemKV(ctx, "ttl_media_file:"+goFileID); kvErr == nil && strings.TrimSpace(ownerUID) != "" {
+	if ownerUID, kvErr := g.store.GetSystemKV(ctx, "ttl_media_file:"+goFileID); kvErr != nil {
+		if !errors.Is(kvErr, store.ErrNotFound) {
+			return tgerr.New(500, "INTERNAL")
+		}
+	} else if strings.TrimSpace(ownerUID) != "" {
 		return tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
 	}
 	return nil
@@ -2290,13 +2872,20 @@ func (g *Gateway) authorizeExistingMediaReuse(
 		}
 	}
 	if checkNoForwards {
-		settings, _ := g.store.GetSettings(ctx)
+		settings, sErr := g.store.GetSettings(ctx)
+		if sErr != nil {
+			return nil, tgerr.New(500, "INTERNAL")
+		}
 		adminBypass := isAdmin && settings.AdminBypassFlags
 		if !adminBypass {
 			if settings.Features.GlobalProtectContent && !isUploader {
 				return nil, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
 			}
-			if protected, pErr := g.store.IsMediaFileProtectedForUser(ctx, me.UID, goFileID); pErr == nil && protected {
+			protected, pErr := g.store.IsMediaFileProtectedForUser(ctx, me.UID, goFileID)
+			if pErr != nil {
+				return nil, tgerr.New(500, "INTERNAL")
+			}
+			if protected {
 				return nil, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
 			}
 		}
@@ -2476,7 +3065,9 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 		return nil, true, tgerr.New(404, "FILE_ID_INVALID")
 	}
 	if g.store != nil {
-		if burned, bErr := g.store.IsTTLMediaBurned(ctx, goFileID); bErr == nil && burned {
+		if burned, bErr := g.store.IsTTLMediaBurned(ctx, goFileID); bErr != nil {
+			return nil, true, tgerr.New(500, "INTERNAL")
+		} else if burned {
 			return nil, true, tgerr.New(400, "FILE_REFERENCE_EXPIRED")
 		}
 	}

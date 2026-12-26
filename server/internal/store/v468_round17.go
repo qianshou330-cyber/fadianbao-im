@@ -87,19 +87,64 @@ func (m *MemoryStore) IsMediaFileProtectedForUser(_ context.Context, uid, fileID
 	hasUnprotectedRef := false
 
 	// Check messages referencing fileID in channels accessible to uid (structured media fields only; exclude text messages).
+	// Mirror CanUserAccessMediaFile visibility filters 1:1 so recalled/expired/hidden/cleared/pre-join
+	// unprotected copies never strip protect_content=true from a live protected reference.
+	now := time.Now().UTC()
+	allowRecalledAll := models.EffectiveAntiRecallMode(m.settings) == models.AntiRecallModeKeepWithNotice &&
+		strings.EqualFold(strings.TrimSpace(m.settings.AntiRecallPolicy), models.PolicyAllUsers)
 	for _, msg := range m.messages {
+		if msg == nil || (msg.IsRecalled && !allowRecalledAll) {
+			continue
+		}
+		if msg.ExpiresAt != nil && !msg.ExpiresAt.After(now) {
+			continue
+		}
 		if !auditMessageReferencesMediaFile(msg, fileID) {
 			continue
 		}
+		if hidden := m.userHiddenMessages[userChannelKey(uid, msg.ChannelID)]; hidden != nil {
+			if _, isHidden := hidden[msg.MessageID]; isHidden {
+				continue
+			}
+		}
+		if cb, hasClear := m.userChannelClearWatermarks[userChannelKey(uid, msg.ChannelID)]; hasClear && !msg.CreatedAt.After(cb) {
+			continue
+		}
 		if msg.ChannelType == models.ChannelTypeGroup {
-			mems := m.groupMemberSet[msg.ChannelID]
-			if mems == nil {
+			grp := m.groups[msg.ChannelID]
+			isMember := false
+			if mems := m.groupMemberSet[msg.ChannelID]; mems != nil {
+				_, isMember = mems[uid]
+			}
+			if isMember {
+				if grp != nil && grp.PreHistoryHidden && grp.OwnerUID != uid && msg.FromUID != uid {
+					if roles := m.groupMemberRoles[msg.ChannelID]; roles == nil || (roles[uid] != "admin" && roles[uid] != "owner") {
+						if jm := m.groupMemberJoinedAt[msg.ChannelID]; jm != nil {
+							if joinedAt, ok := jm[uid]; ok && !joinedAt.IsZero() && msg.CreatedAt.Before(joinedAt) {
+								continue
+							}
+						}
+					}
+				}
+				if grp != nil && grp.ProtectContent {
+					hasProtectedRef = true
+				} else {
+					hasUnprotectedRef = true
+				}
 				continue
 			}
-			if _, ok := mems[uid]; !ok {
+			canViewPublic := grp != nil && strings.TrimSpace(grp.PublicUsername) != "" && !grp.PreHistoryHidden
+			if canViewPublic {
+				if banned := m.groupBannedUIDs[msg.ChannelID]; banned != nil {
+					if _, isBanned := banned[uid]; isBanned {
+						canViewPublic = false
+					}
+				}
+			}
+			if !canViewPublic {
 				continue
 			}
-			if grp := m.groups[msg.ChannelID]; grp != nil && grp.ProtectContent {
+			if grp.ProtectContent {
 				hasProtectedRef = true
 			} else {
 				hasUnprotectedRef = true
@@ -129,7 +174,6 @@ func (m *MemoryStore) IsMediaFileProtectedForUser(_ context.Context, uid, fileID
 	}
 
 	// Check stories referencing fileID visible to uid.
-	now := time.Now().UTC()
 	viewer := m.users[uid]
 	viewerIsAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
 	for _, st := range m.stories {
@@ -171,6 +215,67 @@ func (m *MemoryStore) IsMediaFileProtectedForUser(_ context.Context, uid, fileID
 	}
 
 	return hasProtectedRef && !hasUnprotectedRef, nil
+}
+
+func (m *MemoryStore) IsMediaFileProtectedAny(_ context.Context, fileID string) (bool, error) {
+	fileID = strings.TrimSpace(fileID)
+	if fileID == "" {
+		return false, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	// Public sticker packs are explicitly reusable non-protected assets.
+	for _, sp := range m.stickerPacks {
+		if sp == nil || !sp.IsPublic {
+			continue
+		}
+		for _, it := range sp.Items {
+			if strings.TrimSpace(it.ID) == fileID || extractMediaFileIDFromStoreURL(it.MediaURL) == fileID {
+				return false, nil
+			}
+		}
+	}
+
+	// Protected group or protected 1v1 DM messages referencing fileID.
+	for _, msg := range m.messages {
+		if !auditMessageReferencesMediaFile(msg, fileID) {
+			continue
+		}
+		if msg.ChannelType == models.ChannelTypeGroup {
+			if grp := m.groups[msg.ChannelID]; grp != nil && grp.ProtectContent {
+				return true, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(msg.ChannelID, "p:") {
+			parts := strings.Split(msg.ChannelID, ":")
+			if len(parts) == 3 && parts[1] != "" && parts[2] != "" {
+				k1 := fmt.Sprintf("%s:%d:%s", parts[1], models.ChannelTypePerson, parts[2])
+				k2 := fmt.Sprintf("%s:%d:%s", parts[2], models.ChannelTypePerson, parts[1])
+				if m.channelPrefs[k1].ProtectContent || m.channelPrefs[k2].ProtectContent {
+					return true, nil
+				}
+			}
+		}
+	}
+
+	// Active or pinned stories with noforwards=true referencing fileID.
+	now := time.Now().UTC()
+	for _, st := range m.stories {
+		if st == nil || !st.NoForwards {
+			continue
+		}
+		if st.ExpiresAt.Before(now) && !st.IsPinned {
+			continue
+		}
+		if st.MediaFileID == fileID || st.ThumbFileID == fileID ||
+			extractMediaFileIDFromStoreURL(st.MediaURL) == fileID ||
+			extractMediaFileIDFromStoreURL(st.ThumbURL) == fileID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (m *MemoryStore) GetUserStoryPreferences(_ context.Context, uid string) (models.UserStoryPreferences, error) {
@@ -317,21 +422,57 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 	hasProtectedRef := false
 	hasUnprotectedRef := false
 
+	allowRecalledAll := false
+	if sys, sErr := s.GetSettings(ctx); sErr == nil {
+		allowRecalledAll = models.EffectiveAntiRecallMode(sys) == models.AntiRecallModeKeepWithNotice &&
+			strings.EqualFold(strings.TrimSpace(sys.AntiRecallPolicy), models.PolicyAllUsers)
+	}
+
 	// Inspect non-text messages referencing fileID in channels accessible to uid (verify structured media fields).
+	// Mirror CanUserAccessMediaFile visibility filters 1:1 (recalled, expired, hidden, clear watermark,
+	// member pre_history_hidden joined_at cutoff, and public channel non-banned preview).
 	rows, err := s.pool.Query(ctx, `
 		SELECT m.channel_id, m.channel_type, m.from_uid, m.msg_type, m.payload_json, COALESCE(g.protect_content, FALSE)
 		FROM message_audit_logs m
 		LEFT JOIN groups g ON m.channel_type = 2 AND g.group_id = m.channel_id
 		WHERE (m.msg_type <> $5 OR m.payload_json LIKE '%"edited_msg_type"%')
+		  AND (m.is_recalled = FALSE OR $6 = TRUE)
+		  AND (m.expires_at IS NULL OR m.expires_at > NOW())
 		  AND m.payload_json LIKE $1 ESCAPE '\'
+		  AND NOT EXISTS (
+			SELECT 1 FROM user_hidden_messages uh
+			WHERE uh.user_uid = $4 AND uh.channel_id = m.channel_id AND uh.message_id = m.message_id
+		  )
+		  AND m.created_at > COALESCE((
+			SELECT cw.cleared_before FROM user_channel_clear_watermarks cw
+			WHERE cw.user_uid = $4 AND cw.channel_id = m.channel_id
+		  ), to_timestamp(0))
 		  AND (
 			(m.channel_type = 1 AND (m.channel_id LIKE $2 ESCAPE '\' OR m.channel_id LIKE $3 ESCAPE '\' OR m.from_uid = $4))
-			OR (m.channel_type = 2 AND EXISTS (
-				SELECT 1 FROM group_members gm WHERE gm.group_id = m.channel_id AND gm.user_uid = $4
+			OR (m.channel_type = 2 AND g.group_id IS NOT NULL AND (
+				EXISTS (
+					SELECT 1 FROM group_members gm
+					WHERE gm.group_id = m.channel_id AND gm.user_uid = $4
+					  AND (
+						NOT COALESCE(g.pre_history_hidden, FALSE)
+						OR g.owner_uid = $4
+						OR gm.role IN ('owner', 'admin')
+						OR m.from_uid = $4
+						OR m.created_at >= gm.joined_at
+					  )
+				)
+				OR (
+					COALESCE(g.public_username, '') <> ''
+					AND NOT COALESCE(g.pre_history_hidden, FALSE)
+					AND NOT EXISTS (
+						SELECT 1 FROM jsonb_array_elements_text(COALESCE(NULLIF(g.banned_uids_json, ''), '[]')::jsonb) AS b(uid)
+						WHERE b.uid = $4
+					)
+				)
 			))
 		  )
 		LIMIT 50
-	`, like, dmPrefix, dmSuffix, uid, models.MsgTypeText)
+	`, like, dmPrefix, dmSuffix, uid, models.MsgTypeText, allowRecalledAll)
 	if err != nil {
 		return false, err
 	}
@@ -393,20 +534,29 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 			WHERE channel_type = $1
 			  AND ((user_uid = $2 AND channel_id = ANY($3)) OR (channel_id = $2 AND user_uid = ANY($3)))
 		`, models.ChannelTypePerson, uid, dmPeers)
-		if pErr == nil {
-			for pRows.Next() {
-				var uUID, cID string
-				var prot bool
-				if pRows.Scan(&uUID, &cID, &prot) == nil && prot {
-					other := cID
-					if other == uid {
-						other = uUID
-					}
-					dmProtected[other] = true
-				}
-			}
-			pRows.Close()
+		if pErr != nil {
+			return false, pErr
 		}
+		for pRows.Next() {
+			var uUID, cID string
+			var prot bool
+			if scanErr := pRows.Scan(&uUID, &cID, &prot); scanErr != nil {
+				pRows.Close()
+				return false, scanErr
+			}
+			if prot {
+				other := cID
+				if other == uid {
+					other = uUID
+				}
+				dmProtected[other] = true
+			}
+		}
+		if rErr := pRows.Err(); rErr != nil {
+			pRows.Close()
+			return false, rErr
+		}
+		pRows.Close()
 	}
 
 	for _, r := range refRows {
@@ -452,31 +602,38 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 		  AND (expires_at > NOW() OR is_pinned = TRUE OR user_uid = $3)
 		LIMIT 20
 	`, fileID, mediaURLLike, uid)
-	if sErr == nil {
-		candStories := make([]models.UserStory, 0)
-		for sRows.Next() {
-			var st models.UserStory
-			var allowJSON, blockJSON string
-			if scanErr := sRows.Scan(&st.StoryID, &st.UserUID, &st.Privacy, &allowJSON, &blockJSON, &st.IsPinned, &st.ExpiresAt, &st.NoForwards,
-				&st.MediaFileID, &st.ThumbFileID, &st.MediaURL, &st.ThumbURL); scanErr == nil {
-				if st.MediaFileID != fileID && st.ThumbFileID != fileID &&
-					extractMediaFileIDFromStoreURL(st.MediaURL) != fileID &&
-					extractMediaFileIDFromStoreURL(st.ThumbURL) != fileID {
-					continue
-				}
-				st.AllowUserIDs = unmarshalStringSliceJSON(allowJSON)
-				st.BlockUserIDs = unmarshalStringSliceJSON(blockJSON)
-				candStories = append(candStories, st)
-			}
+	if sErr != nil {
+		return false, sErr
+	}
+	candStories := make([]models.UserStory, 0)
+	for sRows.Next() {
+		var st models.UserStory
+		var allowJSON, blockJSON string
+		if scanErr := sRows.Scan(&st.StoryID, &st.UserUID, &st.Privacy, &allowJSON, &blockJSON, &st.IsPinned, &st.ExpiresAt, &st.NoForwards,
+			&st.MediaFileID, &st.ThumbFileID, &st.MediaURL, &st.ThumbURL); scanErr != nil {
+			sRows.Close()
+			return false, scanErr
 		}
+		if st.MediaFileID != fileID && st.ThumbFileID != fileID &&
+			extractMediaFileIDFromStoreURL(st.MediaURL) != fileID &&
+			extractMediaFileIDFromStoreURL(st.ThumbURL) != fileID {
+			continue
+		}
+		st.AllowUserIDs = unmarshalStringSliceJSON(allowJSON)
+		st.BlockUserIDs = unmarshalStringSliceJSON(blockJSON)
+		candStories = append(candStories, st)
+	}
+	if rErr := sRows.Err(); rErr != nil {
 		sRows.Close()
-		if len(candStories) > 0 {
-			for _, st := range s.filterVisibleStoriesPG(ctx, candStories, uid, false) {
-				if st.NoForwards && st.UserUID != uid {
-					hasProtectedRef = true
-				} else {
-					hasUnprotectedRef = true
-				}
+		return false, rErr
+	}
+	sRows.Close()
+	if len(candStories) > 0 {
+		for _, st := range s.filterVisibleStoriesPG(ctx, candStories, uid, false) {
+			if st.NoForwards && st.UserUID != uid {
+				hasProtectedRef = true
+			} else {
+				hasUnprotectedRef = true
 			}
 		}
 	}
@@ -492,17 +649,163 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 		  AND sp.items_json LIKE $2 ESCAPE '\'
 		LIMIT 50
 	`, uid, like)
-	if spErr == nil {
-		for spRows.Next() {
-			var itemsJSON string
-			if scanErr := spRows.Scan(&itemsJSON); scanErr == nil && stickerPackItemsReferenceFileID(itemsJSON, fileID) {
-				spRows.Close()
-				return false, nil
+	if spErr != nil {
+		return false, spErr
+	}
+	for spRows.Next() {
+		var itemsJSON string
+		if scanErr := spRows.Scan(&itemsJSON); scanErr != nil {
+			spRows.Close()
+			return false, scanErr
+		}
+		if stickerPackItemsReferenceFileID(itemsJSON, fileID) {
+			spRows.Close()
+			return false, nil
+		}
+	}
+	if rErr := spRows.Err(); rErr != nil {
+		spRows.Close()
+		return false, rErr
+	}
+	spRows.Close()
+	return true, nil
+}
+
+func (s *PostgresStore) IsMediaFileProtectedAny(ctx context.Context, fileID string) (bool, error) {
+	fileID = strings.TrimSpace(fileID)
+	if fileID == "" {
+		return false, nil
+	}
+	like := "%" + escapeLikePattern(fileID) + "%"
+
+	// Public sticker packs are explicitly reusable non-protected assets.
+	spRows, spErr := s.pool.Query(ctx, `
+		SELECT sp.items_json
+		FROM sticker_packs sp
+		WHERE sp.is_public = TRUE
+		  AND sp.items_json LIKE $1 ESCAPE '\'
+		LIMIT 50
+	`, like)
+	if spErr != nil {
+		return false, spErr
+	}
+	for spRows.Next() {
+		var itemsJSON string
+		if scanErr := spRows.Scan(&itemsJSON); scanErr != nil {
+			spRows.Close()
+			return false, scanErr
+		}
+		if stickerPackItemsReferenceFileID(itemsJSON, fileID) {
+			spRows.Close()
+			return false, nil
+		}
+	}
+	if rErr := spRows.Err(); rErr != nil {
+		spRows.Close()
+		return false, rErr
+	}
+	spRows.Close()
+
+	// Inspect non-text messages referencing fileID.
+	rows, err := s.pool.Query(ctx, `
+		SELECT m.channel_id, m.channel_type, m.msg_type, m.payload_json, COALESCE(g.protect_content, FALSE)
+		FROM message_audit_logs m
+		LEFT JOIN groups g ON m.channel_type = 2 AND g.group_id = m.channel_id
+		WHERE (m.msg_type <> $2 OR m.payload_json LIKE '%"edited_msg_type"%')
+		  AND m.payload_json LIKE $1 ESCAPE '\'
+		LIMIT 50
+	`, like, models.MsgTypeText)
+	if err != nil {
+		return false, err
+	}
+	type dmPair struct {
+		u1 string
+		u2 string
+	}
+	dmPairs := make([]dmPair, 0)
+	for rows.Next() {
+		var chID, payloadJSON string
+		var chType uint8
+		var msgType int
+		var grpProtect bool
+		if scanErr := rows.Scan(&chID, &chType, &msgType, &payloadJSON, &grpProtect); scanErr != nil {
+			rows.Close()
+			return false, scanErr
+		}
+		if !auditMessageReferencesMediaFile(&models.AuditMessage{MsgType: msgType, PayloadJSON: payloadJSON}, fileID) {
+			continue
+		}
+		if chType == models.ChannelTypeGroup {
+			if grpProtect {
+				rows.Close()
+				return true, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(chID, "p:") {
+			parts := strings.Split(chID, ":")
+			if len(parts) == 3 && parts[1] != "" && parts[2] != "" {
+				dmPairs = append(dmPairs, dmPair{u1: parts[1], u2: parts[2]})
 			}
 		}
-		spRows.Close()
 	}
-	return true, nil
+	if rErr := rows.Err(); rErr != nil {
+		rows.Close()
+		return false, rErr
+	}
+	rows.Close()
+
+	for _, pair := range dmPairs {
+		var prot bool
+		pErr := s.pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM user_channel_prefs
+				WHERE channel_type = $1
+				  AND COALESCE(protect_content, FALSE) = TRUE
+				  AND ((user_uid = $2 AND channel_id = $3) OR (user_uid = $3 AND channel_id = $2))
+			)
+		`, models.ChannelTypePerson, pair.u1, pair.u2).Scan(&prot)
+		if pErr != nil {
+			return false, pErr
+		}
+		if prot {
+			return true, nil
+		}
+	}
+
+	// Inspect active or pinned stories with noforwards=true referencing fileID.
+	mediaURLLike := "%/api/v1/media/" + escapeLikePattern(fileID) + "%"
+	sRows, sErr := s.pool.Query(ctx, `
+		SELECT COALESCE(media_file_id,''), COALESCE(thumb_file_id,''), COALESCE(media_url,''), COALESCE(thumb_url,'')
+		FROM user_stories
+		WHERE COALESCE(noforwards, TRUE) = TRUE
+		  AND (expires_at > NOW() OR is_pinned = TRUE)
+		  AND (media_file_id = $1 OR thumb_file_id = $1 OR media_url LIKE $2 ESCAPE '\' OR thumb_url LIKE $2 ESCAPE '\')
+		LIMIT 20
+	`, fileID, mediaURLLike)
+	if sErr != nil {
+		return false, sErr
+	}
+	for sRows.Next() {
+		var mfID, tfID, mURL, tURL string
+		if scanErr := sRows.Scan(&mfID, &tfID, &mURL, &tURL); scanErr != nil {
+			sRows.Close()
+			return false, scanErr
+		}
+		if mfID == fileID || tfID == fileID ||
+			extractMediaFileIDFromStoreURL(mURL) == fileID ||
+			extractMediaFileIDFromStoreURL(tURL) == fileID {
+			sRows.Close()
+			return true, nil
+		}
+	}
+	if rErr := sRows.Err(); rErr != nil {
+		sRows.Close()
+		return false, rErr
+	}
+	sRows.Close()
+	return false, nil
 }
 
 func (s *PostgresStore) GetUserStoryPreferences(ctx context.Context, uid string) (models.UserStoryPreferences, error) {

@@ -7,6 +7,7 @@ import type { ApiWallpaper } from '../../../api/types';
 import type { IThemeSettings, ThemeKey } from '../../../types';
 import { SettingsScreens } from '../../../types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import {
   selectChatWallpaperSettings, selectIsWallpaperUploading, selectReferencedWallpaperBackgrounds, selectTheme,
   selectThemeValues,
@@ -66,27 +67,41 @@ const SettingsGeneralBackground = ({
     openSettingsScreen,
   } = getActions();
 
+  const fdbFlags = useFdbFeatureFlags();
+  const allowChatThemes = fdbFlags.isAllowed('allow_chat_themes');
+
   const themeRef = useRef<ThemeKey>();
   const requestedWallpaperRef = useRef<ApiWallpaper>();
   themeRef.current = theme;
+
+  useEffect(() => {
+    if (isActive && !allowChatThemes) {
+      openSettingsScreen({ screen: SettingsScreens.General });
+    }
+  }, [isActive, allowChatThemes, openSettingsScreen]);
+
   // The persistent parent `Transition` requires throttling the API call across updates
   useEffect(() => {
+    if (!allowChatThemes) return;
     runThrottled(() => {
       loadWallpapers();
     });
-  }, [loadWallpapers]);
+  }, [allowChatThemes, loadWallpapers]);
 
   const handleUploadWallpaper = useLastCallback(() => {
+    if (!allowChatThemes) return;
     requestedWallpaperRef.current = undefined;
     openWallpaperFileDialog();
   });
 
   const handleSetColor = useLastCallback(() => {
+    if (!allowChatThemes) return;
     requestedWallpaperRef.current = undefined;
     openSettingsScreen({ screen: SettingsScreens.GeneralChatBackgroundColor });
   });
 
   const handleResetToDefault = useLastCallback(() => {
+    if (!allowChatThemes) return;
     requestedWallpaperRef.current = undefined;
     resetWallpaper();
   });
@@ -102,6 +117,7 @@ const SettingsGeneralBackground = ({
   });
 
   const handleWallPaperSelect = useLastCallback((wallpaper: ApiWallpaper) => {
+    if (!allowChatThemes) return;
     const requestedWallpaper = requestedWallpaperRef.current;
     if (!requestedWallpaper || getWallpaperKey(requestedWallpaper) !== getWallpaperKey(wallpaper)) {
       removeWallpaperBlobIfUnused(wallpaper.slug, getActiveWallpaperBackgrounds);
@@ -198,6 +214,10 @@ const SettingsGeneralBackground = ({
       return true;
     });
   }, [loadedWallpapers]);
+
+  if (!allowChatThemes) {
+    return undefined;
+  }
 
   return (
     <div className="SettingsGeneralBackground settings-content custom-scroll">

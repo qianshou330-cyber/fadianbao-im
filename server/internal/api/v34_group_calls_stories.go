@@ -149,31 +149,7 @@ func (s *Server) signStoryMedia(st *models.UserStory) {
 }
 
 func extractSignedPathMediaFileID(rawURL string) (string, string) {
-	u := strings.TrimSpace(rawURL)
-	if u == "" {
-		return "", ""
-	}
-	idx := strings.Index(u, "/api/v1/media/")
-	if idx < 0 {
-		return "", ""
-	}
-	rest := u[idx+len("/api/v1/media/"):]
-	if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
-		rest = rest[:qIdx]
-	}
-	if hIdx := strings.IndexByte(rest, '#'); hIdx >= 0 {
-		rest = rest[:hIdx]
-	}
-	parts := strings.Split(strings.Trim(rest, "/"), "/")
-	if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
-		return "", ""
-	}
-	fid := strings.TrimSpace(parts[0])
-	variant := ""
-	if len(parts) >= 2 {
-		variant = normalizeMediaVariant(parts[1])
-	}
-	return fid, variant
+	return parseStrictMediaURLAPI(rawURL)
 }
 
 // authorizeStoryMediaRef closes the Story REST HMAC media signing oracle (P0-GATE-1):
@@ -1047,6 +1023,9 @@ func (s *Server) canViewerSeeStoryREST(ctx context.Context, st *models.UserStory
 }
 
 func (s *Server) handleViewStory(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_stories") {
+		return
+	}
 	claims := getClaims(r.Context())
 	storyID := chi.URLParam(r, "storyID")
 	st, err := s.store.GetStory(r.Context(), storyID)
@@ -1066,6 +1045,9 @@ func (s *Server) handleViewStory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReactStory(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_stories") {
+		return
+	}
 	if !s.requireFeature(w, r, "allow_reactions") {
 		return
 	}
@@ -1105,6 +1087,9 @@ func (s *Server) handleReactStory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListStoryViewers(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_stories") {
+		return
+	}
 	claims := getClaims(r.Context())
 	storyID := chi.URLParam(r, "storyID")
 	st, err := s.store.GetStory(r.Context(), storyID)
@@ -1455,8 +1440,17 @@ func (s *Server) handleAdminDeleteStory(w http.ResponseWriter, r *http.Request) 
 // ==================== Multi-Person Group Voice/Video Calls ====================
 
 func (s *Server) broadcastGroupCallEvent(ctx context.Context, eventType string, gc *models.GroupCall) {
-	payload, _ := json.Marshal(map[string]any{"call": gc})
-	ev := wshub.Event{Type: eventType, Payload: payload, Timestamp: time.Now().UnixMilli()}
+	if s.hub == nil || gc == nil {
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{"call": gc, "origin": "rest"})
+	ev := wshub.Event{
+		Type:        eventType,
+		ChannelID:   gc.GroupID,
+		ChannelType: models.ChannelTypeGroup,
+		Payload:     payload,
+		Timestamp:   time.Now().UnixMilli(),
+	}
 	if uids := s.groupMemberUIDs(ctx, gc.GroupID); len(uids) > 0 {
 		s.hub.PushToUIDs(uids, ev)
 	}
@@ -1530,6 +1524,11 @@ func (s *Server) handleGetGroupActiveCall(w http.ResponseWriter, r *http.Request
 	if !s.requireGroupMember(w, r, gid) {
 		return
 	}
+	claims := getClaims(r.Context())
+	if !models.IsAdminRole(claims.Role) && s.store.IsGroupBanned(r.Context(), gid, claims.UID) {
+		writeErr(w, http.StatusForbidden, "您已被封禁，无法访问群通话")
+		return
+	}
 	gc, err := s.store.GetActiveGroupCallByGroup(r.Context(), gid)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"call": nil, "sfu_enabled": s.isSFUEnabled()})
@@ -1541,11 +1540,16 @@ func (s *Server) handleGetGroupActiveCall(w http.ResponseWriter, r *http.Request
 func (s *Server) handleGetGroupCallByID(w http.ResponseWriter, r *http.Request) {
 	callID := chi.URLParam(r, "callID")
 	gc, err := s.store.GetGroupCall(r.Context(), callID)
-	if err != nil {
+	if err != nil || gc == nil {
 		writeErr(w, http.StatusNotFound, "群通话房间不存在")
 		return
 	}
 	if !s.requireGroupMember(w, r, gc.GroupID) {
+		return
+	}
+	claims := getClaims(r.Context())
+	if !models.IsAdminRole(claims.Role) && s.store.IsGroupBanned(r.Context(), gc.GroupID, claims.UID) {
+		writeErr(w, http.StatusForbidden, "您已被封禁，无法访问群通话")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"call": gc, "sfu_enabled": s.isSFUEnabled()})
@@ -1562,7 +1566,8 @@ func (s *Server) handleJoinGroupCall(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "群通话已结束或不存在")
 		return
 	}
-	if !s.isUserInGroup(r.Context(), gc.GroupID, claims.UID) && !models.IsAdminRole(claims.Role) {
+	isSysAdmin := models.IsAdminRole(claims.Role)
+	if !isSysAdmin && (!s.isUserInGroup(r.Context(), gc.GroupID, claims.UID) || s.store.IsGroupBanned(r.Context(), gc.GroupID, claims.UID)) {
 		writeErr(w, http.StatusForbidden, "仅群成员可加入群通话")
 		return
 	}
@@ -1574,11 +1579,31 @@ func (s *Server) handleJoinGroupCall(w http.ResponseWriter, r *http.Request) {
 	if req.IsVideoOn && !s.requireFeature(w, r, "allow_video_call") {
 		return
 	}
-	updated, err := s.store.JoinGroupCall(r.Context(), callID, claims.UID, req.IsMuted, req.IsVideoOn)
+	isMgrOrAdmin := isSysAdmin || s.store.IsGroupAdminOrOwner(r.Context(), gc.GroupID, claims.UID)
+	prevP, wasInCall := findGroupCallParticipant(gc, claims.UID)
+	effectiveMuted := req.IsMuted
+	canSelfUnmute := true
+	if !isMgrOrAdmin && ((wasInCall && !prevP.CanSelfUnmute) || gc.JoinMuted) {
+		effectiveMuted = true
+		canSelfUnmute = false
+	}
+	updated, err := s.store.JoinGroupCall(r.Context(), callID, claims.UID, effectiveMuted, req.IsVideoOn)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if curP, ok := findGroupCallParticipant(updated, claims.UID); ok {
+		curP.IsMuted = effectiveMuted
+		curP.CanSelfUnmute = canSelfUnmute
+		if curP.Volume <= 0 {
+			curP.Volume = 10000
+		}
+		_ = s.store.UpsertGroupCallParticipantMeta(r.Context(), &curP)
+		if refreshed, rErr := s.store.GetGroupCall(r.Context(), callID); rErr == nil && refreshed != nil {
+			updated = refreshed
+		}
+	}
+	s.syncSFUPeerMute(r.Context(), callID, claims.UID, effectiveMuted)
 	s.broadcastGroupCallEvent(r.Context(), "group_call.updated", updated)
 	writeJSON(w, http.StatusOK, map[string]any{"call": updated, "sfu_enabled": s.isSFUEnabled()})
 }
@@ -1586,6 +1611,20 @@ func (s *Server) handleJoinGroupCall(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLeaveGroupCall(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	callID := chi.URLParam(r, "callID")
+	gc, err := s.store.GetGroupCall(r.Context(), callID)
+	if err != nil || gc == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"left": true})
+		return
+	}
+	_, inCall := findGroupCallParticipant(gc, claims.UID)
+	if !inCall {
+		if !models.IsAdminRole(claims.Role) && (!s.isUserInGroup(r.Context(), gc.GroupID, claims.UID) || s.store.IsGroupBanned(r.Context(), gc.GroupID, claims.UID)) {
+			writeErr(w, http.StatusForbidden, "无权操作此群通话")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"left": true})
+		return
+	}
 	s.syncSFUPeerLeave(r.Context(), callID, claims.UID)
 	updated, err := s.store.LeaveGroupCall(r.Context(), callID, claims.UID)
 	if err != nil {
@@ -1616,8 +1655,19 @@ func (s *Server) handleUpdateGroupCallParticipant(w http.ResponseWriter, r *http
 	if !s.requireGroupMember(w, r, gc.GroupID) {
 		return
 	}
-	if targetUID != claims.UID && !s.store.IsGroupAdminOrOwner(r.Context(), gc.GroupID, claims.UID) && !models.IsAdminRole(claims.Role) {
+	isSysAdmin := models.IsAdminRole(claims.Role)
+	if !isSysAdmin && s.store.IsGroupBanned(r.Context(), gc.GroupID, claims.UID) {
+		writeErr(w, http.StatusForbidden, "您已被封禁，无法操作群通话")
+		return
+	}
+	isMgrOrAdmin := isSysAdmin || s.store.IsGroupAdminOrOwner(r.Context(), gc.GroupID, claims.UID)
+	if targetUID != claims.UID && !isMgrOrAdmin {
 		writeErr(w, http.StatusForbidden, "无权控制其他成员麦位")
+		return
+	}
+	existing, found := findGroupCallParticipant(gc, targetUID)
+	if !found {
+		writeErr(w, http.StatusNotFound, "成员不在通话房间内")
 		return
 	}
 	var req struct {
@@ -1630,16 +1680,69 @@ func (s *Server) handleUpdateGroupCallParticipant(w http.ResponseWriter, r *http
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	if targetUID == claims.UID && req.IsMuted != nil && !*req.IsMuted && !existing.CanSelfUnmute && !isMgrOrAdmin {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "管理员已将您静音，无法自行开麦",
+			"code":  "CHAT_ADMIN_REQUIRED",
+		})
+		return
+	}
 	if req.IsPresenting != nil && *req.IsPresenting && !s.requireFeature(w, r, "allow_screen_share") {
 		return
 	}
 	if req.IsVideoOn != nil && *req.IsVideoOn && !s.requireFeature(w, r, "allow_video_call") {
 		return
 	}
+	if req.IsVideoOn != nil || req.IsPresenting != nil {
+		targetClaims := claims
+		if targetUID != claims.UID {
+			if targetU, uErr := s.store.GetUserByUID(r.Context(), targetUID); uErr == nil && targetU != nil {
+				targetClaims = &Claims{UID: targetU.UID, Role: targetU.Role}
+			}
+		}
+		disallowVideo := !s.checkFeature(r.Context(), targetClaims, "allow_video_call")
+		disallowScreen := !s.checkFeature(r.Context(), targetClaims, "allow_screen_share")
+		if err := s.syncSFUPeerMedia(r.Context(), callID, targetUID, req.IsVideoOn, req.IsPresenting, &disallowVideo, &disallowScreen); err != nil {
+			writeSFUError(w, err)
+			return
+		}
+	}
 	updated, err := s.store.UpdateGroupCallParticipant(r.Context(), callID, targetUID, req.IsMuted, req.IsHandRaised, req.IsPresenting, req.IsVideoOn)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "成员不在通话房间内")
 		return
+	}
+	canSelfUnmute := existing.CanSelfUnmute
+	if req.IsMuted != nil {
+		if targetUID != claims.UID && *req.IsMuted {
+			canSelfUnmute = false
+		} else if targetUID != claims.UID && !*req.IsMuted {
+			canSelfUnmute = true
+		} else if isMgrOrAdmin {
+			canSelfUnmute = true
+		}
+	}
+	needMetaUpsert := canSelfUnmute != existing.CanSelfUnmute ||
+		(req.IsVideoOn != nil && !*req.IsVideoOn && existing.VideoPaused) ||
+		(req.IsPresenting != nil && !*req.IsPresenting && (existing.PresentationPaused || existing.PresentationSource != 0))
+	if needMetaUpsert {
+		if curP, ok := findGroupCallParticipant(updated, targetUID); ok {
+			curP.CanSelfUnmute = canSelfUnmute
+			if req.IsVideoOn != nil && !*req.IsVideoOn {
+				curP.VideoPaused = false
+			}
+			if req.IsPresenting != nil && !*req.IsPresenting {
+				curP.PresentationPaused = false
+				curP.PresentationSource = 0
+			}
+			if curP.Volume <= 0 {
+				curP.Volume = 10000
+			}
+			_ = s.store.UpsertGroupCallParticipantMeta(r.Context(), &curP)
+			if refreshed, rErr := s.store.GetGroupCall(r.Context(), callID); rErr == nil && refreshed != nil {
+				updated = refreshed
+			}
+		}
 	}
 	if req.IsMuted != nil {
 		s.syncSFUPeerMute(r.Context(), callID, targetUID, *req.IsMuted)
@@ -1660,6 +1763,10 @@ func (s *Server) handleGroupCallSignal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.requireGroupMember(w, r, gc.GroupID) {
+		return
+	}
+	if !models.IsAdminRole(claims.Role) && s.store.IsGroupBanned(r.Context(), gc.GroupID, claims.UID) {
+		writeErr(w, http.StatusForbidden, "您已被封禁，无法发送群通话信令")
 		return
 	}
 	var req struct {
@@ -1709,9 +1816,16 @@ func (s *Server) handleDiscardGroupCall(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]any{"ended": true})
 		return
 	}
-	if gc.CreatorUID != claims.UID && !s.store.IsGroupAdminOrOwner(r.Context(), gc.GroupID, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅主持人或群管理员可结束群通话")
-		return
+	isSysAdmin := models.IsAdminRole(claims.Role)
+	if !isSysAdmin {
+		if !s.isUserInGroup(r.Context(), gc.GroupID, claims.UID) || s.store.IsGroupBanned(r.Context(), gc.GroupID, claims.UID) {
+			writeErr(w, http.StatusForbidden, "仅群内未封禁成员可操作群通话")
+			return
+		}
+		if gc.CreatorUID != claims.UID && !s.store.IsGroupAdminOrOwner(r.Context(), gc.GroupID, claims.UID) {
+			writeErr(w, http.StatusForbidden, "仅主持人或群管理员可结束群通话")
+			return
+		}
 	}
 	s.syncSFURoomDelete(r.Context(), callID)
 	_ = s.store.EndGroupCall(r.Context(), callID)

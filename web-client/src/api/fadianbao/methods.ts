@@ -73,6 +73,7 @@ import {
   decodeBase64OrBytes,
   directStreamUrlRegistry,
   getCachedLinkPreviewForUrl,
+  getDefaultQuickReactionKey,
   isoToUnixSec,
   isVideoAvatarUrl,
   knownContactUids,
@@ -89,13 +90,16 @@ import {
   mapServerPhoneCallToApiPhoneCall,
   markKnownContact,
   mediaUrlRegistry,
+  parseGoReactionKey,
   parseServerBannedRights,
   registerAvatarUrls,
   registerDirectStreamUrl,
   registerMediaUrl,
   resolveAvatarPhotoId,
   resolveVideoAvatarUrl,
+  serializeApiReactionToGoKey,
   serverEntitiesToApiEntities,
+  setDefaultQuickReactionKey,
   setKnownCloseFriends,
 } from './mappers';
 import {
@@ -327,7 +331,6 @@ const gifMetaRegistry = new Map<string, {
   file_name: string;
 }>();
 const retryClientMsgIdMap = new Map<string, string>();
-let defaultQuickReaction = '👍';
 let defaultHistoryTtlSec = 0;
 let localMessageSeq = 0;
 let lastWebRtcCallStartAt = 0;
@@ -373,7 +376,7 @@ function buildDefaultAppConfig() {
     hash: 2,
     emojiSounds: {},
     defaultEmojiStatusesStickerSetId: '9001',
-    defaultReaction: { type: 'emoji', emoticon: defaultQuickReaction },
+    defaultReaction: parseGoReactionKey(getDefaultQuickReactionKey()) || { type: 'emoji', emoticon: '👍' },
     seenByMaxChatMembers: 200,
     seenByExpiresAt: 604800,
     readDateExpiresAt: 604800,
@@ -874,6 +877,9 @@ export async function dispatchFdbMethod(
       return {};
     }
     case 'fetchWallpapers': {
+      if (!fdbFeatureFlags.isAllowed('allow_chat_themes')) {
+        return { wallpapers: [] };
+      }
       return { wallpapers: uploadedWallpapers };
     }
     case 'fetchChatThemes': {
@@ -3333,7 +3339,7 @@ export async function dispatchFdbMethod(
             isOutgoing: true,
             senderId: goUserIdToTgId(fdbClient.currentUser!.uid),
             sendingState: undefined,
-            areReactionsPossible: true,
+            areReactionsPossible: fdbFeatureFlags.isAllowed('allow_reactions') ? true : undefined,
           };
           fdbClient.rememberMessage(chat.id, apiMsg);
           fdbClient.ensureChatListedInActive(chat.id);
@@ -3413,7 +3419,7 @@ export async function dispatchFdbMethod(
             isOutgoing: true,
             senderId: goUserIdToTgId(fdbClient.currentUser!.uid),
             sendingState: undefined,
-            areReactionsPossible: true,
+            areReactionsPossible: fdbFeatureFlags.isAllowed('allow_reactions') ? true : undefined,
           };
           fdbClient.rememberMessage(chat.id, apiMsg, pollRes.message);
           fdbClient.ensureChatListedInActive(chat.id);
@@ -3685,13 +3691,14 @@ export async function dispatchFdbMethod(
             const isRawImageMime = rawMime.startsWith('image/') && !isGifFile;
             const isRawVideoMime = rawMime.startsWith('video/') && !isGifFile;
             const isImage = !attachment.shouldSendAsFile && !isGifFile && !isRoundVideo && isRawImageMime;
-            const isVideo = !attachment.shouldSendAsFile && !isGifFile && (isRoundVideo || isRawVideoMime);
+            const isRegularVideo = !attachment.shouldSendAsFile && !isGifFile && !isRoundVideo && isRawVideoMime;
+            const isVideo = isRoundVideo || isRegularVideo;
 
             // Strict zero-bypass media flag enforcement (blocks UI/drag-drop/paste/send-as-file bypasses!)
             if (isVoice && !fdbFeatureFlags.isAllowed('allow_send_voice')) {
               throw new Error('管理员已禁止发送语音消息');
             }
-            if (isRoundVideo && (!fdbFeatureFlags.isAllowed('allow_video_notes') || !fdbFeatureFlags.isAllowed('allow_send_video'))) {
+            if (isRoundVideo && !fdbFeatureFlags.isAllowed('allow_video_notes')) {
               throw new Error('管理员已禁止发送圆形视频消息');
             }
             if (isGifFile && !fdbFeatureFlags.isAllowed('allow_stickers_and_gif')) {
@@ -3703,10 +3710,10 @@ export async function dispatchFdbMethod(
             if (attachment.shouldSendAsFile && isRawImageMime && !fdbFeatureFlags.isAllowed('allow_send_original_image')) {
               throw new Error('管理员已禁止以原图文件形式发送图片');
             }
-            if ((isVideo || (attachment.shouldSendAsFile && isRawVideoMime)) && !fdbFeatureFlags.isAllowed('allow_send_video')) {
+            if ((isRegularVideo || (attachment.shouldSendAsFile && !isRoundVideo && isRawVideoMime)) && !fdbFeatureFlags.isAllowed('allow_send_video')) {
               throw new Error('管理员已禁止发送视频');
             }
-            if (!isVoice && !isGifFile && !isImage && !isVideo && !fdbFeatureFlags.isAllowed('allow_send_file')) {
+            if (!isVoice && !isRoundVideo && !isGifFile && !isImage && !isRegularVideo && !fdbFeatureFlags.isAllowed('allow_send_file')) {
               throw new Error('管理员已禁止发送文件');
             }
 
@@ -3716,7 +3723,17 @@ export async function dispatchFdbMethod(
                 seedMemoryBlob(`msg${chat.id}-${localMessageArg.id}`, blob);
               }
             }
-            const kind = isVoice ? 'voice' : isGifFile ? 'gif' : isImage ? 'image' : isVideo ? 'video' : 'file';
+            const kind = isVoice
+              ? 'voice'
+              : isRoundVideo
+                ? 'video_note'
+                : isGifFile
+                  ? 'gif'
+                  : isImage
+                    ? 'image'
+                    : isRegularVideo
+                      ? 'video'
+                      : 'file';
             const fname = attachment.filename
               || (isVoice ? 'voice.ogg' : isRoundVideo ? 'video_note.mp4' : isGifFile ? (rawMime.startsWith('video/') ? 'animation.mp4' : 'animation.gif') : isImage ? 'photo.jpg' : isVideo ? 'video.mp4' : 'file.bin');
             const durationMs = attachment.voice?.duration ? Math.max(1000, Math.round(attachment.voice.duration * 1000)) : 0;
@@ -3830,6 +3847,7 @@ export async function dispatchFdbMethod(
               if (isRoundVideo) {
                 payload.is_round = true;
                 payload.msg_type = 'video_note';
+                payload.kind = 'video_note';
               }
               payload.width = uploaded.width || videoMeta.width || attachment.quick?.width || (isRoundVideo ? 400 : 640);
               payload.height = uploaded.height || videoMeta.height || attachment.quick?.height || (isRoundVideo ? 400 : 360);
@@ -3952,6 +3970,7 @@ export async function dispatchFdbMethod(
         }
 
         try {
+          fdbClient.recordLocalDraftWrite(chat.id, '', '');
           const sendRes = await fdbClient.apiFetch<{ message?: GoAuditMessage; tg_msg_id?: number }>('/api/v1/messages/send', {
             method: 'POST',
             body: JSON.stringify({
@@ -4199,6 +4218,7 @@ export async function dispatchFdbMethod(
       const replyGoId = p?.draft?.replyInfo?.replyToMsgId
         ? tgMsgNumToGoId(chat.id, Number(p.draft.replyInfo.replyToMsgId))
         : '';
+      fdbClient.recordLocalDraftWrite(chat.id, text, replyGoId || '');
       await fdbClient.apiFetch('/api/v1/drafts', {
         method: 'PUT',
         body: JSON.stringify({
@@ -4216,6 +4236,7 @@ export async function dispatchFdbMethod(
       const chat: ApiChat = p?.chat;
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
       if (!peer) return undefined;
+      fdbClient.recordLocalDraftWrite(chat.id, '', '');
       await fdbClient.apiFetch('/api/v1/drafts', {
         method: 'PUT',
         body: JSON.stringify({
@@ -4385,19 +4406,25 @@ export async function dispatchFdbMethod(
         const rawName = (attachment.filename || '').toLowerCase();
         const isGifFile = rawMime === 'image/gif' || /\.gif$/i.test(rawName) || Boolean(attachment.shouldSendAsGif);
         const isGif = !attachment.shouldSendAsFile && isGifFile;
-        const isImage = !attachment.shouldSendAsFile && !isGif && rawMime.startsWith('image/');
-        const isVideo = !attachment.shouldSendAsFile && !isGif && rawMime.startsWith('video/');
+        const isRawImageMime = rawMime.startsWith('image/') && !isGifFile;
+        const isRawVideoMime = rawMime.startsWith('video/') && !isGifFile;
+        const isImage = !attachment.shouldSendAsFile && !isGif && isRawImageMime;
+        const isVideo = !attachment.shouldSendAsFile && !isGif && isRawVideoMime;
         const isAudio = !isImage && !isVideo && !isGif && (rawMime.startsWith('audio/') || /\.(mp3|m4a|flac|wav|aac|opus|ogg)$/i.test(rawName));
 
         if (isGifFile && !fdbFeatureFlags.isAllowed('allow_stickers_and_gif')) {
           fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止发送贴纸与动图', isSlowMode: false } });
           return undefined;
         }
-        if (isImage && !fdbFeatureFlags.isAllowed('allow_send_image')) {
+        if ((isImage || (attachment.shouldSendAsFile && isRawImageMime)) && !fdbFeatureFlags.isAllowed('allow_send_image')) {
           fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止发送图片', isSlowMode: false } });
           return undefined;
         }
-        if (isVideo && !fdbFeatureFlags.isAllowed('allow_send_video')) {
+        if (attachment.shouldSendAsFile && isRawImageMime && !fdbFeatureFlags.isAllowed('allow_send_original_image')) {
+          fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止以原图文件形式发送图片', isSlowMode: false } });
+          return undefined;
+        }
+        if ((isVideo || (attachment.shouldSendAsFile && isRawVideoMime)) && !fdbFeatureFlags.isAllowed('allow_send_video')) {
           fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止发送视频', isSlowMode: false } });
           return undefined;
         }
@@ -4676,11 +4703,60 @@ export async function dispatchFdbMethod(
         : [];
       if (!chat?.id || !messageIds.length) return undefined;
       const cachedMap = fdbClient.messagesByChatTgId.get(chat.id);
+      const globalChatMsgs = (() => {
+        try {
+          return getGlobal()?.messages?.byChatId?.[chat.id]?.byId;
+        } catch {
+          return undefined;
+        }
+      })();
+
+      const idsToUpdate: number[] = [];
+      const readContentsPromises: Array<Promise<unknown>> = [];
+      for (const mid of messageIds) {
+        const cached = cachedMap?.get(mid) || globalChatMsgs?.[mid];
+        if (cached?.isOutgoing && cached?.content?.ttlSeconds) {
+          continue;
+        }
+        idsToUpdate.push(mid);
+        const goMsgId = tgMsgNumToGoId(chat.id, mid);
+        if (goMsgId) {
+          readContentsPromises.push(
+            fdbClient.apiFetch(`/api/v1/messages/${encodeURIComponent(goMsgId)}/read-contents`, {
+              method: 'POST',
+            }).catch(() => undefined),
+          );
+        }
+      }
+
+      if (readContentsPromises.length > 0) {
+        await Promise.allSettled(readContentsPromises);
+      }
+
+      if (!idsToUpdate.length) return undefined;
+
       if (cachedMap) {
-        for (const mid of messageIds) {
+        for (const mid of idsToUpdate) {
           const cached = cachedMap.get(mid);
           if (cached) {
-            cachedMap.set(mid, { ...cached, isMediaUnread: false, hasUnreadMention: false });
+            let nextContent = cached.content;
+            if (cached.content?.ttlSeconds) {
+              if (cached.content.voice) {
+                nextContent = { action: { mediaType: 'action', type: 'expired', isVoice: true } };
+              } else if (cached.content.video?.isRound) {
+                nextContent = { action: { mediaType: 'action', type: 'expired', isRoundVideo: true } };
+              } else if (cached.content.photo) {
+                nextContent = { action: { mediaType: 'action', type: 'expired', isPhoto: true } };
+              } else if (cached.content.video) {
+                nextContent = { action: { mediaType: 'action', type: 'expired', isVideo: true } };
+              }
+            }
+            cachedMap.set(mid, {
+              ...cached,
+              content: nextContent,
+              isMediaUnread: false,
+              hasUnreadMention: false,
+            });
           }
         }
       }
@@ -4688,7 +4764,7 @@ export async function dispatchFdbMethod(
       fdbClient.emit({
         '@type': 'updateChannelMessages',
         channelId: chat.id,
-        ids: messageIds,
+        ids: idsToUpdate,
         messageUpdate: {
           hasUnreadMention: false,
           isMediaUnread: false,
@@ -5032,6 +5108,10 @@ export async function dispatchFdbMethod(
 
     // --- Media Download & Custom Wallpapers ---
     case 'uploadWallpaper': {
+      if (!fdbFeatureFlags.isAllowed('allow_chat_themes')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用聊天主题与背景设置', isSlowMode: false } });
+        return undefined;
+      }
       const file: File | Blob | undefined = p?.file || p;
       if (file instanceof Blob) {
         const uploaded = await fdbClient.uploadFile(file, 'wallpaper.jpg', 'image');
@@ -5935,8 +6015,12 @@ export async function dispatchFdbMethod(
       return list;
     }
     case 'setDefaultReaction': {
-      if (p?.reaction?.emoticon) {
-        defaultQuickReaction = String(p.reaction.emoticon);
+      if (!fdbFeatureFlags.isAllowed('allow_reactions')) {
+        return false;
+      }
+      const key = serializeApiReactionToGoKey(p?.reaction);
+      if (key) {
+        setDefaultQuickReactionKey(key);
       }
       return true;
     }
@@ -5953,15 +6037,16 @@ export async function dispatchFdbMethod(
       const cachedMsg = fdbClient.messagesByChatTgId.get(chat.id)?.get(messageId);
       const prevChosen = new Set<string>(
         (cachedMsg?.reactions?.results || [])
-          .filter((r) => r.chosenOrder !== undefined && r.reaction.type === 'emoji')
-          .map((r) => (r.reaction as { type: 'emoji'; emoticon: string }).emoticon),
+          .filter((r) => r.chosenOrder !== undefined)
+          .map((r) => serializeApiReactionToGoKey(r.reaction))
+          .filter(Boolean),
       );
       const hasExplicitList = Array.isArray(p?.reactions);
       const nextChosen = new Set<string>(
         hasExplicitList
           ? (p.reactions as any[])
-            .filter((r) => r?.type === 'emoji' && r.emoticon)
-            .map((r) => String(r.emoticon))
+            .map((r) => serializeApiReactionToGoKey(r))
+            .filter(Boolean)
           : [],
       );
 
@@ -5990,8 +6075,10 @@ export async function dispatchFdbMethod(
               if (curRes?.reactions) {
                 if (Array.isArray(curRes.reactions)) {
                   curRes.reactions.forEach((r) => {
-                    if (r?.user_uid === myUid && r?.emoji && !emojisToToggle.includes(String(r.emoji))) {
-                      emojisToToggle.push(String(r.emoji));
+                    const rUid = String(r?.uid || r?.user_uid || '').trim();
+                    const rKey = String(r?.emoji || '').trim();
+                    if (rUid === myUid && rKey && !emojisToToggle.includes(rKey)) {
+                      emojisToToggle.push(rKey);
                     }
                   });
                 } else {
@@ -6006,7 +6093,7 @@ export async function dispatchFdbMethod(
           }
         }
       } else {
-        emojisToToggle.push(defaultQuickReaction);
+        emojisToToggle.push(getDefaultQuickReactionKey());
       }
 
       let latestMap: Record<string, string[]> | undefined;
@@ -6030,24 +6117,89 @@ export async function dispatchFdbMethod(
       return true;
     }
     case 'fetchMessageReactionsList': {
+      if (!fdbFeatureFlags.isAllowed('allow_reactions')) {
+        return { reactions: [], count: 0, users: [], chats: [] };
+      }
       const chat: ApiChat = p?.chat;
       const messageId = Number(p?.messageId || 0);
       const goMsgId = chat?.id && messageId ? tgMsgNumToGoId(chat.id, messageId) : undefined;
       if (!goMsgId) return { reactions: [], count: 0, users: [], chats: [] };
-      const res = await fdbClient.apiFetch<{ reactions?: Record<string, string[]> }>(
-        `/api/v1/messages/${encodeURIComponent(goMsgId)}/reactions`,
-      ).catch(() => ({ reactions: {} as Record<string, string[]> }));
+      const filterKey = serializeApiReactionToGoKey(p?.reaction);
+      const emojiFilter = filterKey ? `?emoji=${encodeURIComponent(filterKey)}` : '';
+      const res = await fdbClient.apiFetch<{ reactions?: any[] | Record<string, string[]>; count?: number }>(
+        `/api/v1/messages/${encodeURIComponent(goMsgId)}/reactions${emojiFilter}`,
+      ).catch(() => ({ reactions: [] as any[], count: 0 }));
+
+      const meUid = fdbClient.currentUser?.uid;
       const reactions: any[] = [];
-      Object.entries(res?.reactions || {}).forEach(([emoji, uids]) => {
-        (uids || []).forEach((uid) => {
+      const users: ApiUser[] = [];
+      const seenUserIds = new Set<string>();
+      const rawReactions = res?.reactions;
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      if (Array.isArray(rawReactions)) {
+        for (const r of rawReactions) {
+          const uid = String(r?.uid || r?.user_uid || '').trim();
+          if (!uid) continue;
+          const parsedReaction = parseGoReactionKey(String(r?.emoji || ''));
+          if (!parsedReaction) continue;
+          if (filterKey && serializeApiReactionToGoKey(parsedReaction) !== filterKey) continue;
+          const existing = fdbClient.usersByUid.get(uid);
+          const u: GoUser = {
+            ...(existing || {}),
+            uid,
+            username: r?.username || existing?.username || uid,
+            nickname: r?.nickname || r?.username || existing?.nickname || uid,
+            avatar_url: r?.avatar_url || existing?.avatar_url,
+            role: existing?.role || 'member',
+          };
+          fdbClient.usersByUid.set(uid, u);
+          const mappedU = mapGoUserToApiUser(u, meUid);
+          if (!seenUserIds.has(mappedU.user.id)) {
+            seenUserIds.add(mappedU.user.id);
+            users.push(mappedU.user);
+          }
           reactions.push({
-            peerId: goUserIdToTgId(uid),
-            reaction: { type: 'emoji', emoticon: emoji },
-            addedDate: Math.floor(Date.now() / 1000),
+            peerId: mappedU.user.id,
+            reaction: parsedReaction,
+            addedDate: isoToUnixSec(r?.reacted_at || r?.created_at, nowSec),
+            ...(uid === meUid ? { isOwn: true } : {}),
           });
-        });
-      });
-      return { reactions, count: reactions.length, users: [], chats: [] };
+        }
+      } else if (rawReactions && typeof rawReactions === 'object') {
+        for (const [rawEmojiKey, rawUids] of Object.entries(rawReactions)) {
+          if (!Array.isArray(rawUids)) continue;
+          const parsedReaction = parseGoReactionKey(rawEmojiKey);
+          if (!parsedReaction) continue;
+          if (filterKey && serializeApiReactionToGoKey(parsedReaction) !== filterKey) continue;
+          for (const rawUid of rawUids) {
+            const uid = String(rawUid || '').trim();
+            if (!uid) continue;
+            const existing = fdbClient.usersByUid.get(uid);
+            let peerId = goUserIdToTgId(uid);
+            if (existing) {
+              const mappedU = mapGoUserToApiUser(existing, meUid);
+              peerId = mappedU.user.id;
+              if (!seenUserIds.has(peerId)) {
+                seenUserIds.add(peerId);
+                users.push(mappedU.user);
+              }
+            }
+            reactions.push({
+              peerId,
+              reaction: parsedReaction,
+              addedDate: nowSec,
+              ...(uid === meUid ? { isOwn: true } : {}),
+            });
+          }
+        }
+      }
+
+      const serverCount = typeof res?.count === 'number' && Number.isFinite(res.count) ? res.count : undefined;
+      const count = Array.isArray(rawReactions) && serverCount !== undefined && rawReactions.length === reactions.length
+        ? serverCount
+        : reactions.length;
+      return { reactions, count, users, chats: [] };
     }
     case 'sendPollVote': {
       const pollId = String(p?.pollId || '');

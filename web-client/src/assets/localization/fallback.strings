@@ -2319,6 +2319,7 @@
 "ActionGroupCallFinishedGroup" = "{from} ended the video chat ({duration})";
 "ActionExpiredVoice" = "Expired voice message";
 "ActionExpiredVideo" = "Expired video message";
+"ActionExpiredPhoto" = "Expired photo";
 "ActionAddUser" = "{from} added {user}";
 "ActionAddUserYou" = "You added {user}";
 "ActionAddUsersMany" = "{from} added {users}";

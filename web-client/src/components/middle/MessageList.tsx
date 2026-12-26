@@ -1421,7 +1421,7 @@ const MessageList = ({
     isScrolled && 'scrolled',
     !isReady && 'is-animating',
     hasOpenChatButton && 'saved-dialog',
-    isChatProtected && 'hide-on-print',
+    (isChatProtected || fdbFlags.isAllowed('global_protect_content')) && 'hide-on-print',
   );
 
   const hasMessages = Boolean((renderMessageIds && messageGroups) || lastMessage);

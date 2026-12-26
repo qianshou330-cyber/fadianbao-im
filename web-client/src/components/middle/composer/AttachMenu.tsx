@@ -144,11 +144,24 @@ const AttachMenu = ({
   const effectivePhotos = canSendPhotos && isAllowed('allow_send_image');
   const effectiveVideos = canSendVideos && isAllowed('allow_send_video');
   const effectiveDocuments = canSendDocuments && isAllowed('allow_send_file');
+  const effectiveAudios = canSendAudios && isAllowed('allow_send_file');
   const effectivePolls = canAttachPolls && isAllowed('allow_create_poll');
   const allowLocationShare = isAllowed('allow_location_share');
   const allowContactShare = isAllowed('allow_contact_share');
   const canSendVideoAndPhoto = effectivePhotos && effectiveVideos;
   const canSendVideoOrPhoto = effectivePhotos || effectiveVideos;
+
+  useEffect(() => {
+    if (!allowLocationShare && isLocationModalOpen) {
+      closeLocationModal();
+    }
+  }, [allowLocationShare, isLocationModalOpen, closeLocationModal]);
+
+  useEffect(() => {
+    if (!allowContactShare && isContactModalOpen) {
+      closeContactModal();
+    }
+  }, [allowContactShare, isContactModalOpen, closeContactModal]);
 
   const [isAttachmentBotMenuOpen, markAttachmentBotMenuOpen, unmarkAttachmentBotMenuOpen] = useFlag();
   const isMenuOpen = isAttachMenuOpen || isAttachmentBotMenuOpen;
@@ -201,8 +214,9 @@ const AttachMenu = ({
   });
 
   const handleDocumentSelect = useLastCallback(() => {
+    if (!effectiveDocuments && !effectiveAudios) return;
     updateAttachmentSettings({ shouldCompress: false });
-    openSystemFilesDialog(!effectiveDocuments && canSendAudios
+    openSystemFilesDialog(!effectiveDocuments && effectiveAudios
       ? Array.from(SUPPORTED_AUDIO_CONTENT_TYPES).join(',') : (
         '*'
       ), (e) => handleFileSelect(e, true));
@@ -284,8 +298,14 @@ const AttachMenu = ({
       closeLocationModal();
       return;
     }
-    const lat = Number(locLat.trim());
-    const long = Number(locLong.trim());
+    const latStr = locLat.trim();
+    const longStr = locLong.trim();
+    if (!latStr || !longStr) {
+      showNotification({ message: '请输入有效的纬度（-90~90）与经度（-180~180）' });
+      return;
+    }
+    const lat = Number(latStr);
+    const long = Number(longStr);
     if (!Number.isFinite(lat) || !Number.isFinite(long) || lat < -90 || lat > 90 || long < -180 || long > 180) {
       showNotification({ message: '请输入有效的纬度（-90~90）与经度（-180~180）' });
       return;
@@ -443,13 +463,13 @@ const AttachMenu = ({
                       : (effectivePhotos ? 'AttachPhoto' : 'AttachVideo'))}
                   </MenuItem>
                 )}
-                {((effectiveDocuments || canSendAudios) && !isPhotoOrVideo)
+                {((effectiveDocuments || effectiveAudios) && !isPhotoOrVideo)
                   && (
                     <MenuItem icon="document" onClick={handleDocumentSelect} testId="attach-document">
-                      {lang(!effectiveDocuments && canSendAudios ? 'InputAttachPopoverMusic' : 'AttachDocument')}
+                      {lang(!effectiveDocuments && effectiveAudios ? 'InputAttachPopoverMusic' : 'AttachDocument')}
                     </MenuItem>
                   )}
-                {canSendAudios && isAllowed('allow_send_file') && !editingMessage && !isPhotoOrVideo && (
+                {effectiveAudios && !editingMessage && !isPhotoOrVideo && (
                   <MenuItem icon="music-note" onClick={handleMusicSelect} testId="attach-music">
                     {lang('AttachMusic')}
                   </MenuItem>

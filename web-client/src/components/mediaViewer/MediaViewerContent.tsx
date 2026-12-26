@@ -8,7 +8,7 @@ import type { MediaViewerMedia, MediaViewerOrigin, ThreadId } from '../../types'
 import type { MediaViewerItem } from './helpers/getViewableMedia';
 
 import { MEDIA_TIMESTAMP_SAVE_MINIMUM_DURATION } from '../../config';
-import { isRichMediaMessage } from '../../global/helpers';
+import { hasMessageTtl, isRichMediaMessage } from '../../global/helpers';
 import { hasRichText } from '../../global/helpers/richMessage';
 import {
   selectIsMessageProtected, selectTabState,
@@ -95,6 +95,7 @@ const MediaViewerContent = ({
 
   const isAvatar = item.type === 'avatar';
   const isSponsoredMessage = item.type === 'sponsoredMessage';
+  const isOneTimeMedia = Boolean(item.type === 'message' && hasMessageTtl(item.message));
 
   const {
     getMediaHash,
@@ -108,7 +109,11 @@ const MediaViewerContent = ({
     mediaSize,
     loadProgress,
   } = useMediaProps({
-    media, isAvatar, origin, delay: withAnimation ? ANIMATION_DURATION : false,
+    media,
+    isAvatar,
+    origin,
+    delay: withAnimation ? ANIMATION_DURATION : false,
+    forceBlobUrl: isOneTimeMedia,
   });
   const fullMediaHash = getMediaHash(true);
 

@@ -65,6 +65,14 @@ func (c *Client) BaseURL() string {
 	return c.baseURL
 }
 
+// SharedSecret returns the configured shared secret for internal control/webhook authentication.
+func (c *Client) SharedSecret() string {
+	if c == nil {
+		return ""
+	}
+	return c.sharedSecret
+}
+
 // Health calls GET /healthz with a 2-second timeout.
 func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
 	var out HealthResponse

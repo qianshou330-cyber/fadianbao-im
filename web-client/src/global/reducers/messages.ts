@@ -342,38 +342,67 @@ export function updateChatMessage<T extends GlobalState>(
     }
   }
 
+  let effectiveUpdate = messageUpdate;
   if (message && messageUpdate.isMediaUnread === false && hasMessageTtl(message)) {
     if (message.content.voice) {
-      messageUpdate.content = {
-        action: {
-          mediaType: 'action',
-          type: 'expired',
-          isVoice: true,
+      effectiveUpdate = {
+        ...messageUpdate,
+        content: {
+          action: {
+            mediaType: 'action',
+            type: 'expired',
+            isVoice: true,
+          },
         },
       };
     } else if (message.content.video?.isRound) {
-      messageUpdate.content = {
-        action: {
-          mediaType: 'action',
-          type: 'expired',
-          isRoundVideo: true,
+      effectiveUpdate = {
+        ...messageUpdate,
+        content: {
+          action: {
+            mediaType: 'action',
+            type: 'expired',
+            isRoundVideo: true,
+          },
+        },
+      };
+    } else if (message.content.photo) {
+      effectiveUpdate = {
+        ...messageUpdate,
+        content: {
+          action: {
+            mediaType: 'action',
+            type: 'expired',
+            isPhoto: true,
+          },
+        },
+      };
+    } else if (message.content.video) {
+      effectiveUpdate = {
+        ...messageUpdate,
+        content: {
+          action: {
+            mediaType: 'action',
+            type: 'expired',
+            isVideo: true,
+          },
         },
       };
     }
   }
 
   let text = message?.content?.text;
-  if (messageUpdate.content) {
+  if (effectiveUpdate.content) {
     const emojiOnlyCount = getEmojiOnlyCountForMessage(
-      messageUpdate.content, message?.groupedId || messageUpdate.groupedId,
+      effectiveUpdate.content, message?.groupedId || effectiveUpdate.groupedId,
     );
-    text = messageUpdate.content.text ? addTimestampEntities(messageUpdate.content.text) : text;
+    text = effectiveUpdate.content.text ? addTimestampEntities(effectiveUpdate.content.text) : text;
     if (text) text.emojiOnlyCount = emojiOnlyCount;
   }
 
   const updatedMessage = omitUndefined({
     ...message,
-    ...messageUpdate,
+    ...effectiveUpdate,
     text,
   });
 

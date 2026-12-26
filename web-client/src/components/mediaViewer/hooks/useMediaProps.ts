@@ -30,6 +30,7 @@ type UseMediaProps = {
   isAvatar?: boolean;
   origin?: MediaViewerOrigin;
   delay: number | false;
+  forceBlobUrl?: boolean;
 };
 
 export const useMediaProps = ({
@@ -37,6 +38,7 @@ export const useMediaProps = ({
   isAvatar,
   origin,
   delay,
+  forceBlobUrl,
 }: UseMediaProps) => {
   const isPhotoAvatar = isAvatar && media?.mediaType === 'photo' && !media.isVideo;
   const isVideoAvatar = media?.mediaType === 'photo' && Boolean(media.isVideo);
@@ -79,17 +81,21 @@ export const useMediaProps = ({
     ApiMediaFormat.BlobUrl,
     delay,
   );
+  const fullMediaFormat = media
+    ? (forceBlobUrl ? ApiMediaFormat.BlobUrl : getMediaFormat(media, 'full'))
+    : undefined;
   const {
     mediaData: fullMediaBlobUrl,
     loadProgress,
   } = useMediaWithLoadProgress(
     getMediaOrAvatarHash(true),
     undefined,
-    media && getMediaFormat(media, 'full'),
+    fullMediaFormat,
     delay,
   );
 
   const localBlobUrl = media && 'blobUrl' in media ? media.blobUrl : undefined;
+  const hasFullMedia = Boolean(localBlobUrl || fullMediaBlobUrl);
   let bestImageData = (!isVideo && (localBlobUrl || fullMediaBlobUrl)) || previewBlobUrl || pictogramBlobUrl;
   const thumbDataUri = useBlurSync(!bestImageData && media && getMediaThumbUri(media));
   if (!bestImageData && origin !== MediaViewerOrigin.SearchResult) {
@@ -136,6 +142,7 @@ export const useMediaProps = ({
     isDocument,
     bestImageData,
     bestData,
+    hasFullMedia,
     dimensions,
     contentType,
     isVideoAvatar,

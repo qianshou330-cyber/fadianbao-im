@@ -555,8 +555,8 @@ func TestRound19MTProtoSecurityAndParityHardening(t *testing.T) {
 		ExpiresAt:        int(time.Now().Add(time.Hour).Unix()),
 		EncryptedMessage: encUnknown,
 	})
-	if rpcErr, ok := tgerr.As(err); !ok || rpcErr.Code != 400 || rpcErr.Message != "TEMP_AUTH_KEY_EMPTY" {
-		t.Fatalf("P1-MTP-1 REGRESSION: expected non-logout 400 TEMP_AUTH_KEY_EMPTY on unknown perm key, got %v", err)
+	if rpcErr, ok := tgerr.As(err); !ok || rpcErr.Code != 400 || rpcErr.Message != "ENCRYPTED_MESSAGE_INVALID" {
+		t.Fatalf("SRV-P0-01 REGRESSION: expected 400 ENCRYPTED_MESSAGE_INVALID on unknown perm key (breaks PFS loop), got %v", err)
 	}
 
 	// ---- 10. P1-MTP-2: Unauthenticated read-only RPCs return 401 AUTH_KEY_UNREGISTERED ----

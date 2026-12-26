@@ -102,7 +102,7 @@ const MessageSelectToolbar = ({
   const deleteLabel = useKeyboardShortcutHint(lang('EditAdminGroupDeleteMessages'), 'deleteSelectedMessages');
   const copyLabel = useKeyboardShortcutHint(lang('ContextCopySelectedItems'), 'copySelectedMessages');
 
-  useCopySelectedMessages(Boolean(isActive && !reportContext));
+  useCopySelectedMessages(Boolean(isActive && !reportContext && !effectiveHasProtectedMessage));
 
   const [isFileIpDialogOpen, openFileIpDialog, closeFileIpDialog] = useFlag();
   const [shouldNotWarnAboutFiles, setShouldNotWarnAboutFiles] = useState(false);
@@ -134,6 +134,7 @@ const MessageSelectToolbar = ({
   ]);
 
   const handleCopy = useLastCallback(() => {
+    if (effectiveHasProtectedMessage) return;
     copySelectedMessages({ shouldNotify: true });
     exitMessageSelectMode();
   });

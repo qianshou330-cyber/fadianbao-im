@@ -1395,12 +1395,19 @@ export function selectLastServiceNotification<T extends GlobalState>(global: T) 
 
 export function selectIsMessageProtected<T extends GlobalState>(global: T, message?: ApiMessage) {
   return Boolean(message && (
-    message.isProtected || selectIsChatProtected(global, message.chatId) || hasMessageTtl(message)
+    fdbFeatureFlags.isAllowed('global_protect_content')
+    || message.isProtected
+    || selectIsChatProtected(global, message.chatId)
+    || hasMessageTtl(message)
     || getMessagePaidMedia(message)
   ));
 }
 
 export function selectIsChatProtected<T extends GlobalState>(global: T, chatId: string) {
+  if (fdbFeatureFlags.isAllowed('global_protect_content')) {
+    return true;
+  }
+
   const chat = selectChat(global, chatId);
 
   if (!chat) return false;
@@ -1465,6 +1472,7 @@ export function selectSponsoredMessage<T extends GlobalState>(global: T, chatId:
 }
 
 export function selectDefaultReaction<T extends GlobalState>(global: T, chatId: string) {
+  if (!fdbFeatureFlags.isAllowed('allow_reactions')) return undefined;
   if (chatId === SERVICE_NOTIFICATIONS_USER_ID) return undefined;
 
   const isPrivate = isUserId(chatId);

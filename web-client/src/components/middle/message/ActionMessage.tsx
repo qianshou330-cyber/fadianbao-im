@@ -24,6 +24,7 @@ import type { Signal } from '../../../util/signals';
 import { MAIN_THREAD_ID } from '../../../api/types';
 import { MediaViewerOrigin } from '../../../types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { MESSAGE_APPEARANCE_DELAY, SERVICE_NOTIFICATIONS_USER_ID } from '../../../config';
 import { getMessageHtmlId, getUserFullName } from '../../../global/helpers';
 import { getPeerTitle } from '../../../global/helpers/peers';
@@ -224,7 +225,10 @@ const ActionMessage = ({
   const isClickableText = action.type === 'suggestedPostSuccess';
   const isNarrowMessage = action.type === 'starGiftPurchaseOfferDeclined' || isOnchainOfferResolution;
 
-  const withServiceReactions = Boolean(message.areReactionsPossible && message?.reactions?.results?.length);
+  const fdbFlags = useFdbFeatureFlags();
+  const withServiceReactions = Boolean(
+    fdbFlags.isAllowed('allow_reactions') && message.areReactionsPossible && message?.reactions?.results?.length,
+  );
 
   const hasGiftOfferExpired = action.type === 'starGiftPurchaseOffer' && action.expiresAt <= getServerTime();
   const shouldRenderGiftOfferButtons = action.type === 'starGiftPurchaseOffer'

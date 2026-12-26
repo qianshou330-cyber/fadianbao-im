@@ -20,14 +20,14 @@ import (
 )
 
 func TestRound27_Migration027VersionAndConfigLinkDomain(t *testing.T) {
-	if models.ServerVersion != "4.6.18" {
-		t.Fatalf("expected ServerVersion=4.6.18, got %q", models.ServerVersion)
+	if models.ServerVersion != "4.6.19" {
+		t.Fatalf("expected ServerVersion=4.6.19, got %q", models.ServerVersion)
 	}
-	if models.ServerVersionCode != 478 {
-		t.Fatalf("expected ServerVersionCode=478, got %d", models.ServerVersionCode)
+	if models.ServerVersionCode != 479 {
+		t.Fatalf("expected ServerVersionCode=479, got %d", models.ServerVersionCode)
 	}
-	if sfu.Version != "4.6.18" {
-		t.Fatalf("expected sfu.Version=4.6.18, got %q", sfu.Version)
+	if sfu.Version != "4.6.19" {
+		t.Fatalf("expected sfu.Version=4.6.19, got %q", sfu.Version)
 	}
 
 	sql := migrations.V4618Round27ParitySQL

@@ -12,6 +12,7 @@ import { isUserId } from '../../../util/entities/ids';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
 import { omit } from '../../../util/iteratees';
 import safePlay from '../../../util/safePlay';
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { callApi } from '../../../api/gramjs';
 import { getMainUsername } from '../../helpers';
 import {
@@ -280,6 +281,14 @@ addActionHandler('joinGroupCall', async (global, actions, payload): Promise<void
   const {
     chatId, id, accessHash, inviteHash, tabId = getCurrentTabId(),
   } = payload;
+
+  if (!fdbFeatureFlags.isAllowed('allow_group_call')) {
+    actions.showNotification({
+      message: '管理员已禁用群通话功能',
+      tabId,
+    });
+    return;
+  }
 
   if (!ARE_CALLS_SUPPORTED) {
     actions.showNotification({

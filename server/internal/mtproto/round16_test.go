@@ -75,7 +75,7 @@ func TestRound16ThumbnailUploadSlotNoLeak35Times(t *testing.T) {
 	ctx := context.Background()
 
 	s1, u1 := signInTestSession(t, gw, 96101, "test01", "Test123456!")
-	dummyVideo := bytes.Repeat([]byte("V"), 1024)
+	dummyVideo := append([]byte("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"), bytes.Repeat([]byte("V"), 1024-24)...)
 	dummyThumb := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xd9}
 
 	for i := 0; i < 35; i++ {
@@ -757,7 +757,7 @@ func TestRound16StoriesFullParity(t *testing.T) {
 	thumbImg.Set(0, 0, color.RGBA{R: 255, G: 0, B: 0, A: 255})
 	_ = jpeg.Encode(&thumbBuf, thumbImg, nil)
 	dummyJPG := thumbBuf.Bytes()
-	_, _ = callRPC(t, gw, s1, &tg.UploadSaveFilePartRequest{FileID: vidFID, FilePart: 0, Bytes: bytes.Repeat([]byte("V"), 512)})
+	_, _ = callRPC(t, gw, s1, &tg.UploadSaveFilePartRequest{FileID: vidFID, FilePart: 0, Bytes: append([]byte("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"), bytes.Repeat([]byte("V"), 512-24)...)})
 	_, _ = callRPC(t, gw, s1, &tg.UploadSaveFilePartRequest{FileID: thumbFID, FilePart: 0, Bytes: dummyJPG})
 	sendReq := &tg.StoriesSendStoryRequest{
 		Peer:       &tg.InputPeerSelf{},

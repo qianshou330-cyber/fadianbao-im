@@ -990,20 +990,23 @@ export function mapGoGroupToApiChat(
     hasUsername: Boolean(pubUser),
   };
 
-  const members: ApiChatMember[] = (g.member_uids || []).map((uid) => ({
-    userId: goUserIdToTgId(uid),
-    isOwner: uid === g.owner_uid ? true : undefined,
-    isAdmin: uid === g.owner_uid ? true : undefined,
-    rank: g.member_titles?.[uid],
-  }));
+  const allowViewMembers = fdbFeatureFlags.isAllowed('allow_view_group_members');
+  const members: ApiChatMember[] | undefined = allowViewMembers
+    ? (g.member_uids || []).map((uid) => ({
+      userId: goUserIdToTgId(uid),
+      isOwner: uid === g.owner_uid ? true : undefined,
+      isAdmin: uid === g.owner_uid ? true : undefined,
+      rank: g.member_titles?.[uid],
+    }))
+    : undefined;
 
   const fullInfo: ApiChatFullInfo = {
     about: [g.description, g.announcement ? `公告：${g.announcement}` : ''].filter(Boolean).join('\n'),
     hasPinnedStories: false,
     ...(profilePhoto ? { profilePhoto } : {}),
     members,
-    canViewMembers: !g.participants_hidden || isAdmin,
-    areParticipantsHidden: g.participants_hidden || undefined,
+    canViewMembers: allowViewMembers && (!g.participants_hidden || isAdmin),
+    areParticipantsHidden: (!allowViewMembers || g.participants_hidden) || undefined,
     isPreHistoryHidden: g.pre_history_hidden || undefined,
     linkedChatId: g.linked_discussion_group_id ? goGroupIdToTgId(g.linked_discussion_group_id) : undefined,
     canViewStatistics: isAdmin ? true : undefined,
@@ -1415,6 +1418,31 @@ export function parseGoReactionKey(rawKey: string): ApiReaction | undefined {
   return { type: 'emoji', emoticon: trimmed };
 }
 
+export function serializeApiReactionToGoKey(reaction: any): string {
+  if (!reaction || typeof reaction !== 'object') return '';
+  if (reaction.type === 'custom') {
+    const docId = String(reaction.documentId || '').trim();
+    return docId ? `ce:${docId}` : '';
+  }
+  if (reaction.type === 'emoji') {
+    return String(reaction.emoticon || '').trim();
+  }
+  return '';
+}
+
+let defaultQuickReactionKey = '👍';
+
+export function getDefaultQuickReactionKey(): string {
+  return defaultQuickReactionKey;
+}
+
+export function setDefaultQuickReactionKey(rawKey?: string): void {
+  const trimmed = String(rawKey || '').trim();
+  if (trimmed) {
+    defaultQuickReactionKey = trimmed;
+  }
+}
+
 export function mapGoReactionsToApiReactions(
   raw: Record<string, string[]> | undefined,
   currentUid?: string,
@@ -1655,8 +1683,9 @@ export function mapGoAuditMessageToApiMessage(
   );
 
   const hasSpoiler = Boolean(payload.has_spoiler || payload.spoiler);
-  const rawTtlSeconds = Number(payload.ttl_seconds || 0);
+  const rawTtlSeconds = Number(payload.ttl_seconds || payload.media_ttl || 0);
   const mediaTtlSeconds = Number.isFinite(rawTtlSeconds) && rawTtlSeconds > 0 ? Math.round(rawTtlSeconds) : undefined;
+  const isTtlRead = Boolean(payload.ttl_read);
   const isRoundVideo = Boolean(
     payload.is_round
     || String(payload.msg_type || '').toLowerCase() === 'video_note'
@@ -1783,6 +1812,18 @@ export function mapGoAuditMessageToApiMessage(
   } else if (msgType === 5 && payload.poll?.poll_id) {
     // Native Interactive Poll
     content.pollId = String(payload.poll.poll_id);
+  } else if (isTtlRead && (mediaTtlSeconds || msgType === 2 || msgType === 4 || msgType === 9 || isRoundVideo)) {
+    content.action = {
+      mediaType: 'action',
+      type: 'expired',
+      ...(msgType === 4
+        ? { isVoice: true as const }
+        : isRoundVideo
+          ? { isRoundVideo: true as const }
+          : msgType === 2
+            ? { isPhoto: true as const }
+            : { isVideo: true as const }),
+    };
   } else if ((isGifMessage || msgType === 9 || isRoundVideo) && (mediaUrl || mediaFileId)) {
     // Animated GIF (transcoded silent MP4 or legacy raw .gif) OR Video / Video Note
     const vidId = isGifMessage ? `fdbgif_${uniqueMediaKey}` : `fdbvid_${uniqueMediaKey}`;
@@ -1795,7 +1836,7 @@ export function mapGoAuditMessageToApiMessage(
       : (lowerMime.startsWith('video/') ? mimeType : 'video/mp4');
     registerMediaUrl(`document${vidId}`, mediaUrl, resolvedVideoMime, origFallbackUrl);
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, resolvedVideoMime, origFallbackUrl);
-    if (!isLegacyRawGif) {
+    if (!isLegacyRawGif && !mediaTtlSeconds) {
       registerDirectStreamUrl(`document${vidId}`, mediaUrl);
     }
     const gifPoster = posterUrl || (isLegacyRawGif ? mediaUrl : '');
@@ -1835,7 +1876,9 @@ export function mapGoAuditMessageToApiMessage(
     registerMediaUrl(`photo${photoId}?size=m`, previewUrl, 'image/jpeg', previewFallbackUrl);
     registerMediaUrl(`photo${photoId}?size=s`, previewUrl, 'image/jpeg', previewFallbackUrl);
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'image/jpeg', origFallbackUrl);
-    registerDirectStreamUrl(`photo${photoId}`, mediaUrl);
+    if (!mediaTtlSeconds) {
+      registerDirectStreamUrl(`photo${photoId}`, mediaUrl);
+    }
     const scaleToFit = (w: number, h: number, maxDim: number) => {
       const safeW = Math.max(1, Math.round(w));
       const safeH = Math.max(1, Math.round(h));
@@ -1926,7 +1969,9 @@ export function mapGoAuditMessageToApiMessage(
     const voiceId = `fdbv_${uniqueMediaKey}`;
     registerMediaUrl(`document${voiceId}`, mediaUrl, mimeType || 'audio/ogg', origFallbackUrl);
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'audio/ogg', origFallbackUrl);
-    registerDirectStreamUrl(`document${voiceId}`, mediaUrl);
+    if (!mediaTtlSeconds) {
+      registerDirectStreamUrl(`document${voiceId}`, mediaUrl);
+    }
     if (mediaTtlSeconds) content.ttlSeconds = mediaTtlSeconds;
     const decodedWaveformBytes = Array.isArray(payload.waveform) && payload.waveform.length > 0
       ? payload.waveform.map((v: unknown) => Math.max(0, Math.min(255, Math.trunc(Number(v) || 0))))
@@ -2124,22 +2169,24 @@ export function mapGoAuditMessageToApiMessage(
   const fwdFromName = String(payload.fwd_from_name || payload.forwarded_from || '').trim();
   const fwdFromUid = String(payload.fwd_from_uid || '').trim();
   const fwdFromChannelId = String(payload.fwd_from_channel_id || '').trim();
+  const fwdFromIsBroadcast = Boolean(payload.fwd_from_is_broadcast);
+  const fwdPostAuthor = String(payload.fwd_post_author || '').trim();
   const rawFwdDate = Number(payload.fwd_date || 0);
   const fwdDate = Number.isFinite(rawFwdDate) && rawFwdDate > 0 ? Math.floor(rawFwdDate) : date;
   if (fwdFromName || fwdFromUid || fwdFromChannelId) {
     const fromChatId = fwdFromChannelId ? goGroupIdToTgId(fwdFromChannelId) : undefined;
-    const fromId = fwdFromChannelId
+    const fromId = fwdFromIsBroadcast && fromChatId
       ? fromChatId
-      : (fwdFromUid ? goUserIdToTgId(fwdFromUid) : undefined);
+      : (fwdFromUid ? goUserIdToTgId(fwdFromUid) : fromChatId);
     const channelPostId = Number(payload.fwd_from_post_id || 0) || undefined;
     forwardInfo = {
       date: fwdDate,
-      isChannelPost: Boolean(fwdFromChannelId),
+      isChannelPost: fwdFromIsBroadcast,
       ...(channelPostId ? { channelPostId } : {}),
       ...(fromChatId ? { fromChatId } : {}),
       ...(fromId ? { fromId } : {}),
       ...(fwdFromName ? { hiddenUserName: fwdFromName } : {}),
-      ...(fwdFromChannelId && fwdFromName ? { postAuthorTitle: fwdFromName } : {}),
+      ...(fwdPostAuthor ? { postAuthorTitle: fwdPostAuthor } : {}),
     };
   }
 
@@ -2179,9 +2226,10 @@ export function mapGoAuditMessageToApiMessage(
     ...(forwardInfo ? { forwardInfo } : {}),
     ...(reactions ? { reactions } : {}),
     ...(hasComments ? { hasComments: true } : {}),
+    ...(mediaTtlSeconds && !isTtlRead && !isOutgoing ? { isMediaUnread: true } : {}),
     groupedId: payload.grouped_id ? String(payload.grouped_id) : undefined,
     isInAlbum: Boolean(payload.grouped_id) || undefined,
-    areReactionsPossible: true,
+    areReactionsPossible: fdbFeatureFlags.isAllowed('allow_reactions') ? true : undefined,
   };
 
   return apiMessage;

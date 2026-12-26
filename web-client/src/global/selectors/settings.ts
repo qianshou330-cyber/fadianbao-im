@@ -1,6 +1,7 @@
 import type { GlobalState } from '../types';
 import { SettingsScreens, UPLOADING_WALLPAPER_SLUG } from '../../types';
 
+import { fdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { IS_TRANSLATION_SUPPORTED, IS_WEBAUTHN_SUPPORTED } from '../../util/browser/windowEnvironment';
 import memoized from '../../util/memoized';
 import { getThemeWallpaper } from '../../util/wallpaper';
@@ -64,6 +65,9 @@ export function selectAvailableSettingsScreen<T extends GlobalState>(global: T, 
     }
     case SettingsScreens.QuickReaction:
       return global.config?.defaultReaction ? screen : undefined;
+    case SettingsScreens.GeneralChatBackground:
+    case SettingsScreens.GeneralChatBackgroundColor:
+      return fdbFeatureFlags.isAllowed('allow_chat_themes') ? screen : undefined;
     default:
       return screen;
   }
@@ -104,6 +108,7 @@ export function selectSettingsSearchFlags<T extends GlobalState>(global: T) {
     areCustomEmojiSetsLoaded: Boolean(global.customEmojis.added.setIds),
     isQuickReactionAvailable: selectAvailableSettingsScreen(global, SettingsScreens.QuickReaction) !== undefined,
     isDoNotTranslateAvailable: selectAvailableSettingsScreen(global, SettingsScreens.DoNotTranslate) !== undefined,
+    isChatBackgroundAvailable: selectAvailableSettingsScreen(global, SettingsScreens.GeneralChatBackground) !== undefined,
   };
 }
 

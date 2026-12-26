@@ -1682,16 +1682,14 @@ func (g *Gateway) handleMessagesGetReplies(r *reqCtx) (bin.Encoder, bool, error)
 			postGoID := g.idMap.ResolveGoMsgID(req.MsgID)
 			if grp.Kind == models.GroupKindChannel {
 				broadcastGrp = grp
-				if strings.TrimSpace(grp.LinkedDiscussionGroupID) != "" {
-					discGrp, _ = g.store.GetGroup(r.ctx, grp.LinkedDiscussionGroupID)
-				}
+				discGrp = g.resolveValidLinkedDiscussionGroup(r.ctx, grp, me.UID, me.Role)
 				if postGoID != "" {
 					if am, aErr := g.store.GetAuditMessage(r.ctx, postGoID); aErr == nil && am != nil && am.ChannelID == grp.GroupID {
 						postAudit = am
 					}
 				}
-			} else if strings.TrimSpace(grp.LinkedDiscussionGroupID) != "" && postGoID != "" {
-				if linked, lErr := g.store.GetGroup(r.ctx, grp.LinkedDiscussionGroupID); lErr == nil && linked != nil && linked.Kind == models.GroupKindChannel {
+			} else if postGoID != "" {
+				if linked := g.resolveValidLinkedDiscussionGroup(r.ctx, grp, me.UID, me.Role); linked != nil && linked.Kind == models.GroupKindChannel {
 					if am, aErr := g.store.GetAuditMessage(r.ctx, postGoID); aErr == nil && am != nil && am.ChannelID == linked.GroupID {
 						broadcastGrp = linked
 						discGrp = grp
@@ -1799,6 +1797,7 @@ func (g *Gateway) buildChannelPostCommentsResponse(
 	if postAudit == nil {
 		return nil, true, tgerr.New(400, "MSG_ID_INVALID")
 	}
+	discGrp = g.resolveValidLinkedDiscussionGroup(ctx, broadcastGrp, me.UID, me.Role)
 	postTGID := g.idMap.MsgID(postAudit.MessageID)
 	targetGrp := discGrp
 	if targetGrp == nil {
@@ -1857,42 +1856,45 @@ func (g *Gateway) buildChannelPostCommentsResponse(
 	}
 
 	// 2. Store-backed REST/ChannelComment entries for this broadcast post.
-	if comments, cErr := g.store.ListChannelComments(ctx, postAudit.MessageID, 200); cErr == nil {
-		for _, c := range comments {
-			if c.CommentID != "" {
-				if seenGoIDs[c.CommentID] {
+	// Strictly gated on a valid bidirectional discussion group where viewer is not banned.
+	if discGrp != nil {
+		if comments, cErr := g.store.ListChannelComments(ctx, postAudit.MessageID, 200); cErr == nil {
+			for _, c := range comments {
+				if c.CommentID != "" {
+					if seenGoIDs[c.CommentID] {
+						continue
+					}
+					if cmAudit, aErr := g.store.GetAuditMessage(ctx, c.CommentID); aErr == nil && cmAudit != nil && cmAudit.IsRecalled && !retainRecalled {
+						continue
+					}
+				}
+				cid := g.idMap.MsgID("comment:" + c.CommentID)
+				if seenIDs[cid] {
 					continue
 				}
-				if cmAudit, aErr := g.store.GetAuditMessage(ctx, c.CommentID); aErr == nil && cmAudit != nil && cmAudit.IsRecalled && !retainRecalled {
-					continue
+				seenIDs[cid] = true
+				fromTGID := g.idMap.UserID(ctx, g.store, c.FromUID)
+				if c.FromUID != "" {
+					if u, uErr := g.store.GetUserByUID(ctx, c.FromUID); uErr == nil && u != nil {
+						tu := g.mapUser(ctx, u, me.UID, u.UID == me.UID)
+						userMap[tu.ID] = tu
+						fromTGID = tu.ID
+					}
 				}
-			}
-			cid := g.idMap.MsgID("comment:" + c.CommentID)
-			if seenIDs[cid] {
-				continue
-			}
-			seenIDs[cid] = true
-			fromTGID := g.idMap.UserID(ctx, g.store, c.FromUID)
-			if c.FromUID != "" {
-				if u, uErr := g.store.GetUserByUID(ctx, c.FromUID); uErr == nil && u != nil {
-					tu := g.mapUser(ctx, u, me.UID, u.UID == me.UID)
-					userMap[tu.ID] = tu
-					fromTGID = tu.ID
+				rh := &tg.MessageReplyHeader{}
+				rh.SetReplyToMsgID(postTGID)
+				rh.SetReplyToTopID(postTGID)
+				m := &tg.Message{
+					ID:      cid,
+					Out:     c.FromUID == me.UID,
+					FromID:  &tg.PeerUser{UserID: fromTGID},
+					PeerID:  &tg.PeerChannel{ChannelID: targetCh.ID},
+					ReplyTo: rh,
+					Date:    int(c.CreatedAt.Unix()),
+					Message: c.Text,
 				}
+				combined = append(combined, commentItem{msg: m, createdAt: c.CreatedAt})
 			}
-			rh := &tg.MessageReplyHeader{}
-			rh.SetReplyToMsgID(postTGID)
-			rh.SetReplyToTopID(postTGID)
-			m := &tg.Message{
-				ID:      cid,
-				Out:     c.FromUID == me.UID,
-				FromID:  &tg.PeerUser{UserID: fromTGID},
-				PeerID:  &tg.PeerChannel{ChannelID: targetCh.ID},
-				ReplyTo: rh,
-				Date:    int(c.CreatedAt.Unix()),
-				Message: c.Text,
-			}
-			combined = append(combined, commentItem{msg: m, createdAt: c.CreatedAt})
 		}
 	}
 

@@ -1,5 +1,6 @@
 import type { ThreadId } from '../types';
 
+import { getAllCandidateEndpoints } from '../api/fadianbao/endpointRouter';
 import {
   RE_FDB_LINK, RE_TG_LINK, RE_TME_LINK, TME_WEB_DOMAINS, WALLET_SEND_LINK_DOMAIN,
 } from '../config';
@@ -228,9 +229,17 @@ type OAuthLinkBuilderParams = Omit<BuilderParams<OAuthLink>, 'url'> & {
 };
 
 const TME_HOSTNAMES = new Set([...TME_WEB_DOMAINS]);
+const FDB_BRANDED_HOSTS = new Set([
+  'aiwl2027.com',
+  'www.aiwl2027.com',
+  'fdb.im',
+  'www.fdb.im',
+  'fadianbao.im',
+  'www.fadianbao.im',
+]);
 const RE_HTTP_PROTOCOL = /^https?:/i;
 const RE_TG_SLASHES_PROTOCOL = /^tg:\/\//i;
-const RE_FDB_HASH_LINK = /^https?:\/\/[^#]+#\/?(?:(?:join|joinchat|contact|u|addlist|call)\/[^/\s?#]+|msg\/[^/\s?#]+\/[1-9]\d*)\/?(?:[?#].*)?$/i;
+const RE_FDB_HASH_LINK = /^https?:\/\/[^#]+#\/?(?:(?:join|joinchat|contact|u|addlist|call)\/[^/\s?#]+|u\/[^/\s?#]+\/s\/[1-9]\d*|msg\/[^/\s?#]+\/[1-9]\d*)\/?(?:[?#].*)?$/i;
 const RE_FDB_BRANDED_HTTP_LINK = new RegExp(
   '^https?:\\/\\/(?:www\\.)?(?:aiwl2027\\.com|fdb\\.im|fadianbao\\.im)\\/'
   + '(?:(?:join|joinchat|contact|u|addlist|call)\\/[^/\\s?#]+\\/?(?:[?#].*)?$'
@@ -240,14 +249,76 @@ const RE_FDB_BRANDED_HTTP_LINK = new RegExp(
   + '|(?!(?:api|assets|dl|downloads|get|admin|privacy|terms|join|joinchat|contact|addlist|addstickers|addemoji|addtheme|login|auth|media|msg|call)(?:[/?#]|$))[a-zA-Z][a-zA-Z0-9_]{3,31}\\/?(?:[?#].*)?$)',
   'i',
 );
-const RE_FDB_CUSTOM_ORIGIN_PATH_LINK = /^https?:\/\/[^/\s?#]+\/(?:(?:join|joinchat|addlist|call)\/[^/\s?#]+|msg\/[^/\s?#]+\/[1-9]\d*)\/?(?:[?#].*)?$/i;
+const RE_FDB_TRUSTED_ORIGIN_PATH_LINK = /^https?:\/\/[^/\s?#]+\/(?:(?:join|joinchat|contact|u|addlist|call)\/[^/\s?#]+|u\/[^/\s?#]+\/s\/[1-9]\d*|msg\/[^/\s?#]+\/[1-9]\d*)\/?(?:[?#].*)?$/i;
 const RE_FDB_INVALID_MSG_LINK = /^(?:https?:\/\/(?:[^#]+#\/?msg\/|[^/\s?#]+\/msg\/)|fdb:\/\/msg(?:\/|$|[?#]))(?![^/\s?#]+\/[1-9]\d*\/?(?:[?#].*)?$)/i;
+const RE_FDB_INVALID_STORY_LINK = /^(?:fdb:\/\/u\/[^/\s?#]+\/s|https?:\/\/(?:[^#]+#\/?u\/[^/\s?#]+\/s|[^/\s?#]+\/u\/[^/\s?#]+\/s))(?:\/(?![1-9]\d*\/?(?:[?#].*)?$)|$|[?#])/i;
 const RE_FDB_EMPTY_RESERVED_LINK = /^fdb:\/\/(?:(?:join|joinchat|addlist|call|contact|u|resolve|setlanguage)\/?)?(?:#.*)?$/i;
 const RE_INVALID_PERCENT_ENCODING = /%(?![0-9a-fA-F]{2})/;
 const MAX_BOT_START_PARAMETER_LENGTH = 64;
 // Up to nine decimals: a finer amount would round into one the link does not name
 const RE_GRAMS_AMOUNT = /^\d+(\.\d{1,9})?$/;
 export const RE_TON_TRANSFER_LINK = /^ton:\/\/transfer(?:[/?#]|$)/i;
+
+function getConfiguredPublicLinkHost(): string {
+  try {
+    const raw = String(
+      (import.meta as any)?.env?.VITE_PUBLIC_LINK_DOMAIN
+      || (globalThis as any)?.PUBLIC_LINK_DOMAIN
+      || '',
+    ).trim();
+    if (!raw) return '';
+    if (/^https?:\/\//i.test(raw)) {
+      return new URL(raw).hostname.toLowerCase();
+    }
+    return raw.replace(/^\/+|\/+$/g, '').split('/')[0].split(':')[0].toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+export function isTrustedFdbHttpUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (FDB_BRANDED_HOSTS.has(host) || TME_HOSTNAMES.has(host)) {
+    return true;
+  }
+  const publicLinkHost = getConfiguredPublicLinkHost();
+  if (publicLinkHost && (host === publicLinkHost || host === `www.${publicLinkHost}`)) {
+    return true;
+  }
+  if (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location?.origin || '')) {
+    try {
+      if (parsed.origin === new URL(window.location.origin).origin) {
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    for (const ep of getAllCandidateEndpoints()) {
+      if (!ep) continue;
+      try {
+        if (parsed.origin === new URL(ep).origin) {
+          return true;
+        }
+      } catch {
+        // ignore invalid endpoint
+      }
+    }
+  } catch {
+    // ignore in test environments
+  }
+  return false;
+}
 
 function hasMalformedPercentEncoding(link: string): boolean {
   if (RE_INVALID_PERCENT_ENCODING.test(link)) {
@@ -264,28 +335,24 @@ function hasMalformedPercentEncoding(link: string): boolean {
   }
 }
 
-function isCurrentOriginFdbPath(link: string): boolean {
-  if (typeof window === 'undefined' || !/^https?:\/\//i.test(window.location?.origin || '')) {
-    return false;
-  }
-  const originPrefix = `${window.location.origin.replace(/\/+$/, '')}/`;
-  if (!link.startsWith(originPrefix)) return false;
-  const rel = link.slice(originPrefix.length);
-  return /^(?:u|contact)\/[^/\s?#]+\/?(?:[?#].*)?$/i.test(rel);
-}
-
 // A `tc:` link is only followed as a platform deep link, never from message content
 export function isDeepLink(link: string): boolean {
-  if (RE_FDB_INVALID_MSG_LINK.test(link) || RE_FDB_EMPTY_RESERVED_LINK.test(link)) {
+  if (
+    RE_FDB_INVALID_MSG_LINK.test(link)
+    || RE_FDB_INVALID_STORY_LINK.test(link)
+    || RE_FDB_EMPTY_RESERVED_LINK.test(link)
+  ) {
     return false;
   }
+  const isTrustedHttp = RE_HTTP_PROTOCOL.test(link) && isTrustedFdbHttpUrl(link);
   const isFdbOrTmeLink = Boolean(
     link.match(RE_TME_LINK)
     || link.match(RE_FDB_LINK)
-    || link.match(RE_FDB_HASH_LINK)
     || link.match(RE_FDB_BRANDED_HTTP_LINK)
-    || link.match(RE_FDB_CUSTOM_ORIGIN_PATH_LINK)
-    || isCurrentOriginFdbPath(link),
+    || (isTrustedHttp && (
+      link.match(RE_FDB_HASH_LINK)
+      || link.match(RE_FDB_TRUSTED_ORIGIN_PATH_LINK)
+    )),
   );
   if (isFdbOrTmeLink) {
     return !hasMalformedPercentEncoding(link);
@@ -440,8 +507,8 @@ function parseDeepLink(url: string) {
   if (RE_FDB_LINK.test(correctUrl)) {
     return parseFdbLink(correctUrl);
   }
-  if (RE_FDB_HASH_LINK.test(correctUrl)) {
-    const hashMatch = correctUrl.match(/#\/?u\/([^/\s?#]+)(?:[/?#]|$)/i);
+  if (RE_FDB_HASH_LINK.test(correctUrl) && isTrustedFdbHttpUrl(correctUrl)) {
+    const hashMatch = correctUrl.match(/#\/?u\/([^/\s?#]+)\/?(?:[?#].*)?$/i);
     if (hashMatch?.[1]) {
       let decodedUsername = '';
       try {

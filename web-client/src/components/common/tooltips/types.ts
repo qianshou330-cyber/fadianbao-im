@@ -39,6 +39,7 @@ export type RichEditorTooltipContext = {
   isSavedMessages?: boolean;
   isInScheduledList?: boolean;
   isCurrentUserPremium?: boolean;
+  allowQuickReplies?: boolean;
   canSendGifs?: boolean;
   isRichInputExpanded?: boolean;
   isFormatterDisabled?: boolean;

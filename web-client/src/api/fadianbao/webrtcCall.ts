@@ -37,11 +37,27 @@ class FdbWebRTCCallManager {
   private sendSignal?: SignalSender;
   private fetchIce?: IceFetcher;
   private iceGraceTimer: number | undefined;
+  private endedDismissTimer: number | undefined;
   private iceRestartAttempted = false;
 
   configure(sendSignal: SignalSender, fetchIce: IceFetcher) {
     this.sendSignal = sendSignal;
     this.fetchIce = fetchIce;
+  }
+
+  private isCallActive(callId: string, expectedPc?: RTCPeerConnection): boolean {
+    if (
+      !this.state
+      || this.state.callId !== callId
+      || this.state.phase === 'ended'
+      || this.state.phase === 'idle'
+    ) {
+      return false;
+    }
+    if (expectedPc !== undefined && this.pc !== expectedPc) {
+      return false;
+    }
+    return true;
   }
 
   private clearIceGraceTimer() {
@@ -51,8 +67,15 @@ class FdbWebRTCCallManager {
     }
   }
 
+  private clearEndedDismissTimer() {
+    if (this.endedDismissTimer !== undefined) {
+      window.clearTimeout(this.endedDismissTimer);
+      this.endedDismissTimer = undefined;
+    }
+  }
+
   private triggerIceGracePeriod(pc: RTCPeerConnection, peerUid: string, callId: string) {
-    if (!this.state || this.state.callId !== callId || this.pc !== pc) return;
+    if (!this.isCallActive(callId, pc)) return;
     if (this.iceGraceTimer !== undefined) return;
 
     if (!this.iceRestartAttempted) {
@@ -68,8 +91,9 @@ class FdbWebRTCCallManager {
         void (async () => {
           try {
             const offer = await pc.createOffer({ iceRestart: true });
-            if (this.pc !== pc || this.state?.callId !== callId) return;
+            if (!this.isCallActive(callId, pc) || !this.state) return;
             await pc.setLocalDescription(offer);
+            if (!this.isCallActive(callId, pc) || !this.state) return;
             await this.sendSignal?.(peerUid, {
               call_id: callId,
               signal_type: 'offer',
@@ -89,7 +113,7 @@ class FdbWebRTCCallManager {
 
     this.iceGraceTimer = window.setTimeout(() => {
       this.iceGraceTimer = undefined;
-      if (this.pc !== pc || !this.state || this.state.callId !== callId) return;
+      if (!this.isCallActive(callId, pc)) return;
       const stillBroken = pc.iceConnectionState === 'disconnected'
         || pc.iceConnectionState === 'failed'
         || pc.connectionState === 'disconnected'
@@ -119,9 +143,14 @@ class FdbWebRTCCallManager {
 
   private async renegotiate() {
     if (!this.pc || !this.state || !this.sendSignal) return;
+    const pc = this.pc;
+    const callId = this.state.callId;
+    if (!this.isCallActive(callId, pc)) return;
     try {
-      const offer = await this.pc.createOffer();
-      await this.pc.setLocalDescription(offer);
+      const offer = await pc.createOffer();
+      if (!this.isCallActive(callId, pc) || !this.state) return;
+      await pc.setLocalDescription(offer);
+      if (!this.isCallActive(callId, pc) || !this.state) return;
       await this.sendSignal(this.state.peerUid, {
         call_id: this.state.callId,
         signal_type: 'offer',
@@ -137,8 +166,10 @@ class FdbWebRTCCallManager {
   }
 
   private async createPeerConnection(peerUid: string, callId: string): Promise<RTCPeerConnection> {
-    this.clearIceGraceTimer();
-    this.iceRestartAttempted = false;
+    if (this.isCallActive(callId)) {
+      this.clearIceGraceTimer();
+      this.iceRestartAttempted = false;
+    }
     let iceServers: RTCIceServer[] = [
       { urls: 'stun:stun.miwifi.com:3478' },
       { urls: 'stun:stun.qq.com:3478' },
@@ -157,6 +188,7 @@ class FdbWebRTCCallManager {
     const remoteStream = new MediaStream();
 
     pc.ontrack = (ev) => {
+      if (!this.isCallActive(callId, pc) || !this.state) return;
       ev.streams[0]?.getTracks().forEach((t) => {
         if (!remoteStream.getTracks().some((existing) => existing.id === t.id)) {
           remoteStream.addTrack(t);
@@ -165,23 +197,22 @@ class FdbWebRTCCallManager {
       if (!ev.streams.length && ev.track && !remoteStream.getTracks().some((existing) => existing.id === ev.track.id)) {
         remoteStream.addTrack(ev.track);
       }
-      if (this.state && this.state.callId === callId) {
-        this.emit({ ...this.state, remoteStream });
-      }
+      this.emit({ ...this.state, remoteStream });
     };
 
     pc.onicecandidate = (ev) => {
+      if (!this.isCallActive(callId, pc)) return;
       if (ev.candidate && this.sendSignal) {
         void this.sendSignal(peerUid, {
           call_id: callId,
           signal_type: 'ice',
           candidate: ev.candidate.toJSON(),
-        });
+        }).catch(() => undefined);
       }
     };
 
     pc.oniceconnectionstatechange = () => {
-      if (!this.state || this.state.callId !== callId || this.pc !== pc) return;
+      if (!this.isCallActive(callId, pc) || !this.state) return;
       if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
         this.clearIceGraceTimer();
         this.iceRestartAttempted = false;
@@ -202,7 +233,7 @@ class FdbWebRTCCallManager {
     };
 
     pc.onconnectionstatechange = () => {
-      if (!this.state || this.state.callId !== callId || this.pc !== pc) return;
+      if (!this.isCallActive(callId, pc) || !this.state) return;
       if (pc.connectionState === 'connected') {
         this.clearIceGraceTimer();
         this.iceRestartAttempted = false;
@@ -222,7 +253,9 @@ class FdbWebRTCCallManager {
       }
     };
 
-    this.pc = pc;
+    if (this.isCallActive(callId)) {
+      this.pc = pc;
+    }
     return pc;
   }
 
@@ -233,7 +266,9 @@ class FdbWebRTCCallManager {
     if (this.state && this.state.phase !== 'idle' && this.state.phase !== 'ended') {
       return;
     }
+    this.clearEndedDismissTimer();
     const callId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    this.pendingOffer = undefined;
     this.pendingCandidates = [];
     this.emit({
       callId,
@@ -252,17 +287,46 @@ class FdbWebRTCCallManager {
         audio: true,
         video: isVideo ? { width: 1280, height: 720 } : false,
       });
-      if (!this.state || this.state.callId !== callId) {
+      if (!this.isCallActive(callId) || !this.state) {
         localStream.getTracks().forEach((t) => t.stop());
         return;
+      }
+      if (isVideo && (this.state.isCameraOff || !fdbFeatureFlags.isAllowed('allow_video_call'))) {
+        localStream.getVideoTracks().forEach((track) => {
+          track.enabled = false;
+        });
+        if (!this.state.isCameraOff) {
+          this.emit({ ...this.state, isCameraOff: true });
+        }
       }
       this.emit({ ...this.state, localStream });
 
       const pc = await this.createPeerConnection(peerUid, callId);
+      if (!this.isCallActive(callId, pc) || !this.state) {
+        localStream.getTracks().forEach((track) => track.stop());
+        try { pc.close(); } catch { /* ignore */ }
+        return;
+      }
+      if (isVideo && (this.state.isCameraOff || !fdbFeatureFlags.isAllowed('allow_video_call'))) {
+        localStream.getVideoTracks().forEach((track) => {
+          track.enabled = false;
+        });
+        if (!this.state.isCameraOff) {
+          this.emit({ ...this.state, isCameraOff: true });
+        }
+      }
       localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
 
       const offer = await pc.createOffer();
+      if (!this.isCallActive(callId, pc)) {
+        try { pc.close(); } catch { /* ignore */ }
+        return;
+      }
       await pc.setLocalDescription(offer);
+      if (!this.isCallActive(callId, pc)) {
+        try { pc.close(); } catch { /* ignore */ }
+        return;
+      }
 
       if (this.sendSignal) {
         await this.sendSignal(peerUid, {
@@ -274,7 +338,9 @@ class FdbWebRTCCallManager {
         });
       }
     } catch (err: any) {
-      this.cleanup(`无法获取麦克风/摄像头权限：${err?.message || err}`);
+      if (this.isCallActive(callId)) {
+        this.cleanup(`无法获取麦克风/摄像头权限：${err?.message || err}`);
+      }
     }
   }
 
@@ -286,20 +352,26 @@ class FdbWebRTCCallManager {
       // Handle mid-call SDP renegotiation (e.g. peer started/stopped screen share on an audio-only call)
       if (
         this.pc
+        && this.isCallActive(callId)
         && this.state
-        && this.state.callId === callId
         && (this.state.phase === 'connected' || this.state.phase === 'connecting')
       ) {
+        const pc = this.pc;
         void (async () => {
           try {
-            await this.pc!.setRemoteDescription({ type: 'offer', sdp: payload.sdp });
-            for (const c of this.pendingCandidates) {
-              await this.pc!.addIceCandidate(c).catch(() => undefined);
+            await pc.setRemoteDescription({ type: 'offer', sdp: payload.sdp });
+            if (!this.isCallActive(callId, pc)) return;
+            while (this.pendingCandidates.length > 0) {
+              if (!this.isCallActive(callId, pc)) return;
+              const c = this.pendingCandidates.shift()!;
+              await pc.addIceCandidate(c).catch(() => undefined);
             }
-            this.pendingCandidates = [];
-            const answer = await this.pc!.createAnswer();
-            await this.pc!.setLocalDescription(answer);
-            if (this.sendSignal && this.state?.callId === callId) {
+            if (!this.isCallActive(callId, pc)) return;
+            const answer = await pc.createAnswer();
+            if (!this.isCallActive(callId, pc)) return;
+            await pc.setLocalDescription(answer);
+            if (!this.isCallActive(callId, pc)) return;
+            if (this.sendSignal) {
               await this.sendSignal(fromUid, {
                 call_id: callId,
                 signal_type: 'answer',
@@ -315,19 +387,27 @@ class FdbWebRTCCallManager {
         return;
       }
 
+      if (payload.renegotiate) {
+        return;
+      }
+      if (this.state && this.state.callId === callId && this.state.phase === 'ended') {
+        return;
+      }
+
       const incomingIsVideo = Boolean(payload.is_video);
       const isAllowed = incomingIsVideo
         ? fdbFeatureFlags.isAllowed('allow_video_call')
         : fdbFeatureFlags.canAcceptIncomingVoiceCall();
       if (!isAllowed) {
-        void this.sendSignal?.(fromUid, { call_id: callId, signal_type: 'reject' });
+        void this.sendSignal?.(fromUid, { call_id: callId, signal_type: 'reject' }).catch(() => undefined);
         return;
       }
 
       if (this.state && this.state.phase !== 'idle' && this.state.phase !== 'ended') {
-        void this.sendSignal?.(fromUid, { call_id: callId, signal_type: 'busy' });
+        void this.sendSignal?.(fromUid, { call_id: callId, signal_type: 'busy' }).catch(() => undefined);
         return;
       }
+      this.clearEndedDismissTimer();
       this.pendingOffer = { type: 'offer', sdp: payload.sdp };
       this.pendingCandidates = [];
       this.emit({
@@ -344,20 +424,25 @@ class FdbWebRTCCallManager {
       return;
     }
 
-    if (signalType === 'answer' && this.pc && this.state?.callId === callId) {
-      void this.pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp }).then(async () => {
-        for (const c of this.pendingCandidates) {
-          await this.pc?.addIceCandidate(c).catch(() => undefined);
+    if (signalType === 'answer' && this.pc && this.isCallActive(callId)) {
+      const pc = this.pc;
+      void pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp }).then(async () => {
+        if (!this.isCallActive(callId, pc)) return;
+        while (this.pendingCandidates.length > 0) {
+          if (!this.isCallActive(callId, pc)) return;
+          const c = this.pendingCandidates.shift()!;
+          await pc.addIceCandidate(c).catch(() => undefined);
         }
-        this.pendingCandidates = [];
-        if (this.state && this.state.phase !== 'connected') {
+        if (!this.isCallActive(callId, pc) || !this.state) return;
+        if (this.state.phase !== 'connected') {
           this.emit({ ...this.state, phase: 'connecting' });
         }
-      });
+      }).catch(() => undefined);
       return;
     }
 
     if (signalType === 'ice' && payload.candidate) {
+      if (!this.isCallActive(callId)) return;
       if (this.pc && this.pc.remoteDescription) {
         void this.pc.addIceCandidate(payload.candidate).catch(() => undefined);
       } else {
@@ -367,7 +452,7 @@ class FdbWebRTCCallManager {
     }
 
     if (signalType === 'hangup' || signalType === 'reject' || signalType === 'busy') {
-      if (this.state?.callId === callId) {
+      if (this.isCallActive(callId)) {
         this.cleanup(signalType === 'busy' ? '对方正在通话中' : '对方已结束通话');
       }
     }
@@ -376,6 +461,7 @@ class FdbWebRTCCallManager {
   async acceptCall() {
     if (!this.state || this.state.phase !== 'incoming' || !this.pendingOffer) return;
     const { callId, peerUid, isVideo } = this.state;
+    const offer = this.pendingOffer;
     if (isVideo ? !fdbFeatureFlags.isAllowed('allow_video_call') : !fdbFeatureFlags.canAcceptIncomingVoiceCall()) {
       this.hangUp();
       return;
@@ -387,28 +473,64 @@ class FdbWebRTCCallManager {
         audio: true,
         video: isVideo ? { width: 1280, height: 720 } : false,
       });
-      if (!this.state || this.state.callId !== callId) {
+      if (!this.isCallActive(callId) || !this.state) {
         localStream.getTracks().forEach((track) => track.stop());
         return;
+      }
+      if (isVideo && (this.state.isCameraOff || !fdbFeatureFlags.isAllowed('allow_video_call'))) {
+        localStream.getVideoTracks().forEach((track) => {
+          track.enabled = false;
+        });
+        if (!this.state.isCameraOff) {
+          this.emit({ ...this.state, isCameraOff: true });
+        }
       }
       this.emit({ ...this.state, localStream });
 
       const pc = await this.createPeerConnection(peerUid, callId);
-      if (!this.state || this.state.callId !== callId) {
+      if (!this.isCallActive(callId, pc) || !this.state) {
         localStream.getTracks().forEach((track) => track.stop());
         try { pc.close(); } catch { /* ignore */ }
         return;
       }
+      if (isVideo && (this.state.isCameraOff || !fdbFeatureFlags.isAllowed('allow_video_call'))) {
+        localStream.getVideoTracks().forEach((track) => {
+          track.enabled = false;
+        });
+        if (!this.state.isCameraOff) {
+          this.emit({ ...this.state, isCameraOff: true });
+        }
+      }
       localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
 
-      await pc.setRemoteDescription(this.pendingOffer);
-      for (const c of this.pendingCandidates) {
+      await pc.setRemoteDescription(offer);
+      if (!this.isCallActive(callId, pc)) {
+        try { pc.close(); } catch { /* ignore */ }
+        return;
+      }
+      while (this.pendingCandidates.length > 0) {
+        if (!this.isCallActive(callId, pc)) {
+          try { pc.close(); } catch { /* ignore */ }
+          return;
+        }
+        const c = this.pendingCandidates.shift()!;
         await pc.addIceCandidate(c).catch(() => undefined);
       }
-      this.pendingCandidates = [];
+      if (!this.isCallActive(callId, pc)) {
+        try { pc.close(); } catch { /* ignore */ }
+        return;
+      }
 
       const answer = await pc.createAnswer();
+      if (!this.isCallActive(callId, pc)) {
+        try { pc.close(); } catch { /* ignore */ }
+        return;
+      }
       await pc.setLocalDescription(answer);
+      if (!this.isCallActive(callId, pc)) {
+        try { pc.close(); } catch { /* ignore */ }
+        return;
+      }
 
       if (this.sendSignal) {
         await this.sendSignal(peerUid, {
@@ -419,12 +541,14 @@ class FdbWebRTCCallManager {
         });
       }
     } catch (err: any) {
-      this.cleanup(`接听失败：${err?.message || err}`);
+      if (this.isCallActive(callId)) {
+        this.cleanup(`接听失败：${err?.message || err}`);
+      }
     }
   }
 
   async toggleMute() {
-    if (!this.state?.localStream) return;
+    if (!this.state || this.state.phase === 'ended' || this.state.phase === 'idle' || !this.state.localStream) return;
     const nextMuted = !this.state.isMuted;
     this.state.localStream.getAudioTracks().forEach((t) => {
       t.enabled = !nextMuted;
@@ -433,15 +557,28 @@ class FdbWebRTCCallManager {
   }
 
   async toggleCamera() {
-    if (!this.state?.localStream) return;
+    if (!this.state || this.state.phase === 'ended' || this.state.phase === 'idle' || !this.state.localStream) return;
     const nextOff = !this.state.isCameraOff;
+    if (!nextOff && !fdbFeatureFlags.isAllowed('allow_video_call')) {
+      return;
+    }
     this.state.localStream.getVideoTracks().forEach((t) => {
       t.enabled = !nextOff;
     });
     this.emit({ ...this.state, isCameraOff: nextOff });
   }
 
-  private async stopScreenShare() {
+  public disableCamera() {
+    if (!this.state || this.state.phase === 'ended' || this.state.phase === 'idle') return;
+    this.state.localStream?.getVideoTracks().forEach((t) => {
+      t.enabled = false;
+    });
+    if (!this.state.isCameraOff) {
+      this.emit({ ...this.state, isCameraOff: true });
+    }
+  }
+
+  public async stopScreenShare() {
     if (this.screenStream) {
       this.screenStream.getTracks().forEach((t) => {
         t.onended = null;
@@ -450,14 +587,16 @@ class FdbWebRTCCallManager {
       this.screenStream = undefined;
     }
 
-    if (!this.state || !this.pc) {
+    if (!this.state || !this.pc || !this.isCallActive(this.state.callId, this.pc)) {
       this.screenAddedSender = undefined;
       return;
     }
 
+    const callId = this.state.callId;
+    const pc = this.pc;
     const cameraTrack = this.state.localStream?.getVideoTracks().find((t) => t.readyState === 'live');
     const videoSender = this.screenAddedSender
-      || this.pc.getSenders().find((s) => s.track?.kind === 'video');
+      || pc.getSenders().find((s) => s.track?.kind === 'video');
 
     let needsRenegotiation = false;
     if (videoSender) {
@@ -465,7 +604,7 @@ class FdbWebRTCCallManager {
         await videoSender.replaceTrack(cameraTrack).catch(() => undefined);
       } else if (this.screenAddedSender && videoSender === this.screenAddedSender) {
         try {
-          this.pc.removeTrack(videoSender);
+          pc.removeTrack(videoSender);
           needsRenegotiation = true;
         } catch {
           await videoSender.replaceTrack(null).catch(() => undefined);
@@ -473,6 +612,10 @@ class FdbWebRTCCallManager {
       } else {
         await videoSender.replaceTrack(null).catch(() => undefined);
       }
+    }
+
+    if (!this.isCallActive(callId, pc) || !this.state) {
+      return;
     }
     this.screenAddedSender = undefined;
 
@@ -489,7 +632,7 @@ class FdbWebRTCCallManager {
   }
 
   async toggleScreenShare() {
-    if (!this.state || !this.pc) return;
+    if (!this.state || !this.pc || !this.isCallActive(this.state.callId, this.pc)) return;
     if (this.state.isScreenSharing) {
       await this.stopScreenShare();
       return;
@@ -497,10 +640,21 @@ class FdbWebRTCCallManager {
     if (!fdbFeatureFlags.isAllowed('allow_screen_share')) {
       return;
     }
+    const callId = this.state.callId;
+    const pc = this.pc;
+    let acquiredScreenStream: MediaStream | undefined;
     try {
       const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+      acquiredScreenStream = screenStream;
       const screenTrack = screenStream.getVideoTracks()[0];
-      if (!screenTrack || !this.state || !this.pc) {
+      if (
+        !screenTrack
+        || !this.isCallActive(callId, pc)
+        || !this.state
+        || this.state.isScreenSharing
+        || this.screenStream
+        || !fdbFeatureFlags.isAllowed('allow_screen_share')
+      ) {
         screenStream.getTracks().forEach((t) => t.stop());
         return;
       }
@@ -508,18 +662,40 @@ class FdbWebRTCCallManager {
       this.screenStream = screenStream;
       this.wasVideoBeforeScreenShare = this.state.isVideo;
 
-      const existingVideoSender = this.pc.getSenders().find((s) => s.track?.kind === 'video');
+      const existingVideoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
       let addedNewTrack = false;
       if (existingVideoSender) {
         this.screenAddedSender = undefined;
         await existingVideoSender.replaceTrack(screenTrack);
       } else {
-        this.screenAddedSender = this.pc.addTrack(screenTrack, screenStream);
+        this.screenAddedSender = pc.addTrack(screenTrack, screenStream);
         addedNewTrack = true;
       }
 
+      if (
+        this.screenStream !== screenStream
+        || !this.isCallActive(callId, pc)
+        || !this.state
+      ) {
+        screenStream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+        if (this.screenStream === screenStream) {
+          this.screenStream = undefined;
+        }
+        return;
+      }
+
+      if (!fdbFeatureFlags.isAllowed('allow_screen_share')) {
+        await this.stopScreenShare();
+        return;
+      }
+
       screenTrack.onended = () => {
-        void this.stopScreenShare();
+        if (this.screenStream === screenStream) {
+          void this.stopScreenShare();
+        }
       };
 
       this.emit({ ...this.state, isScreenSharing: true, isVideo: true });
@@ -528,23 +704,37 @@ class FdbWebRTCCallManager {
         await this.renegotiate();
       }
     } catch {
-      // user cancelled screen picker
+      if (acquiredScreenStream) {
+        acquiredScreenStream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+        if (this.screenStream === acquiredScreenStream) {
+          this.screenStream = undefined;
+        }
+      }
     }
   }
 
   hangUp(reason?: string) {
-    if (this.state && this.sendSignal) {
+    if (
+      this.state
+      && this.state.phase !== 'ended'
+      && this.state.phase !== 'idle'
+      && this.sendSignal
+    ) {
       const signalType = this.state.phase === 'incoming' ? 'reject' : 'hangup';
       void this.sendSignal(this.state.peerUid, {
         call_id: this.state.callId,
         signal_type: signalType,
-      });
+      }).catch(() => undefined);
     }
     this.cleanup(reason);
   }
 
   private cleanup(error?: string) {
     this.clearIceGraceTimer();
+    this.clearEndedDismissTimer();
     this.iceRestartAttempted = false;
     if (this.screenStream) {
       this.screenStream.getTracks().forEach((t) => {
@@ -561,9 +751,17 @@ class FdbWebRTCCallManager {
     this.pendingOffer = undefined;
     this.pendingCandidates = [];
     if (error && this.state) {
-      const ended = { ...this.state, phase: 'ended' as const, error };
+      const ended: ActiveCallState = {
+        ...this.state,
+        phase: 'ended',
+        error,
+        localStream: undefined,
+        remoteStream: undefined,
+        isScreenSharing: false,
+      };
       this.emit(ended);
-      window.setTimeout(() => {
+      this.endedDismissTimer = window.setTimeout(() => {
+        this.endedDismissTimer = undefined;
         if (this.state === ended) this.emit(undefined);
       }, 2200);
     } else {

@@ -44,6 +44,9 @@ func (m *MemoryStore) SetStoryPinned(_ context.Context, userUID, storyID string,
 		return ErrNotFound
 	}
 	st.IsPinned = pinned
+	if !pinned {
+		st.IsPinnedToTop = false
+	}
 	return nil
 }
 
@@ -135,7 +138,9 @@ func (s *PostgresStore) UpdateAuditMessagePayload(ctx context.Context, messageID
 
 func (s *PostgresStore) SetStoryPinned(ctx context.Context, userUID, storyID string, pinned bool) error {
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE user_stories SET is_pinned = $3
+		UPDATE user_stories
+		SET is_pinned = $3,
+		    is_pinned_to_top = CASE WHEN $3 THEN is_pinned_to_top ELSE FALSE END
 		WHERE story_id = $1 AND ($2 = '' OR user_uid = $2)
 	`, storyID, userUID, pinned)
 	if err != nil {
@@ -144,6 +149,7 @@ func (s *PostgresStore) SetStoryPinned(ctx context.Context, userUID, storyID str
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
+	s.invalidateActiveStoryOwnersCache()
 	return nil
 }
 

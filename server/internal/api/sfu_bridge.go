@@ -2,15 +2,18 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"fadianbao/server/internal/models"
 	"fadianbao/server/internal/sfu"
+	"fadianbao/server/internal/wshub"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -33,6 +36,25 @@ func (s *Server) SFUClient() *sfu.Client {
 func (s *Server) isSFUEnabled() bool {
 	c := s.SFUClient()
 	return c != nil && c.Enabled()
+}
+
+func (s *Server) sfuSharedSecret() string {
+	if c := s.SFUClient(); c != nil && c.Enabled() {
+		return strings.TrimSpace(c.SharedSecret())
+	}
+	return strings.TrimSpace(os.Getenv("SFU_SHARED_SECRET"))
+}
+
+func findGroupCallParticipant(gc *models.GroupCall, uid string) (models.GroupCallParticipant, bool) {
+	if gc == nil || uid == "" {
+		return models.GroupCallParticipant{}, false
+	}
+	for _, p := range gc.Participants {
+		if p.UID == uid {
+			return p, true
+		}
+	}
+	return models.GroupCallParticipant{}, false
 }
 
 func writeSFUError(w http.ResponseWriter, err error) {
@@ -130,6 +152,12 @@ func (s *Server) handleGroupCallSFUJoin(w http.ResponseWriter, r *http.Request) 
 				writeErr(w, http.StatusNotFound, "群组不存在")
 				return
 			}
+			if !isSysAdmin && g.Kind == models.GroupKindChannel {
+				if !s.hasGroupAdminRight(r.Context(), claims, gid, "manage_call") && !s.hasGroupAdminRight(r.Context(), claims, gid, "post_messages") {
+					writeErr(w, http.StatusForbidden, "仅频道主或拥有直播/管理权限的管理员可发起频道直播通话")
+					return
+				}
+			}
 			gc, err = s.store.CreateOrGetGroupCall(r.Context(), gid, claims.UID, g.Name+" 语音房", hasVideo)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, err.Error())
@@ -142,7 +170,16 @@ func (s *Server) handleGroupCallSFUJoin(w http.ResponseWriter, r *http.Request) 
 		RoomID: gc.CallID,
 		Title:  gc.Title,
 	})
+	isMgrOrAdmin := isSysAdmin || s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID)
+	prevP, wasInCall := findGroupCallParticipant(gc, claims.UID)
 	muted := req.Muted || req.IsMuted
+	canSelfUnmute := true
+	if !isMgrOrAdmin {
+		if (wasInCall && !prevP.CanSelfUnmute) || gc.JoinMuted {
+			muted = true
+			canSelfUnmute = false
+		}
+	}
 	joinResp, err := client.JoinSDPPeer(r.Context(), gc.CallID, sfu.JoinSDPPeerRequest{
 		PeerID:               claims.UID,
 		UserID:               claims.UID,
@@ -162,7 +199,7 @@ func (s *Server) handleGroupCallSFUJoin(w http.ResponseWriter, r *http.Request) 
 	updated, err := s.store.JoinGroupCall(r.Context(), gc.CallID, claims.UID, muted, hasVideo)
 	if err == nil && updated != nil {
 		gc = updated
-		s.persistSFUParticipantMeta(r.Context(), gc, claims.UID, muted, hasVideo, req.HasPresentation, joinResp.Participant)
+		s.persistSFUParticipantMeta(r.Context(), gc, claims.UID, muted, hasVideo, req.HasPresentation, &canSelfUnmute, joinResp.Participant)
 		if refreshed, rErr := s.store.GetGroupCall(r.Context(), gc.CallID); rErr == nil && refreshed != nil {
 			gc = refreshed
 		}
@@ -189,7 +226,7 @@ func (s *Server) handleGroupCallSFUJoin(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *Server) persistSFUParticipantMeta(ctx context.Context, gc *models.GroupCall, uid string, muted, hasVideo, hasPresentation bool, ps sfu.ParticipantState) {
+func (s *Server) persistSFUParticipantMeta(ctx context.Context, gc *models.GroupCall, uid string, muted, hasVideo, hasPresentation bool, canSelfUnmuteOverride *bool, ps sfu.ParticipantState) {
 	if gc == nil || strings.TrimSpace(uid) == "" {
 		return
 	}
@@ -210,6 +247,9 @@ func (s *Server) persistSFUParticipantMeta(ctx context.Context, gc *models.Group
 			Volume:        10000,
 			JoinedAt:      time.Now().UTC(),
 		}
+	}
+	if canSelfUnmuteOverride != nil {
+		existing.CanSelfUnmute = *canSelfUnmuteOverride
 	}
 	existing.CallID = gc.CallID
 	existing.UID = uid
@@ -328,7 +368,7 @@ func (s *Server) handleGroupCallSFURenegotiate(w http.ResponseWriter, r *http.Re
 	}
 	if req.HasVideo != nil || req.HasPresentation != nil {
 		if updated, uErr := s.store.UpdateGroupCallParticipant(r.Context(), roomID, claims.UID, nil, nil, req.HasPresentation, req.HasVideo); uErr == nil && updated != nil {
-			s.persistSFUParticipantMeta(r.Context(), updated, claims.UID, resp.Participant.Muted, resp.Participant.HasVideo, resp.Participant.HasPresentation, resp.Participant)
+			s.persistSFUParticipantMeta(r.Context(), updated, claims.UID, resp.Participant.Muted, resp.Participant.HasVideo, resp.Participant.HasPresentation, nil, resp.Participant)
 			if refreshed, rErr := s.store.GetGroupCall(r.Context(), roomID); rErr == nil && refreshed != nil {
 				updated = refreshed
 			}
@@ -366,6 +406,36 @@ func (s *Server) syncSFUPeerMute(ctx context.Context, callID, uid string, muted 
 	}
 }
 
+func (s *Server) syncSFUPeerMedia(ctx context.Context, callID, uid string, hasVideo, hasPresentation, disallowVideo, disallowPresentation *bool) error {
+	c := s.SFUClient()
+	if c == nil || !c.Enabled() {
+		return nil
+	}
+	if hasVideo != nil || hasPresentation != nil || disallowVideo != nil || disallowPresentation != nil {
+		if _, err := c.UpdatePeerMedia(ctx, callID, sfu.UpdatePeerMediaRequest{
+			PeerID:               uid,
+			HasVideo:             hasVideo,
+			HasPresentation:      hasPresentation,
+			DisallowVideo:        disallowVideo,
+			DisallowPresentation: disallowPresentation,
+		}); err != nil {
+			var se *sfu.SFUError
+			if errors.As(err, &se) {
+				switch se.Code {
+				case sfu.ErrCodePeerNotFound, sfu.ErrCodeRoomNotFound:
+					// Peer is not attached to SFU (mesh fallback or pre-SFU REST join).
+				case sfu.ErrCodeVideoLimitExceeded, sfu.ErrCodeInvalidPayload:
+					return err
+				}
+			}
+		}
+	}
+	if hasPresentation != nil && !*hasPresentation {
+		_, _ = c.LeavePresentation(ctx, callID, sfu.LeavePresentationRequest{PeerID: uid})
+	}
+	return nil
+}
+
 func (s *Server) syncSFUPeerLeave(ctx context.Context, callID, uid string) {
 	if c := s.SFUClient(); c != nil && c.Enabled() {
 		_, _ = c.LeavePeer(ctx, callID, sfu.LeavePeerRequest{PeerID: uid})
@@ -375,6 +445,148 @@ func (s *Server) syncSFUPeerLeave(ctx context.Context, callID, uid string) {
 func (s *Server) syncSFURoomDelete(ctx context.Context, callID string) {
 	if c := s.SFUClient(); c != nil && c.Enabled() {
 		_, _ = c.DeleteRoom(ctx, callID)
+	}
+}
+
+// handleInternalSFUEvents handles POST /api/v1/internal/sfu/events from fadianbao-sfu (Contract W1-1 / SRV-08).
+// Authenticated strictly via constant-time X-SFU-Secret verification (fail-closed when secret is empty).
+func (s *Server) handleInternalSFUEvents(w http.ResponseWriter, r *http.Request) {
+	expected := s.sfuSharedSecret()
+	got := r.Header.Get(sfu.HeaderSFUSecret)
+	if expected == "" || got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+		writeErr(w, http.StatusUnauthorized, "invalid or missing SFU secret")
+		return
+	}
+
+	var req struct {
+		Event  string `json:"event"`
+		Type   string `json:"type"`
+		RoomID string `json:"room_id"`
+		PeerID string `json:"peer_id"`
+		UserID string `json:"user_id"`
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	evType := strings.TrimSpace(req.Event)
+	if evType == "" {
+		evType = strings.TrimSpace(req.Type)
+	}
+	roomID := strings.TrimSpace(req.RoomID)
+	peerID := strings.TrimSpace(req.PeerID)
+	targetUID := strings.TrimSpace(req.UserID)
+	if targetUID == "" {
+		targetUID = peerID
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if evType == "" || roomID == "" {
+		writeErr(w, http.StatusBadRequest, "event and room_id are required")
+		return
+	}
+
+	gc, err := s.store.GetGroupCall(r.Context(), roomID)
+	if err != nil || gc == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"relayed": false,
+			"reason":  "call_not_found",
+		})
+		return
+	}
+
+	switch evType {
+	case "renegotiation_needed":
+		if !gc.IsActive || targetUID == "" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      true,
+				"relayed": false,
+				"event":   evType,
+			})
+			return
+		}
+		_, inCall := findGroupCallParticipant(gc, targetUID)
+		if !inCall && !s.isUserInGroup(r.Context(), gc.GroupID, targetUID) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      true,
+				"relayed": false,
+				"reason":  "target_not_in_group",
+			})
+			return
+		}
+		if s.hub != nil {
+			payload, _ := json.Marshal(map[string]any{
+				"call_id":     gc.CallID,
+				"group_id":    gc.GroupID,
+				"peer_id":     peerID,
+				"from_uid":    "sfu",
+				"to_uid":      targetUID,
+				"signal_type": "sfu_renegotiate",
+				"reason":      reason,
+			})
+			s.hub.PushToUIDs([]string{targetUID}, wshub.Event{
+				Type:        "group_call.signal",
+				ChannelID:   gc.GroupID,
+				ChannelType: models.ChannelTypeGroup,
+				FromUID:     "sfu",
+				TargetUID:   targetUID,
+				Payload:     payload,
+				Timestamp:   time.Now().UnixMilli(),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"relayed":    true,
+			"event":      evType,
+			"call_id":    gc.CallID,
+			"group_id":   gc.GroupID,
+			"target_uid": targetUID,
+		})
+
+	case "disconnected", "peer_disconnected":
+		if !gc.IsActive || targetUID == "" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      true,
+				"relayed": false,
+				"event":   evType,
+			})
+			return
+		}
+		if _, inCall := findGroupCallParticipant(gc, targetUID); !inCall {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      true,
+				"relayed": false,
+				"event":   evType,
+				"reason":  "not_in_call",
+			})
+			return
+		}
+		updated, lErr := s.store.LeaveGroupCall(r.Context(), gc.CallID, targetUID)
+		if lErr == nil && updated != nil {
+			wsEv := "group_call.updated"
+			if !updated.IsActive {
+				wsEv = "group_call.ended"
+				s.syncSFURoomDelete(r.Context(), gc.CallID)
+			}
+			s.broadcastGroupCallEvent(r.Context(), wsEv, updated)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"relayed":    true,
+			"event":      evType,
+			"call_id":    gc.CallID,
+			"group_id":   gc.GroupID,
+			"target_uid": targetUID,
+		})
+
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"relayed": false,
+			"ignored": true,
+			"event":   evType,
+		})
 	}
 }
 

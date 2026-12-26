@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sort"
 	"strconv"
@@ -796,6 +797,49 @@ func (m *MemoryStore) GetAuditMessage(_ context.Context, messageID string) (*mod
 	return &cp, nil
 }
 
+// deriveLinkPreviewJSONFromPayload extracts the serialized link_preview JSON object from an audit payload.
+// Returns "" when no_webpage is true or link_preview is absent/empty/null.
+func deriveLinkPreviewJSONFromPayload(payloadJSON string) string {
+	trimmed := strings.TrimSpace(payloadJSON)
+	if trimmed == "" {
+		return ""
+	}
+	var pm map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &pm); err != nil || pm == nil {
+		return ""
+	}
+	if noWP, _ := pm["no_webpage"].(bool); noWP {
+		return ""
+	}
+	raw, exists := pm["link_preview"]
+	if !exists || raw == nil {
+		return ""
+	}
+	switch v := raw.(type) {
+	case map[string]any:
+		if len(v) == 0 {
+			return ""
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" || s == "{}" || strings.EqualFold(s, "null") {
+			return ""
+		}
+		var check map[string]any
+		if err := json.Unmarshal([]byte(s), &check); err != nil || len(check) == 0 {
+			return ""
+		}
+		return s
+	default:
+		return ""
+	}
+}
+
 func (m *MemoryStore) MarkMessageEdited(_ context.Context, messageID, newPayloadJSON, editHistoryJSON string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -806,6 +850,7 @@ func (m *MemoryStore) MarkMessageEdited(_ context.Context, messageID, newPayload
 	msg.PayloadJSON = newPayloadJSON
 	msg.IsEdited = true
 	msg.EditHistoryJSON = editHistoryJSON
+	msg.LinkPreviewJSON = deriveLinkPreviewJSONFromPayload(newPayloadJSON)
 	return nil
 }
 

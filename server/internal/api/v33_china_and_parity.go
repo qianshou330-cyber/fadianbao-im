@@ -244,6 +244,9 @@ func (s *Server) handleTransferGroupOwner(w http.ResponseWriter, r *http.Request
 // ==================== 3. Group Join Approval Queue ====================
 
 func (s *Server) handleListJoinRequests(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_group_join_requests") {
+		return
+	}
 	gid := chi.URLParam(r, "groupID")
 	if !s.requireGroupAdminRight(w, r, gid, "invite_users", "仅群主或拥有邀请成员权限的管理员可查看入群审批") {
 		return
@@ -363,6 +366,9 @@ func (s *Server) handleCreateGroupInvite(w http.ResponseWriter, r *http.Request)
 		RequestNeeded bool   `json:"request_needed"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req)
+	if req.RequestNeeded && !s.requireFeature(w, r, "allow_group_join_requests") {
+		return
+	}
 	var exp *time.Time
 	if req.ExpireDateSec > 0 {
 		t := time.Unix(req.ExpireDateSec, 0)
@@ -385,6 +391,9 @@ func (s *Server) handleCreateGroupInvite(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleUpdateGroupInvite(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_group_invite_link") {
+		return
+	}
 	gid := chi.URLParam(r, "groupID")
 	slug := chi.URLParam(r, "slug")
 	if !s.requireGroupAdminRight(w, r, gid, "invite_users", "仅群主或拥有邀请成员权限的管理员可修改邀请链接") {
@@ -399,6 +408,9 @@ func (s *Server) handleUpdateGroupInvite(w http.ResponseWriter, r *http.Request)
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.RequestNeeded != nil && *req.RequestNeeded && !s.requireFeature(w, r, "allow_group_join_requests") {
 		return
 	}
 	var exp *time.Time

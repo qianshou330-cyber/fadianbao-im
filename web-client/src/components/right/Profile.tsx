@@ -306,7 +306,7 @@ const Profile = ({
   mediaSearchType,
   hasCommonChatsTab,
   hasStoriesTab: rawHasStoriesTab,
-  hasMembersTab,
+  hasMembersTab: rawHasMembersTab,
   hasPreviewMediaTab,
   hasGiftsTab,
   areProfileTabsKnown,
@@ -319,8 +319,8 @@ const Profile = ({
   canPostStories: rawCanPostStories,
   canDeleteMembers,
   commonChatIds,
-  members,
-  adminMembersById,
+  members: rawMembers,
+  adminMembersById: rawAdminMembersById,
   usersById,
   userStatusesById,
   chatsById,
@@ -379,8 +379,12 @@ const Profile = ({
   const lang = useLang();
   const fdbFlags = useFdbFeatureFlags();
   const allowStories = fdbFlags.isAllowed('allow_stories');
+  const allowViewGroupMembers = fdbFlags.isAllowed('allow_view_group_members');
   const hasStoriesTab = Boolean(rawHasStoriesTab && allowStories);
   const canPostStories = Boolean(rawCanPostStories && allowStories);
+  const hasMembersTab = Boolean(rawHasMembersTab && allowViewGroupMembers);
+  const members = allowViewGroupMembers ? rawMembers : undefined;
+  const adminMembersById = allowViewGroupMembers ? rawAdminMembersById : undefined;
   const effectiveCanDownloadMedia = !isChatProtected
     && !fdbFlags.isAllowed('global_protect_content')
     && fdbFlags.isAllowed('allow_media_download');
@@ -507,6 +511,10 @@ const Profile = ({
   useEffect(() => {
     if (isClosed) return;
     if (profileTab) {
+      if (tabs.length > 0 && !tabs.some((t) => t.type === profileTab)) {
+        setActiveTab(tabs[0].type);
+        return;
+      }
       if (forceScrollProfileTab) {
         changeProfileTab({ profileTab, shouldScrollTo: undefined });
       }
@@ -612,7 +620,7 @@ const Profile = ({
     loadPeerSavedGifts({ peerId: chatId });
   });
   const handleLoadMoreMembers = useLastCallback(() => {
-    if (!isSynced) return;
+    if (!isSynced || !allowViewGroupMembers) return;
     loadMoreMembers({ chatId });
   });
 
@@ -1566,9 +1574,10 @@ export default memo(withGlobal<OwnProps>(
     const isGroup = chat && isChatGroup(chat);
     const isChannel = chat && isChatChannel(chat);
     const isBot = user && isUserBot(user);
-    const hasMembersTab = !isTopicInfo && !isSavedDialog && isGroup && !chat?.isMonoforum;
-    const members = chatFullInfo?.members;
-    const adminMembersById = chatFullInfo?.adminMembersById;
+    const allowViewGroupMembers = fdbFeatureFlags.isAllowed('allow_view_group_members');
+    const hasMembersTab = !isTopicInfo && !isSavedDialog && isGroup && !chat?.isMonoforum && allowViewGroupMembers;
+    const members = allowViewGroupMembers ? chatFullInfo?.members : undefined;
+    const adminMembersById = allowViewGroupMembers ? chatFullInfo?.adminMembersById : undefined;
     const areMembersHidden = hasMembersTab && chat
       && (chat.isForbidden || (chatFullInfo && !chatFullInfo.canViewMembers));
     const canAddMembers = hasMembersTab && chat

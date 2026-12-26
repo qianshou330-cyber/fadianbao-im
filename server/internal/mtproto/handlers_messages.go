@@ -11,6 +11,9 @@ import (
 	"log"
 	"math"
 	"math/big"
+	"net/url"
+	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -816,8 +819,8 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if goMsgID == "" {
 			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
 		}
-		// Round 27 (P0-SRV-4): Support editing pending scheduled messages (text, entities, media, schedule_date).
-		if strings.HasPrefix(goMsgID, "sched_") || req.Flags.Has(15) {
+		// Round 27 (P0-SRV-4) + Round 28 (SRV-10): Support editing pending scheduled messages across both sched_ and sch_ prefixes.
+		if strings.HasPrefix(goMsgID, "sched_") || strings.HasPrefix(goMsgID, "sch_") || req.Flags.Has(15) {
 			return g.handleEditScheduledMessage(r.ctx, me, rp, goMsgID, &req)
 		}
 		orig, err := g.store.GetAuditMessage(r.ctx, goMsgID)
@@ -911,15 +914,26 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if hasMediaReq {
 			switch mIn := mediaIn.(type) {
 			case *tg.InputMediaUploadedPhoto, *tg.InputMediaPhoto, *tg.InputMediaUploadedDocument, *tg.InputMediaDocument:
-				newMsgType, newMP, mErr := g.buildMediaPayloadFromInput(r.ctx, me, goMsgID, effectiveText, mediaIn, nowISO)
+				hasLink := messageHasLinkOrTextURL(effectiveText, effEntitiesForCheck)
+				if hasLink {
+					if err := g.checkGroupGranularMediaAllowed(r.ctx, me, rp, "", true); err != nil {
+						return nil, true, err
+					}
+				}
+				if err := g.checkInputMediaPreCommitGroup(r.ctx, me, rp, mediaIn); err != nil {
+					return nil, true, err
+				}
+				newMsgType, newMP, mErr := g.buildMediaPayloadFromInput(r.ctx, me, rp, goMsgID, effectiveText, mediaIn, nowISO)
 				if mErr != nil {
 					return nil, true, mErr
 				}
 				if newMP == nil {
 					return nil, true, tgerr.New(400, "MEDIA_EDIT_INVALID")
 				}
-				hasLink := messageHasLinkOrTextURL(effectiveText, effEntitiesForCheck)
 				if err := g.checkGroupGranularMediaAllowed(r.ctx, me, rp, mediaKindFromMsgType(newMsgType, newMP), hasLink); err != nil {
+					return nil, true, err
+				}
+				if err := g.checkPostBuildThumbGroupGuard(r.ctx, me, rp, newMsgType, newMP); err != nil {
 					return nil, true, err
 				}
 				// Preserve immutable original metadata while replacing media fields.
@@ -2318,8 +2332,8 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			fullChat.SetHiddenPrehistory(true)
 		}
 		chats := []tg.ChatClass{ch}
-		if linkedID := strings.TrimSpace(grp.LinkedDiscussionGroupID); linkedID != "" && g.isFeatureAllowed(r.ctx, me, "allow_channel_comments") {
-			if linkedGrp, lErr := g.store.GetGroup(r.ctx, linkedID); lErr == nil && linkedGrp != nil {
+		if g.isFeatureAllowed(r.ctx, me, "allow_channel_comments") {
+			if linkedGrp := g.resolveValidLinkedDiscussionGroup(r.ctx, grp, me.UID, me.Role); linkedGrp != nil {
 				linkedCh := g.mapChannel(r.ctx, linkedGrp, me.UID)
 				fullChat.SetLinkedChatID(linkedCh.ID)
 				chats = append(chats, linkedCh)
@@ -2537,6 +2551,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		} else {
 			if !g.isFeatureAllowed(r.ctx, me, "allow_create_group") {
 				return nil, true, tgerr.New(403, "GROUP_CREATE_DISABLED")
+			}
+			if req.Forum && !g.isFeatureAllowed(r.ctx, me, "allow_forum_topics") {
+				return nil, true, tgerr.New(403, "FORUM_TOPICS_DISABLED_BY_ADMIN")
 			}
 		}
 		kind := models.GroupKindGroup
@@ -2993,6 +3010,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			if authErr != nil {
 				return nil, true, authErr
 			}
+			if !isAuthoritativeGIFMediaFile(mf) {
+				return nil, true, tgerr.New(400, "GIF_ID_INVALID")
+			}
 			w, h := g.getMediaDims(mf.FileID)
 			if w <= 0 {
 				w = 320
@@ -3078,6 +3098,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil {
 			return nil, true, err
 		}
+		if _, sErr := g.store.GetSettings(r.ctx); sErr != nil {
+			return nil, true, tgerr.New(500, "INTERNAL")
+		}
 		var req tg.MessagesSendInlineBotResultRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
@@ -3139,58 +3162,84 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			fid := strings.TrimSpace(strings.TrimPrefix(req.ID, "saved:"))
 			if bi, ok := lookupBuiltinGIFByID(fid); ok {
 				payload = buildBuiltinGIFPayload(bi)
-			} else if mf, err := g.store.GetMediaFile(r.ctx, fid); err == nil && mf != nil {
-				if err := g.checkTTLMediaReuseBlocked(r.ctx, mf.FileID); err != nil {
-					return nil, true, err
+			} else {
+				mf, gErr := g.store.GetMediaFile(r.ctx, fid)
+				if gErr != nil {
+					if !errors.Is(gErr, store.ErrNotFound) {
+						return nil, true, tgerr.New(500, "INTERNAL")
+					}
+					mf = nil
 				}
-				// P0-MTP-1: Prevent arbitrary media exfiltration via saved:<file_id> oracle!
-				inSavedGIFs := false
-				if savedList, sErr := g.store.ListUserGIFs(r.ctx, me.UID, 500); sErr == nil {
+				if mf != nil {
+					if err := g.checkTTLMediaReuseBlocked(r.ctx, mf.FileID); err != nil {
+						return nil, true, err
+					}
+					// P0-MTP-1 + R28: Prevent arbitrary media exfiltration or PDF/PNG/video laundering via saved:<file_id>!
+					if !isAuthoritativeGIFMediaFile(mf) {
+						return nil, true, tgerr.New(403, "MEDIA_INVALID")
+					}
+					settings, sErr := g.store.GetSettings(r.ctx)
+					if sErr != nil {
+						return nil, true, tgerr.New(500, "INTERNAL")
+					}
+					isAdmin := models.IsAdminRole(me.Role)
+					isUploader := mf.UploaderUID != "" && mf.UploaderUID == me.UID
+					if settings.Features.GlobalProtectContent && !isUploader &&
+						!(isAdmin && settings.AdminBypassFlags && !models.IsGlobalNonBypassFlag("global_protect_content")) {
+						return nil, true, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+					}
+					savedList, lgErr := g.store.ListUserGIFs(r.ctx, me.UID, 500)
+					if lgErr != nil {
+						return nil, true, tgerr.New(500, "INTERNAL")
+					}
+					inSavedGIFs := false
 					for _, sg := range savedList {
-						if sg.GifID == fid || strings.Contains(sg.URL, "/api/v1/media/"+fid) {
+						if sg.GifID == fid || extractMediaFileIDFromURL(sg.URL) == fid {
 							inSavedGIFs = true
 							break
 						}
 					}
-				}
-				isGIFKind := strings.EqualFold(mf.Kind, "gif") ||
-					strings.EqualFold(mf.MimeType, "image/gif") ||
-					(strings.EqualFold(mf.MimeType, "video/mp4") && strings.EqualFold(mf.Kind, "gif"))
-				allowed := false
-				if inSavedGIFs {
-					allowed = true
-				} else if isGIFKind {
-					canAccess, aErr := g.store.CanUserAccessMediaFile(r.ctx, me.UID, mf.FileID)
-					isProt, pErr := g.store.IsMediaFileProtectedForUser(r.ctx, me.UID, mf.FileID)
-					if aErr == nil && canAccess && pErr == nil && !isProt {
-						allowed = true
+					if !inSavedGIFs && !isUploader && !isAdmin {
+						canAccess, aErr := g.store.CanUserAccessMediaFile(r.ctx, me.UID, mf.FileID)
+						if aErr != nil {
+							return nil, true, tgerr.New(500, "INTERNAL")
+						}
+						if !canAccess {
+							return nil, true, tgerr.New(403, "MEDIA_INVALID")
+						}
 					}
-				}
-				if !allowed {
-					return nil, true, tgerr.New(403, "MEDIA_INVALID")
-				}
-				w, h := g.getMediaDims(mf.FileID)
-				payload = map[string]any{
-					"type":          models.MsgTypeFile,
-					"message_id":    msgID,
-					"from_uid":      me.UID,
-					"from_name":     me.Nickname,
-					"from_username": me.Username,
-					"text":          "",
-					"file_id":       mf.FileID,
-					"url":           g.signBridgedMediaURL(mf.FileID, ""),
-					"file_name":     mf.FileName,
-					"mime_type":     mf.MimeType,
-					"width":         w,
-					"height":        h,
-					"size_bytes":    mf.SizeBytes,
-					"duration_ms":   mf.DurationMS,
-					"is_animated":   true,
-					"sent_at":       nowISO,
-				}
-				if mf.ThumbKey != "" {
-					payload["thumb_path"] = mf.ThumbKey
-					payload["thumb_url"] = g.signBridgedMediaURL(mf.FileID, "m")
+					if !(isAdmin && settings.AdminBypassFlags) {
+						isProt, pErr := g.store.IsMediaFileProtectedForUser(r.ctx, me.UID, mf.FileID)
+						if pErr != nil {
+							return nil, true, tgerr.New(500, "INTERNAL")
+						}
+						if isProt {
+							return nil, true, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+						}
+					}
+					w, h := g.getMediaDims(mf.FileID)
+					payload = map[string]any{
+						"type":          models.MsgTypeFile,
+						"message_id":    msgID,
+						"from_uid":      me.UID,
+						"from_name":     me.Nickname,
+						"from_username": me.Username,
+						"text":          "",
+						"file_id":       mf.FileID,
+						"url":           g.signBridgedMediaURL(mf.FileID, ""),
+						"file_name":     mf.FileName,
+						"mime_type":     mf.MimeType,
+						"width":         w,
+						"height":        h,
+						"size_bytes":    mf.SizeBytes,
+						"duration_ms":   mf.DurationMS,
+						"is_animated":   true,
+						"sent_at":       nowISO,
+					}
+					if mf.ThumbKey != "" {
+						payload["thumb_path"] = mf.ThumbKey
+						payload["thumb_url"] = g.signBridgedMediaURL(mf.FileID, "m")
+					}
 				}
 			}
 		}
@@ -3239,13 +3288,12 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil || bGrp == nil || bGrp.Kind != models.GroupKindChannel {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		linkedID := strings.TrimSpace(bGrp.LinkedDiscussionGroupID)
-		if linkedID == "" {
+		discGrp := g.resolveValidLinkedDiscussionGroup(r.ctx, bGrp, "", "")
+		if discGrp == nil || discGrp.Kind == models.GroupKindChannel {
 			return nil, true, tgerr.New(400, "MSG_ID_INVALID")
 		}
-		discGrp, dErr := g.store.GetGroup(r.ctx, linkedID)
-		if dErr != nil || discGrp == nil {
-			return nil, true, tgerr.New(400, "MSG_ID_INVALID")
+		if !models.IsAdminRole(me.Role) && g.store.IsGroupBanned(r.ctx, discGrp.GroupID, me.UID) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
 		postGoID := g.idMap.ResolveGoMsgID(req.MsgID)
 		if postGoID == "" {
@@ -3333,7 +3381,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			readTGIDs = append(readTGIDs, mid)
 			if audit.FromUID != me.UID {
 				_ = g.store.RecordMessageRead(r.ctx, audit.MessageID, audit.ChannelID, audit.ChannelType, me.UID)
-				g.burnTTLMediaIfApplicable(r.ctx, audit)
+				burned, _, burnErr := g.burnTTLMediaIfApplicable(r.ctx, audit)
+				if burnErr != nil {
+					return nil, true, tgerr.New(500, "INTERNAL")
+				}
+				g.broadcastContentsReadWS(r.ctx, audit, mid, me.UID, burned)
 				if audit.FromUID != "" {
 					readBySender[audit.FromUID] = append(readBySender[audit.FromUID], mid)
 				}
@@ -3435,7 +3487,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			readTGIDs = append(readTGIDs, mid)
 			if audit.FromUID != me.UID {
 				_ = g.store.RecordMessageRead(r.ctx, audit.MessageID, audit.ChannelID, audit.ChannelType, me.UID)
-				g.burnTTLMediaIfApplicable(r.ctx, audit)
+				burned, _, burnErr := g.burnTTLMediaIfApplicable(r.ctx, audit)
+				if burnErr != nil {
+					return nil, true, tgerr.New(500, "INTERNAL")
+				}
+				g.broadcastContentsReadWS(r.ctx, audit, mid, me.UID, burned)
 				if audit.FromUID != "" {
 					notifySenders[audit.FromUID] = true
 				}
@@ -3553,39 +3609,72 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			if len(idSet) > 0 && !idSet[schedTGID] {
 				continue
 			}
+			parseSchedPayload := func(raw string) (map[string]any, int) {
+				var m map[string]any
+				if json.Unmarshal([]byte(raw), &m) != nil || m == nil {
+					m = map[string]any{"type": models.MsgTypeText, "text": raw}
+				}
+				if int(asFloat(m["ttl_seconds"])) <= 0 {
+					if mt := int(asFloat(m["media_ttl"])); mt > 0 {
+						m["ttl_seconds"] = mt
+					}
+				}
+				mt := int(asFloat(m["type"]))
+				if mt <= 0 {
+					mt = models.MsgTypeText
+				}
+				return m, mt
+			}
+			pm, msgType := parseSchedPayload(sm.PayloadJSON)
+			if vErr := g.validateScheduledPayloadForSend(r.ctx, me, rp, msgType, pm); vErr != nil {
+				return nil, true, vErr
+			}
 			if !consumedSlowMode {
 				if err := g.checkAndConsumeSlowMode(r.ctx, me, rp); err != nil {
 					return nil, true, err
 				}
 				consumedSlowMode = true
 			}
-			var pm map[string]any
-			if json.Unmarshal([]byte(sm.PayloadJSON), &pm) != nil || pm == nil {
-				pm = map[string]any{"type": models.MsgTypeText, "text": sm.PayloadJSON}
+			claimed, claimErr := g.store.ClaimScheduledMessageByID(r.ctx, me.UID, sm.ID)
+			if claimErr != nil || claimed == nil {
+				continue
 			}
+			// Always deliver using the authoritative post-claim snapshot; re-parse & re-validate if concurrently modified
+			// (preserving any payload sanitization performed by validateScheduledPayloadForSend when unchanged).
+			if claimed.PayloadJSON != sm.PayloadJSON {
+				pm, msgType = parseSchedPayload(claimed.PayloadJSON)
+				if vErr := g.validateScheduledPayloadForSend(r.ctx, me, rp, msgType, pm); vErr != nil {
+					_ = g.store.MarkScheduledMessageResult(r.ctx, claimed.ID, "failed", vErr.Error())
+					continue
+				}
+			}
+			origMsgID, _ := pm["message_id"].(string)
 			msgID := uuid.NewString()
 			pm["message_id"] = msgID
 			pm["from_uid"] = me.UID
 			pm["from_name"] = me.Nickname
 			pm["from_username"] = me.Username
 			pm["sent_at"] = time.Now().UTC().Format(time.RFC3339)
-			if int(asFloat(pm["ttl_seconds"])) <= 0 {
-				if mt := int(asFloat(pm["media_ttl"])); mt > 0 {
-					pm["ttl_seconds"] = mt
+			if msgType == models.MsgTypeTodoList {
+				if tErr := g.cloneTodoListForNewMessage(r.ctx, me, rp.TargetID, rp.ChannelType, origMsgID, msgID, pm, false); tErr != nil {
+					_ = g.store.MarkScheduledMessageResult(r.ctx, claimed.ID, "failed", tErr.Error())
+					return nil, true, tErr
 				}
-			}
-			msgType := int(asFloat(pm["type"]))
-			if msgType <= 0 {
-				msgType = models.MsgTypeText
 			}
 			resUpds, _, sendErr := g.persistAndFanoutMessage(r.ctx, r.session.key(), me, rp, msgID, msgType, pm, 0)
 			if sendErr == nil && resUpds != nil {
 				g.markTTLMediaPayloadFiles(r.ctx, me.UID, pm)
-				_ = g.store.MarkScheduledMessageResult(r.ctx, sm.ID, "sent", "")
+				_ = g.store.MarkScheduledMessageResult(r.ctx, claimed.ID, "sent", "")
 				deletedIDs = append(deletedIDs, schedTGID)
 				sentIDs = append(sentIDs, g.idMap.MsgID(msgID))
 				allUpdates = append(allUpdates, resUpds.Updates...)
 				collectUsersAndChats(userMap, chatMap, resUpds.Users, resUpds.Chats)
+			} else {
+				errMsg := "delivery returned empty updates"
+				if sendErr != nil {
+					errMsg = sendErr.Error()
+				}
+				_ = g.store.MarkScheduledMessageResult(r.ctx, claimed.ID, "failed", errMsg)
 			}
 		}
 		if len(deletedIDs) > 0 {
@@ -3692,6 +3781,185 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			})
 		}
 		return &tg.ReadParticipantDateVector{Elems: elems}, true, nil
+
+	case tg.MessagesGetOutboxReadDateRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetOutboxReadDateRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if rp.ChannelType != models.ChannelTypePerson || rp.TargetID == "" || rp.TargetID == me.UID {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		goMsgID := g.idMap.ResolveGoMsgID(req.MsgID)
+		if goMsgID == "" {
+			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+		}
+		audit, err := g.store.GetAuditMessage(r.ctx, goMsgID)
+		if err != nil || audit == nil || audit.ChannelID != rp.ChannelKey || audit.ChannelType != rp.ChannelType || audit.FromUID != me.UID {
+			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+		}
+		if time.Since(audit.CreatedAt) > 7*24*time.Hour {
+			return nil, true, tgerr.New(400, "MESSAGE_TOO_OLD")
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_read_receipts") {
+			return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+		}
+		settings, sErr := g.store.GetSettings(r.ctx)
+		if sErr != nil {
+			return nil, true, tgerr.New(500, "INTERNAL")
+		}
+		adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
+		if !adminBypass {
+			gp, gpErr := g.store.GetUserGlobalPrivacy(r.ctx, rp.TargetID)
+			if gpErr != nil && !errors.Is(gpErr, store.ErrNotFound) {
+				return nil, true, tgerr.New(500, "INTERNAL")
+			}
+			if gp.ShouldHideReadMarks {
+				return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+			}
+			myGP, myGPErr := g.store.GetUserGlobalPrivacy(r.ctx, me.UID)
+			if myGPErr != nil && !errors.Is(myGPErr, store.ErrNotFound) {
+				return nil, true, tgerr.New(500, "INTERNAL")
+			}
+			if myGP.ShouldHideReadMarks {
+				return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+			}
+			targetUser, uErr := g.store.GetUserByUID(r.ctx, rp.TargetID)
+			if uErr != nil {
+				if errors.Is(uErr, store.ErrNotFound) {
+					return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+				}
+				return nil, true, tgerr.New(500, "INTERNAL")
+			}
+			if targetUser == nil {
+				return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+			}
+			peerRules, prErr := g.store.GetUserPrivacySettings(r.ctx, rp.TargetID)
+			if prErr != nil && !errors.Is(prErr, store.ErrNotFound) {
+				return nil, true, tgerr.New(500, "INTERNAL")
+			}
+			var peerLastSeenRule *models.PrivacyRule
+			if lr, ok := peerRules[models.PrivacyKeyLastSeen]; ok {
+				cp := lr
+				peerLastSeenRule = &cp
+			}
+			if !models.CanViewUserLastSeen(me, targetUser, g.store.HasContact(r.ctx, rp.TargetID, me.UID), peerLastSeenRule) {
+				return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+			}
+			myRules, mrErr := g.store.GetUserPrivacySettings(r.ctx, me.UID)
+			if mrErr != nil && !errors.Is(mrErr, store.ErrNotFound) {
+				return nil, true, tgerr.New(500, "INTERNAL")
+			}
+			var myLastSeenRule *models.PrivacyRule
+			if lr, ok := myRules[models.PrivacyKeyLastSeen]; ok {
+				cp := lr
+				myLastSeenRule = &cp
+			}
+			if !models.CanViewUserLastSeen(targetUser, me, g.store.HasContact(r.ctx, me.UID, rp.TargetID), myLastSeenRule) {
+				return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+			}
+		}
+		if seen, sErr := g.store.ListMessageSeenBy(r.ctx, audit.MessageID, 10); sErr == nil {
+			for _, item := range seen {
+				if item.UID == rp.TargetID && !item.ReadAt.IsZero() {
+					return &tg.OutboxReadDate{Date: int(item.ReadAt.Unix())}, true, nil
+				}
+			}
+		}
+		if states, stErr := g.store.GetChannelReadStates(r.ctx, rp.ChannelKey, models.ChannelTypePerson); stErr == nil {
+			if rs, ok := states[rp.TargetID]; ok && !rs.UpdatedAt.IsZero() &&
+				(rs.LastReadMsgID == audit.MessageID || (!rs.LastReadMsgTS.IsZero() && !rs.LastReadMsgTS.Before(audit.CreatedAt))) {
+				return &tg.OutboxReadDate{Date: int(rs.UpdatedAt.Unix())}, true, nil
+			}
+		}
+		return nil, true, tgerr.New(400, "MESSAGE_NOT_READ_YET")
+
+	case tg.MessagesGetRecentLocationsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetRecentLocationsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.canReadChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_location_share") {
+			return &tg.MessagesMessages{
+				Messages: []tg.MessageClass{},
+				Chats:    []tg.ChatClass{},
+				Users:    []tg.UserClass{},
+			}, true, nil
+		}
+		limit := req.Limit
+		if limit <= 0 || limit > 100 {
+			limit = 50
+		}
+		rawMsgs, _, _ := g.store.ListChannelMessagesByTGID(r.ctx, models.TGHistoryQuery{
+			ChannelID:       rp.ChannelKey,
+			ChannelType:     rp.ChannelType,
+			Limit:           200,
+			ViewerUID:       me.UID,
+			ExcludeRecalled: true,
+		})
+		tgMsgs := make([]tg.MessageClass, 0, min(len(rawMsgs), limit))
+		userMap := map[int64]*tg.User{}
+		chatMap := map[int64]*tg.Channel{}
+		seenSenders := make(map[string]struct{}, 16)
+		for i := range rawMsgs {
+			if len(tgMsgs) >= limit {
+				break
+			}
+			m := &rawMsgs[i]
+			if _, dup := seenSenders[m.FromUID]; dup {
+				continue
+			}
+			var pm map[string]any
+			if json.Unmarshal([]byte(m.PayloadJSON), &pm) != nil || pm == nil {
+				continue
+			}
+			mk := strings.ToLower(strings.TrimSpace(firstNonEmptyString(pm["media_kind"], pm["kind"])))
+			isLive := mk == "geo_live"
+			if !isLive && (mk == "location" || mk == "geo") {
+				if gm, ok := pm["geo"].(map[string]any); ok && int(asFloat(gm["period"])) > 0 {
+					isLive = true
+				}
+			}
+			if !isLive {
+				continue
+			}
+			if gm, ok := pm["geo"].(map[string]any); ok {
+				if stopped, _ := gm["stopped"].(bool); stopped {
+					continue
+				}
+			}
+			seenSenders[m.FromUID] = struct{}{}
+			tgM, us, cs := g.mapAuditMessage(r.ctx, m, me.UID)
+			tgMsgs = append(tgMsgs, tgM)
+			collectUsersAndChats(userMap, chatMap, us, cs)
+		}
+		return &tg.MessagesMessages{
+			Messages: tgMsgs,
+			Chats:    mapValuesChats(chatMap),
+			Users:    mapValuesUsers(userMap),
+		}, true, nil
 
 	case tg.MessagesGetSearchCountersRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -4865,8 +5133,12 @@ func (g *Gateway) checkGroupGranularMediaAllowed(ctx context.Context, me *models
 				return tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
 			}
 		case "video":
-			if br.SendMedia || br.SendVideos || br.SendRoundvideos {
+			if br.SendMedia || br.SendVideos {
 				return tgerr.New(403, "CHAT_SEND_VIDEOS_FORBIDDEN")
+			}
+		case "roundvideo", "video_note", "round_video":
+			if br.SendMedia || br.SendRoundvideos {
+				return tgerr.New(403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
 			}
 		case "voice":
 			if br.SendMedia || br.SendVoices || br.SendAudios {
@@ -4960,25 +5232,29 @@ func (g *Gateway) applyReplyToPayload(payload map[string]any, rt tg.InputReplyTo
 							payload["topic_id"] = tID
 							payload["reply_to_top_id"] = g.idMap.MsgID(tID)
 							if channelType == models.ChannelTypeGroup && channelKey != "" {
-								if grp, gErr := g.store.GetGroup(context.Background(), channelKey); gErr == nil && grp != nil && strings.TrimSpace(grp.LinkedDiscussionGroupID) != "" {
-									if postM, pErr := g.store.GetAuditMessage(context.Background(), tID); pErr == nil && postM != nil && postM.ChannelID == grp.LinkedDiscussionGroupID {
-										payload["channel_comment_post_id"] = postM.MessageID
-										payload["channel_comment_channel_id"] = postM.ChannelID
+								if grp, gErr := g.store.GetGroup(context.Background(), channelKey); gErr == nil && grp != nil {
+									if bGrp := g.resolveValidLinkedDiscussionGroup(context.Background(), grp, "", ""); bGrp != nil && bGrp.Kind == models.GroupKindChannel {
+										if postM, pErr := g.store.GetAuditMessage(context.Background(), tID); pErr == nil && postM != nil && postM.ChannelID == bGrp.GroupID {
+											payload["channel_comment_post_id"] = postM.MessageID
+											payload["channel_comment_channel_id"] = postM.ChannelID
+										}
 									}
 								}
 							}
 						}
 					} else if channelType == models.ChannelTypeGroup && channelKey != "" && repliedMsg.ChannelType == models.ChannelTypeGroup {
-						// Linked discussion group reply pointing directly at a linked broadcast channel post!
-						if grp, gErr := g.store.GetGroup(context.Background(), channelKey); gErr == nil && grp != nil &&
-							strings.TrimSpace(grp.LinkedDiscussionGroupID) != "" &&
-							grp.LinkedDiscussionGroupID == repliedMsg.ChannelID {
-							payload["reply_to_msg_id"] = replyGoID
-							payload["reply_to_tg_msg_id"] = rtm.ReplyToMsgID
-							payload["topic_id"] = replyGoID
-							payload["reply_to_top_id"] = rtm.ReplyToMsgID
-							payload["channel_comment_post_id"] = replyGoID
-							payload["channel_comment_channel_id"] = repliedMsg.ChannelID
+						// Linked discussion group reply pointing directly at a bidirectionally linked broadcast channel post!
+						if grp, gErr := g.store.GetGroup(context.Background(), channelKey); gErr == nil && grp != nil {
+							if bGrp := g.resolveValidLinkedDiscussionGroup(context.Background(), grp, "", ""); bGrp != nil &&
+								bGrp.Kind == models.GroupKindChannel &&
+								bGrp.GroupID == repliedMsg.ChannelID {
+								payload["reply_to_msg_id"] = replyGoID
+								payload["reply_to_tg_msg_id"] = rtm.ReplyToMsgID
+								payload["topic_id"] = replyGoID
+								payload["reply_to_top_id"] = rtm.ReplyToMsgID
+								payload["channel_comment_post_id"] = replyGoID
+								payload["channel_comment_channel_id"] = repliedMsg.ChannelID
+							}
 						}
 					}
 				}
@@ -4993,10 +5269,12 @@ func (g *Gateway) applyReplyToPayload(payload map[string]any, rt tg.InputReplyTo
 		if topGoID := g.idMap.ResolveGoMsgID(topID); topGoID != "" {
 			payload["topic_id"] = topGoID
 			if g.store != nil && channelType == models.ChannelTypeGroup && channelKey != "" {
-				if grp, gErr := g.store.GetGroup(context.Background(), channelKey); gErr == nil && grp != nil && strings.TrimSpace(grp.LinkedDiscussionGroupID) != "" {
-					if postM, pErr := g.store.GetAuditMessage(context.Background(), topGoID); pErr == nil && postM != nil && postM.ChannelID == grp.LinkedDiscussionGroupID {
-						payload["channel_comment_post_id"] = postM.MessageID
-						payload["channel_comment_channel_id"] = postM.ChannelID
+				if grp, gErr := g.store.GetGroup(context.Background(), channelKey); gErr == nil && grp != nil {
+					if bGrp := g.resolveValidLinkedDiscussionGroup(context.Background(), grp, "", ""); bGrp != nil && bGrp.Kind == models.GroupKindChannel {
+						if postM, pErr := g.store.GetAuditMessage(context.Background(), topGoID); pErr == nil && postM != nil && postM.ChannelID == bGrp.GroupID {
+							payload["channel_comment_post_id"] = postM.MessageID
+							payload["channel_comment_channel_id"] = postM.ChannelID
+						}
 					}
 				}
 			}
@@ -5529,9 +5807,6 @@ func (g *Gateway) checkMediaAllowed(ctx context.Context, me *models.User, kind s
 			return tgerr.New(403, "CHAT_SEND_VIDEOS_FORBIDDEN")
 		}
 	case "roundvideo", "video_note", "round_video":
-		if !settings.Features.AllowSendVideo {
-			return tgerr.New(403, "CHAT_SEND_VIDEOS_FORBIDDEN")
-		}
 		if !settings.Features.AllowVideoNotes {
 			return tgerr.New(403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
 		}
@@ -5782,9 +6057,108 @@ func (g *Gateway) handleSendScreenshotNotification(r *reqCtx, peer tg.InputPeerC
 	return res, true, sendErr
 }
 
+func resolveUploadedDocKindMT(media *tg.InputMediaUploadedDocument) string {
+	if media == nil {
+		return "file"
+	}
+	if media.ForceFile {
+		return "file"
+	}
+	if strings.EqualFold(strings.TrimSpace(media.MimeType), "application/x-tgsticker") {
+		return "sticker"
+	}
+	isGIF := isGIFUploadedDocument(media)
+	isSticker := false
+	roundMessage := false
+	isVoice := false
+	isVideo := false
+	for _, attr := range media.Attributes {
+		switch a := attr.(type) {
+		case *tg.DocumentAttributeSticker:
+			isSticker = true
+		case *tg.DocumentAttributeAudio:
+			if a.Voice {
+				isVoice = true
+			}
+		case *tg.DocumentAttributeVideo:
+			isVideo = true
+			if a.RoundMessage {
+				roundMessage = true
+			}
+		}
+	}
+	// R28-Iter9 (BreakJ): Strict sticker precedence regardless of attribute order.
+	if isSticker {
+		return "sticker"
+	}
+	if roundMessage {
+		return "video_note"
+	}
+	if isGIF {
+		return "gif"
+	}
+	if isVoice {
+		return "voice"
+	}
+	if isVideo {
+		return "video"
+	}
+	return "file"
+}
+
+// checkInputMediaPreCommitGroup enforces group granular media rights (including client Thumb -> SendPhotos
+// on ANY non-video/non-gif InputMediaUploadedDocument regardless of ForceFile) BEFORE committing files so
+// rejected writes leave 0 DB rows and 0 disk files.
+func (g *Gateway) checkInputMediaPreCommitGroup(ctx context.Context, me *models.User, rp *resolvedPeer, mediaIn tg.InputMediaClass) error {
+	if rp == nil || rp.ChannelType != models.ChannelTypeGroup || mediaIn == nil {
+		return nil
+	}
+	switch m := mediaIn.(type) {
+	case *tg.InputMediaUploadedPhoto, *tg.InputMediaPhoto:
+		return g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false)
+	case *tg.InputMediaUploadedDocument:
+		kind := resolveUploadedDocKindMT(m)
+		grpKind := kind
+		if grpKind == "video_note" {
+			grpKind = "roundvideo"
+		}
+		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, grpKind, false); err != nil {
+			return err
+		}
+		if kind == "file" && isImageUploadedDocument(m) {
+			if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false); err != nil {
+				return err
+			}
+		}
+		if tb, _ := m.GetThumb(); tb != nil && kind != "video" && kind != "video_note" && kind != "gif" {
+			if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) checkPostBuildThumbGroupGuard(ctx context.Context, me *models.User, rp *resolvedPeer, msgType int, payload map[string]any) error {
+	if rp == nil || rp.ChannelType != models.ChannelTypeGroup || payload == nil {
+		return nil
+	}
+	isNonGIFThumbCarrier := (msgType == models.MsgTypeFile && !boolFromAny(payload["is_animated"]) &&
+		!strings.EqualFold(strings.TrimSpace(firstNonEmptyString(payload["kind"])), "gif") &&
+		!strings.EqualFold(strings.TrimSpace(firstNonEmptyString(payload["mime_type"])), "image/gif")) ||
+		msgType == models.MsgTypeVoice || msgType == models.MsgTypeSticker
+	if isNonGIFThumbCarrier && strings.TrimSpace(firstNonEmptyString(payload["thumb_path"])) != "" {
+		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (g *Gateway) buildMediaPayloadFromInput(
 	ctx context.Context,
 	me *models.User,
+	rp *resolvedPeer,
 	msgID string,
 	caption string,
 	mediaIn tg.InputMediaClass,
@@ -5795,8 +6169,14 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		if err := g.checkMediaAllowed(ctx, me, "image"); err != nil {
 			return 0, nil, err
 		}
+		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false); err != nil {
+			return 0, nil, err
+		}
 		ttl, hasTTL := media.GetTTLSeconds()
 		isTTL := hasTTL && ttl > 0
+		if isTTL && !g.isFeatureAllowed(ctx, me, "allow_auto_delete") {
+			return 0, nil, tgerr.New(403, "AUTO_DELETE_DISABLED_BY_ADMIN")
+		}
 		mf, w, h, err := g.commitInputFileWithThumbOpts(ctx, me.UID, media.File, nil, "image", "image/jpeg", isTTL)
 		if err != nil {
 			var rpcErr *tgerr.Error
@@ -5878,7 +6258,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		kind := "file"
 		msgType := models.MsgTypeFile
 		var durationMS int64
-		var isSticker, isAnimated, roundMessage bool
+		var isSticker, isAnimated, roundMessage, isVoice, isVideo bool
 		var stickerEmoji string
 		var attrW, attrH int
 		var audioWaveform []byte
@@ -5889,8 +6269,6 @@ func (g *Gateway) buildMediaPayloadFromInput(
 				if !media.ForceFile {
 					isSticker = true
 					stickerEmoji = strings.TrimSpace(a.Alt)
-					kind = "sticker"
-					msgType = models.MsgTypeSticker
 				}
 			case *tg.DocumentAttributeAnimated:
 				if !media.ForceFile {
@@ -5903,8 +6281,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			case *tg.DocumentAttributeAudio:
 				if !isSticker {
 					if a.Voice && !media.ForceFile {
-						kind = "voice"
-						msgType = models.MsgTypeVoice
+						isVoice = true
 					}
 					durationMS = int64(a.Duration) * 1000
 					if wf, ok := a.GetWaveform(); ok && len(wf) > 0 {
@@ -5913,14 +6290,13 @@ func (g *Gateway) buildMediaPayloadFromInput(
 				}
 			case *tg.DocumentAttributeVideo:
 				if !isSticker {
-					if !media.ForceFile && !isGIF {
-						kind = "video"
-						msgType = models.MsgTypeVideoNote
+					if !media.ForceFile {
+						isVideo = true
+						if a.RoundMessage {
+							roundMessage = true
+						}
 					}
 					durationMS = int64(a.Duration * 1000)
-					if !media.ForceFile {
-						roundMessage = a.RoundMessage
-					}
 					if a.W > 0 && a.H > 0 {
 						attrW, attrH = a.W, a.H
 					}
@@ -5929,14 +6305,6 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		}
 		if !media.ForceFile && strings.EqualFold(strings.TrimSpace(media.MimeType), "application/x-tgsticker") {
 			isSticker = true
-			isGIF = false
-			kind = "sticker"
-			msgType = models.MsgTypeSticker
-		}
-		if !media.ForceFile && isGIF && !isSticker {
-			kind = "gif"
-			msgType = models.MsgTypeFile
-			isAnimated = true
 		}
 		if media.ForceFile {
 			kind = "file"
@@ -5944,7 +6312,37 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			isGIF = false
 			isAnimated = false
 			isSticker = false
+			isVoice = false
+			isVideo = false
 			roundMessage = false
+		} else if isSticker {
+			// R28-Iter9 (BreakJ): Strict sticker precedence regardless of attribute order.
+			kind = "sticker"
+			msgType = models.MsgTypeSticker
+			roundMessage = false
+			isGIF = false
+			isVoice = false
+			audioWaveform = nil
+		} else if roundMessage {
+			kind = "video_note"
+			msgType = models.MsgTypeVideoNote
+			isAnimated = false
+			isGIF = false
+			isVoice = false
+		} else if isGIF {
+			kind = "gif"
+			msgType = models.MsgTypeFile
+			isAnimated = true
+			isVoice = false
+		} else if isVoice {
+			kind = "voice"
+			msgType = models.MsgTypeVoice
+		} else if isVideo {
+			kind = "video"
+			msgType = models.MsgTypeVideoNote
+		}
+		if !isGIF && !isSticker {
+			isAnimated = false
 		}
 		if err := g.checkMediaAllowed(ctx, me, kind); err != nil {
 			return 0, nil, err
@@ -5953,14 +6351,49 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			return 0, nil, tgerr.New(403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
 		}
 		if kind == "file" && isImageUploadedDocument(media) {
+			if !g.isFeatureAllowed(ctx, me, "allow_send_image") {
+				return 0, nil, tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+			}
 			if !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
 				return 0, nil, tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
+			}
+			if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false); err != nil {
+				return 0, nil, err
 			}
 		}
 		ttl, hasTTL := media.GetTTLSeconds()
 		isTTL := hasTTL && ttl > 0
+		if isTTL && !g.isFeatureAllowed(ctx, me, "allow_auto_delete") {
+			return 0, nil, tgerr.New(403, "AUTO_DELETE_DISABLED_BY_ADMIN")
+		}
+		if isTTL && (isPublicMTProtoMediaKind(kind) || strings.EqualFold(kind, "avatar") || strings.EqualFold(kind, "story")) {
+			return 0, nil, tgerr.New(403, "MEDIA_INVALID")
+		}
+		if err := g.checkInputMediaPreCommitGroup(ctx, me, rp, media); err != nil {
+			return 0, nil, err
+		}
 		thumbIn, _ := media.GetThumb()
-		mf, w, h, err := g.commitInputFileWithThumbOpts(ctx, me.UID, media.File, thumbIn, kind, media.MimeType, isTTL)
+		if thumbIn != nil {
+			switch kind {
+			case "voice":
+				if !g.isFeatureAllowed(ctx, me, "allow_send_image") || !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
+					return 0, nil, tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+				}
+				if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false); err != nil {
+					return 0, nil, err
+				}
+				// Voice notes never carry downloadable image thumbnails.
+				thumbIn = nil
+			case "file", "sticker":
+				if !g.isFeatureAllowed(ctx, me, "allow_send_image") || !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
+					return 0, nil, tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+				}
+				if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false); err != nil {
+					return 0, nil, err
+				}
+			}
+		}
+		mf, w, h, err := g.commitInputFileWithPreCheck(ctx, me.UID, media.File, thumbIn, kind, media.MimeType, isTTL, g.buildFileUploadPreCommitCheck(ctx, me, rp, kind, media))
 		if err != nil {
 			log.Printf("[mtproto] buildMediaPayloadFromInput commitInputFile failed uid=%s kind=%s mime=%s err=%v", me.UID, kind, media.MimeType, err)
 			var rpcErr *tgerr.Error
@@ -6156,8 +6589,10 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			return 0, nil, authErr
 		}
 		kind := strings.ToLower(strings.TrimSpace(mf.Kind))
-		isAnimatedGIF := kind == "gif" || strings.EqualFold(strings.TrimSpace(mf.MimeType), "image/gif")
-		if !isAnimatedGIF && g.store != nil {
+		mfMime := strings.ToLower(strings.TrimSpace(mf.MimeType))
+		isGIFCompat := isAuthoritativeGIFMediaFile(mf)
+		isAnimatedGIF := isGIFCompat && (kind == "gif" || mfMime == "image/gif")
+		if !isAnimatedGIF && isGIFCompat && g.store != nil {
 			if savedList, sErr := g.store.ListUserGIFs(ctx, me.UID, 200); sErr == nil {
 				for _, sg := range savedList {
 					if sg.GifID == mf.FileID || extractMediaFileIDFromURL(sg.URL) == mf.FileID {
@@ -6191,9 +6626,45 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		if err := g.checkMediaAllowed(ctx, me, kind); err != nil {
 			return 0, nil, err
 		}
-		if kind == "file" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(mf.MimeType)), "image/") {
-			if !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
-				return 0, nil, tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
+		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, kind, false); err != nil {
+			return 0, nil, err
+		}
+		mfCat := detectUploadedMediaCategory(nil, mf.FileName, mf.MimeType)
+		isGIFFile := kind == "gif" || mfMime == "image/gif" || mfCat == "gif"
+		if !isGIFFile && (kind == "file" || kind == "voice" || kind == "sticker") && strings.TrimSpace(mf.ThumbKey) != "" {
+			if !g.isFeatureAllowed(ctx, me, "allow_send_image") || !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
+				return 0, nil, tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+			}
+			if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false); err != nil {
+				return 0, nil, err
+			}
+		}
+		if kind == "file" {
+			if mfMime == "image/gif" || mfCat == "gif" {
+				if !g.isFeatureAllowed(ctx, me, "allow_stickers_and_gif") {
+					return 0, nil, tgerr.New(403, "CHAT_SEND_GIFS_FORBIDDEN")
+				}
+				if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "gif", false); err != nil {
+					return 0, nil, err
+				}
+			} else if strings.HasPrefix(mfMime, "image/") || mfCat == "image" {
+				if !g.isFeatureAllowed(ctx, me, "allow_send_image") {
+					return 0, nil, tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+				}
+				if !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
+					return 0, nil, tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
+				}
+				if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false); err != nil {
+					return 0, nil, err
+				}
+			}
+			if strings.HasPrefix(mfMime, "video/") || mfCat == "video" {
+				if !g.isFeatureAllowed(ctx, me, "allow_send_video") {
+					return 0, nil, tgerr.New(403, "CHAT_SEND_VIDEOS_FORBIDDEN")
+				}
+				if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "video", false); err != nil {
+					return 0, nil, err
+				}
 			}
 		}
 		w, h := g.getMediaDims(mf.FileID)
@@ -6228,6 +6699,9 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		if isAnimatedGIF {
 			payload["is_animated"] = true
 		}
+		if kind == "roundvideo" {
+			payload["round_message"] = true
+		}
 		if media.Spoiler {
 			payload["spoiler"] = true
 		}
@@ -6240,12 +6714,578 @@ func (g *Gateway) buildMediaPayloadFromInput(
 	return 0, nil, nil
 }
 
-func mediaKindFromMsgType(msgType int, payload map[string]any) string {
-	if anim, _ := payload["is_animated"].(bool); anim && msgType != models.MsgTypeSticker {
-		return "gif"
+func isAuthoritativeGIFMediaFile(mf *models.MediaFile) bool {
+	if mf == nil {
+		return false
+	}
+	mfKind := strings.ToLower(strings.TrimSpace(mf.Kind))
+	mfMime := strings.ToLower(strings.TrimSpace(mf.MimeType))
+	if mfKind == "video_note" || mfKind == "roundvideo" || mfKind == "round_video" || mfKind == "sticker" || mfKind == "voice" {
+		return false
+	}
+	if mfMime == "image/gif" {
+		return true
+	}
+	if mfKind == "gif" && (mfMime == "" || strings.HasPrefix(mfMime, "video/")) {
+		return true
+	}
+	return false
+}
+
+func isRoundVideoMediaFileKindMT(mf *models.MediaFile) bool {
+	if mf == nil {
+		return false
+	}
+	k := strings.ToLower(strings.TrimSpace(mf.Kind))
+	return k == "video_note" || k == "roundvideo" || k == "round_video"
+}
+
+func isKnownBuiltinGIFIDMT(id string) bool {
+	clean := strings.TrimSpace(id)
+	clean = strings.TrimSuffix(clean, ".gif")
+	for strings.HasPrefix(clean, "builtin_") {
+		clean = strings.TrimPrefix(clean, "builtin_")
+	}
+	if clean == "" {
+		return false
+	}
+	_, ok := lookupBuiltinGIFByID("builtin_" + clean)
+	return ok
+}
+
+func isKnownBuiltinGIFURLMT(raw string) bool {
+	u := strings.TrimSpace(raw)
+	if !strings.HasPrefix(u, "/api/v1/gifs/builtin/") {
+		return false
+	}
+	rest := strings.TrimPrefix(u, "/api/v1/gifs/builtin/")
+	if strings.ContainsAny(rest, "?#") {
+		return false
+	}
+	return !strings.Contains(rest, "/") && isKnownBuiltinGIFIDMT(rest)
+}
+
+func containsBuiltinGIFURLPathMT(raw string) bool {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return false
+	}
+	if strings.Contains(strings.ToLower(u), "/api/v1/gifs/builtin/") {
+		return true
+	}
+	candPath := u
+	if parsed, err := url.Parse(u); err == nil && parsed != nil && parsed.Path != "" {
+		candPath = parsed.Path
+	} else if q := strings.IndexAny(candPath, "?#"); q >= 0 {
+		candPath = candPath[:q]
+	}
+	if unesc, err := url.PathUnescape(candPath); err == nil && unesc != "" {
+		candPath = unesc
+	}
+	cleaned := path.Clean("/" + strings.TrimLeft(strings.ReplaceAll(candPath, "\\", "/"), "/"))
+	if strings.Contains(strings.ToLower(cleaned), "/api/v1/gifs/builtin/") {
+		return true
+	}
+	if unescRaw, err := url.PathUnescape(u); err == nil && strings.Contains(strings.ToLower(unescRaw), "/api/v1/gifs/builtin/") {
+		return true
+	}
+	return false
+}
+
+func payloadHasBuiltinGIFRefMT(payload map[string]any) bool {
+	if payload == nil {
+		return false
+	}
+	if isKnownBuiltinGIFIDMT(firstNonEmptyString(payload["builtin_gif_id"])) {
+		return true
+	}
+	for _, k := range []string{"url", "media_url", "thumb_url", "preview_url", "display_url", "poster_url", "avatar_url", "avatar_video_url"} {
+		if u := strings.TrimSpace(firstNonEmptyString(payload[k])); u != "" && containsBuiltinGIFURLPathMT(u) {
+			return true
+		}
+	}
+	for _, arrKey := range []string{"items", "media", "attachments"} {
+		if arr, ok := payload[arrKey].([]any); ok {
+			for _, elem := range arr {
+				if em, ok2 := elem.(map[string]any); ok2 && payloadHasBuiltinGIFRefMT(em) {
+					return true
+				}
+			}
+		} else if em, ok := payload[arrKey].(map[string]any); ok && payloadHasBuiltinGIFRefMT(em) {
+			return true
+		}
+	}
+	return false
+}
+
+func payloadIsRoundVideoMT(payload map[string]any) bool {
+	if payload == nil {
+		return false
+	}
+	if boolFromAny(payload["round_message"]) || boolFromAny(payload["is_round"]) {
+		return true
+	}
+	k := strings.ToLower(strings.TrimSpace(firstNonEmptyString(payload["kind"])))
+	return k == "video_note" || k == "roundvideo" || k == "round_video"
+}
+
+func extractOSSStorageKeyFromURLMT(rawURL string) string {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return ""
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || hasUnsafeURLCharsOrTraversalMT(raw, parsed) {
+		return ""
+	}
+	p := parsed.Path
+	if !strings.HasPrefix(p, "/oss-media/") {
+		return ""
+	}
+	rest := strings.TrimPrefix(p, "/oss-media/")
+	if rest == "" || strings.HasPrefix(rest, "/") {
+		return ""
+	}
+	for _, seg := range strings.Split(rest, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return ""
+		}
+	}
+	return rest
+}
+
+func (g *Gateway) isOwnMediaHostMT(ctx context.Context, host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || g == nil {
+		return false
+	}
+	candidates := []string{g.cfg.PublicAPIURL, g.cfg.MediaCDNBaseURL}
+	if g.store != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if sys, err := g.store.GetSettings(ctx); err == nil {
+			candidates = append(candidates, sys.MediaCDNURLs...)
+		}
+	}
+	for _, base := range candidates {
+		base = strings.TrimSpace(base)
+		if base == "" {
+			continue
+		}
+		if bu, err := url.Parse(base); err == nil && bu != nil && bu.Host != "" && strings.EqualFold(bu.Host, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Gateway) resolvePayloadMediaFileMT(ctx context.Context, pm map[string]any) *models.MediaFile {
+	if g == nil || g.store == nil || pm == nil {
+		return nil
+	}
+	for _, k := range []string{"file_id", "media_file_id"} {
+		if fid := strings.TrimSpace(firstNonEmptyString(pm[k])); fid != "" {
+			if mf, err := g.store.GetMediaFile(ctx, fid); err == nil && mf != nil {
+				return mf
+			}
+		}
+	}
+	for _, k := range []string{"url", "media_url"} {
+		u := strings.TrimSpace(firstNonEmptyString(pm[k]))
+		if u == "" {
+			continue
+		}
+		if fid := extractMediaFileIDFromURL(u); fid != "" {
+			if mf, err := g.store.GetMediaFile(ctx, fid); err == nil && mf != nil {
+				return mf
+			}
+		}
+		if key := extractOSSStorageKeyFromURLMT(u); key != "" {
+			if mf, err := g.store.GetMediaFileByStorageKey(ctx, key); err == nil && mf != nil {
+				return mf
+			}
+		}
+		lowerU := strings.ToLower(u)
+		if !strings.HasPrefix(lowerU, "http://") && !strings.HasPrefix(lowerU, "https://") &&
+			!strings.Contains(u, "/") && !strings.ContainsAny(u, "?# \t\r\n") {
+			if mf, err := g.store.GetMediaFile(ctx, u); err == nil && mf != nil {
+				return mf
+			}
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) resolveSecondaryURLMediaFilesMT(ctx context.Context, raw string) []*models.MediaFile {
+	if g == nil || g.store == nil {
+		return nil
+	}
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return nil
+	}
+	var out []*models.MediaFile
+	seen := make(map[string]struct{}, 2)
+	add := func(mf *models.MediaFile) {
+		if mf == nil {
+			return
+		}
+		if _, dup := seen[mf.FileID]; dup {
+			return
+		}
+		seen[mf.FileID] = struct{}{}
+		out = append(out, mf)
+	}
+	if fid := extractMediaFileIDFromURL(u); fid != "" {
+		if mf, err := g.store.GetMediaFile(ctx, fid); err == nil && mf != nil {
+			add(mf)
+		}
+	}
+	if key := extractOSSStorageKeyFromURLMT(u); key != "" {
+		if mf, err := g.store.GetMediaFileByStorageKey(ctx, key); err == nil && mf != nil {
+			add(mf)
+		}
+	}
+	lowerU := strings.ToLower(u)
+	if !strings.HasPrefix(lowerU, "http://") && !strings.HasPrefix(lowerU, "https://") &&
+		!strings.Contains(u, "/") && !strings.ContainsAny(u, "?# \t\r\n") {
+		if mf, err := g.store.GetMediaFile(ctx, u); err == nil && mf != nil {
+			add(mf)
+		}
+	}
+	// Store-parity scan: ensure any URL matching store.extractMediaFileIDFromStoreURL or /oss-media/
+	// substring is also evaluated against global flags and group media rights.
+	clean := u
+	if q := strings.IndexAny(clean, "?#"); q >= 0 {
+		clean = clean[:q]
+	}
+	if idx := strings.Index(clean, "/api/v1/media/"); idx >= 0 {
+		rest := clean[idx+len("/api/v1/media/"):]
+		if sep := strings.IndexByte(rest, '/'); sep >= 0 {
+			rest = rest[:sep]
+		}
+		if fid := strings.TrimSpace(rest); fid != "" {
+			if mf, err := g.store.GetMediaFile(ctx, fid); err == nil && mf != nil {
+				add(mf)
+			}
+		}
+	}
+	if idx := strings.Index(clean, "/oss-media/"); idx >= 0 {
+		key := strings.TrimPrefix(strings.TrimSpace(clean[idx+len("/oss-media/"):]), "/")
+		if key != "" {
+			if mf, err := g.store.GetMediaFileByStorageKey(ctx, key); err == nil && mf != nil {
+				add(mf)
+			}
+		}
+	}
+	return out
+}
+
+func (g *Gateway) checkSecondaryPayloadMediaMIMEsMT(
+	ctx context.Context,
+	me *models.User,
+	rp *resolvedPeer,
+	msgType int,
+	isRound bool,
+	pm map[string]any,
+	primaryMF *models.MediaFile,
+) error {
+	if g == nil || g.store == nil || pm == nil {
+		return nil
+	}
+	topIsOrig := boolFromAny(pm["is_original"])
+	var skipPrimaryID string
+	if primaryMF != nil {
+		pKind := strings.ToLower(strings.TrimSpace(primaryMF.Kind))
+		pMime := strings.ToLower(strings.TrimSpace(primaryMF.MimeType))
+		if semi := strings.IndexByte(pMime, ';'); semi >= 0 {
+			pMime = strings.TrimSpace(pMime[:semi])
+		}
+		pCat := detectUploadedMediaCategory(nil, primaryMF.FileName, primaryMF.MimeType)
+		hasPrimaryThumb := strings.TrimSpace(primaryMF.ThumbKey) != ""
+		switch msgType {
+		case models.MsgTypeSticker:
+			if pKind == "sticker" && !hasPrimaryThumb {
+				skipPrimaryID = primaryMF.FileID
+			}
+		case models.MsgTypeVideoNote:
+			if isRound {
+				if isRoundVideoMediaFileKindMT(primaryMF) {
+					skipPrimaryID = primaryMF.FileID
+				}
+			} else if pKind == "video" && (strings.HasPrefix(pMime, "video/") || pCat == "video") {
+				skipPrimaryID = primaryMF.FileID
+			}
+		case models.MsgTypeVoice:
+			if pKind == "voice" && !hasPrimaryThumb {
+				skipPrimaryID = primaryMF.FileID
+			}
+		case models.MsgTypeImage:
+			if strings.HasPrefix(pMime, "image/") && pMime != "image/gif" && pKind != "file" &&
+				pKind != "sticker" && pKind != "voice" && pKind != "gif" && pKind != "video" &&
+				!isRoundVideoMediaFileKindMT(primaryMF) && !topIsOrig && pCat != "video" && pCat != "gif" {
+				skipPrimaryID = primaryMF.FileID
+			}
+		case models.MsgTypeFile:
+			if !isRoundVideoMediaFileKindMT(primaryMF) && pKind != "sticker" && pKind != "voice" &&
+				pKind != "gif" && pKind != "video" && pKind != "image" && pKind != "photo" && pKind != "avatar" &&
+				pMime != "image/gif" && !strings.HasPrefix(pMime, "image/") &&
+				!strings.HasPrefix(pMime, "video/") && pCat == "" && !hasPrimaryThumb {
+				skipPrimaryID = primaryMF.FileID
+			}
+		}
+	}
+
+	seenMF := make(map[string]bool, 8)
+	checkMF := func(mf *models.MediaFile, isOrig bool) error {
+		if mf == nil {
+			return nil
+		}
+		if skipPrimaryID != "" && mf.FileID == skipPrimaryID {
+			return nil
+		}
+		if prevOrig, ok := seenMF[mf.FileID]; ok && (prevOrig || !isOrig) {
+			return nil
+		}
+		seenMF[mf.FileID] = isOrig
+
+		k := strings.ToLower(strings.TrimSpace(mf.Kind))
+		m := strings.ToLower(strings.TrimSpace(mf.MimeType))
+		if semi := strings.IndexByte(m, ';'); semi >= 0 {
+			m = strings.TrimSpace(m[:semi])
+		}
+		cat := detectUploadedMediaCategory(nil, mf.FileName, mf.MimeType)
+		isGIF := k == "gif" || m == "image/gif" || cat == "gif"
+		hasClientThumb := strings.TrimSpace(mf.ThumbKey) != ""
+		if !isGIF && (k == "file" || k == "voice" || k == "sticker") && hasClientThumb {
+			if !g.isFeatureAllowed(ctx, me, "allow_send_image") || !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
+				return tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+			}
+			if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false); err != nil {
+				return err
+			}
+		}
+		if isRoundVideoMediaFileKindMT(mf) {
+			if !g.isFeatureAllowed(ctx, me, "allow_video_notes") {
+				return tgerr.New(403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
+			}
+			return g.checkGroupGranularMediaAllowed(ctx, me, rp, "roundvideo", false)
+		}
+		if k == "sticker" {
+			if !g.isFeatureAllowed(ctx, me, "allow_stickers_and_gif") {
+				return tgerr.New(403, "CHAT_SEND_STICKERS_FORBIDDEN")
+			}
+			return g.checkGroupGranularMediaAllowed(ctx, me, rp, "sticker", false)
+		}
+		if k == "voice" {
+			if !g.isFeatureAllowed(ctx, me, "allow_send_voice") {
+				return tgerr.New(403, "CHAT_SEND_VOICES_FORBIDDEN")
+			}
+			return g.checkGroupGranularMediaAllowed(ctx, me, rp, "voice", false)
+		}
+		if isGIF {
+			if !g.isFeatureAllowed(ctx, me, "allow_stickers_and_gif") {
+				return tgerr.New(403, "CHAT_SEND_GIFS_FORBIDDEN")
+			}
+			return g.checkGroupGranularMediaAllowed(ctx, me, rp, "gif", false)
+		}
+		if k == "video" || strings.HasPrefix(m, "video/") || cat == "video" {
+			if !g.isFeatureAllowed(ctx, me, "allow_send_video") {
+				return tgerr.New(403, "CHAT_SEND_VIDEOS_FORBIDDEN")
+			}
+			return g.checkGroupGranularMediaAllowed(ctx, me, rp, "video", false)
+		}
+		if k == "image" || k == "photo" || k == "avatar" || strings.HasPrefix(m, "image/") || cat == "image" {
+			if !g.isFeatureAllowed(ctx, me, "allow_send_image") {
+				return tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+			}
+			if (msgType == models.MsgTypeFile || k == "file" || isOrig) && !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
+				return tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
+			}
+			return g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false)
+		}
+		if !g.isFeatureAllowed(ctx, me, "allow_send_file") {
+			return tgerr.New(403, "CHAT_SEND_DOCS_FORBIDDEN")
+		}
+		return g.checkGroupGranularMediaAllowed(ctx, me, rp, "file", false)
+	}
+
+	// Enforce image + group SendPhotos guards whenever a non-GIF file, voice, or sticker payload
+	// explicitly carries thumb_path (even if primaryMF is nil or resolved separately).
+	isNonGIFThumbCarrier := (msgType == models.MsgTypeFile && !boolFromAny(pm["is_animated"]) &&
+		!strings.EqualFold(strings.TrimSpace(firstNonEmptyString(pm["kind"])), "gif") &&
+		!strings.EqualFold(strings.TrimSpace(firstNonEmptyString(pm["mime_type"])), "image/gif")) ||
+		msgType == models.MsgTypeVoice || msgType == models.MsgTypeSticker
+	if isNonGIFThumbCarrier && strings.TrimSpace(firstNonEmptyString(pm["thumb_path"])) != "" {
+		if !g.isFeatureAllowed(ctx, me, "allow_send_image") || !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
+			return tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+		}
+		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "image", false); err != nil {
+			return err
+		}
+	}
+	if primaryMF != nil {
+		if err := checkMF(primaryMF, topIsOrig); err != nil {
+			return err
+		}
+	}
+
+	var walk func(obj map[string]any, depth int) error
+	walk = func(obj map[string]any, depth int) error {
+		if obj == nil || depth > 8 {
+			return nil
+		}
+		localOrig := topIsOrig || boolFromAny(obj["is_original"])
+		for _, k := range []string{"file_id", "media_file_id", "video_file_id", "thumb_file_id", "sticker_id", "gif_id"} {
+			if fid := strings.TrimSpace(firstNonEmptyString(obj[k])); fid != "" {
+				if mf, err := g.store.GetMediaFile(ctx, fid); err == nil && mf != nil {
+					if err := checkMF(mf, localOrig); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		for _, k := range []string{"url", "media_url", "thumb_url", "preview_url", "display_url", "poster_url", "avatar_url", "avatar_video_url"} {
+			if u := strings.TrimSpace(firstNonEmptyString(obj[k])); u != "" {
+				for _, mf := range g.resolveSecondaryURLMediaFilesMT(ctx, u) {
+					if err := checkMF(mf, localOrig); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		for _, arrKey := range []string{"items", "media", "attachments"} {
+			if arr, ok := obj[arrKey].([]any); ok {
+				for _, elem := range arr {
+					if em, ok2 := elem.(map[string]any); ok2 && em != nil {
+						if err := walk(em, depth+1); err != nil {
+							return err
+						}
+					}
+				}
+			} else if em, ok := obj[arrKey].(map[string]any); ok && em != nil {
+				if err := walk(em, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walk(pm, 0)
+}
+
+func payloadHasNonBuiltinSecondaryMediaMT(pm map[string]any) bool {
+	if pm == nil {
+		return false
+	}
+	for _, k := range []string{"thumb_file_id", "video_file_id", "sticker_id", "gif_id"} {
+		if strings.TrimSpace(firstNonEmptyString(pm[k])) != "" {
+			return true
+		}
+	}
+	for _, k := range []string{"file_id", "media_file_id"} {
+		if v := strings.TrimSpace(firstNonEmptyString(pm[k])); v != "" && !isKnownBuiltinGIFIDMT(v) {
+			return true
+		}
+	}
+	for _, k := range []string{"url", "media_url", "thumb_url", "preview_url", "display_url", "poster_url", "avatar_url", "avatar_video_url"} {
+		if u := strings.TrimSpace(firstNonEmptyString(pm[k])); u != "" && !isKnownBuiltinGIFURLMT(u) {
+			return true
+		}
+	}
+	for _, arrKey := range []string{"items", "media", "attachments"} {
+		if arr, ok := pm[arrKey].([]any); ok && len(arr) > 0 {
+			return true
+		}
+		if m, ok := pm[arrKey].(map[string]any); ok && len(m) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isKnownBuiltinGIFPayloadMT(pm map[string]any) bool {
+	if pm == nil || payloadHasNonBuiltinSecondaryMediaMT(pm) {
+		return false
+	}
+	u1 := strings.TrimSpace(firstNonEmptyString(pm["url"]))
+	u2 := strings.TrimSpace(firstNonEmptyString(pm["media_url"]))
+	b1 := isKnownBuiltinGIFURLMT(u1)
+	b2 := isKnownBuiltinGIFURLMT(u2)
+	if (u1 != "" && !b1) || (u2 != "" && !b2) {
+		return false
+	}
+	return b1 || b2 || isKnownBuiltinGIFIDMT(firstNonEmptyString(pm["builtin_gif_id"]))
+}
+
+func (g *Gateway) payloadHasUnrelatedSecondaryMediaMT(ctx context.Context, pm map[string]any, mf *models.MediaFile) bool {
+	if pm == nil || mf == nil {
+		return false
+	}
+	for _, k := range []string{"video_file_id", "sticker_id", "gif_id"} {
+		if strings.TrimSpace(firstNonEmptyString(pm[k])) != "" {
+			return true
+		}
+	}
+	for _, k := range []string{"file_id", "media_file_id", "thumb_file_id"} {
+		if fid := strings.TrimSpace(firstNonEmptyString(pm[k])); fid != "" && fid != mf.FileID {
+			return true
+		}
+	}
+	matchesMFOSSKey := func(key string) bool {
+		if key == "" {
+			return false
+		}
+		return (mf.StorageKey != "" && key == mf.StorageKey) ||
+			(mf.TranscodedKey != "" && key == mf.TranscodedKey) ||
+			(mf.ThumbKey != "" && key == mf.ThumbKey) ||
+			(mf.PreviewKey != "" && key == mf.PreviewKey) ||
+			(mf.PosterKey != "" && key == mf.PosterKey)
+	}
+	for _, k := range []string{"url", "media_url", "thumb_url", "preview_url", "display_url", "poster_url", "avatar_url", "avatar_video_url"} {
+		u := strings.TrimSpace(firstNonEmptyString(pm[k]))
+		if u == "" {
+			continue
+		}
+		parsed, pErr := url.Parse(u)
+		if pErr != nil || hasUnsafeURLCharsOrTraversalMT(u, parsed) {
+			return true
+		}
+		if parsed.Scheme != "" || parsed.Host != "" {
+			if !g.isOwnMediaHostMT(ctx, parsed.Host) {
+				return true
+			}
+		}
+		if fid := extractMediaFileIDFromURL(u); fid != "" && fid == mf.FileID {
+			continue
+		}
+		if key := extractOSSStorageKeyFromURLMT(u); matchesMFOSSKey(key) {
+			continue
+		}
+		if u == mf.FileID && parsed.Scheme == "" && parsed.Host == "" && parsed.RawQuery == "" && parsed.Fragment == "" &&
+			!strings.ContainsAny(u, "/\\?# \t\r\n:") {
+			continue
+		}
+		return true
+	}
+	for _, arrKey := range []string{"items", "media", "attachments"} {
+		if arr, ok := pm[arrKey].([]any); ok && len(arr) > 0 {
+			return true
+		}
+		if m, ok := pm[arrKey].(map[string]any); ok && len(m) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func nonGIFMediaKindFromMsgType(msgType int, payload map[string]any) string {
+	if msgType == models.MsgTypeVideoNote && payloadIsRoundVideoMT(payload) {
+		return "roundvideo"
 	}
 	switch msgType {
-	case models.MsgTypeImage:
+	case models.MsgTypeImage, models.MsgTypeAlbum:
 		return "image"
 	case models.MsgTypeVoice:
 		return "voice"
@@ -6260,6 +7300,24 @@ func mediaKindFromMsgType(msgType int, payload map[string]any) string {
 	default:
 		return "text"
 	}
+}
+
+func mediaKindFromMsgType(msgType int, payload map[string]any) string {
+	// Round video notes are NEVER classified as GIF (even if payload carries spoofed is_animated: true).
+	if msgType == models.MsgTypeVideoNote && payloadIsRoundVideoMT(payload) {
+		return "roundvideo"
+	}
+	if msgType == models.MsgTypeImage || msgType == models.MsgTypeFile || msgType == models.MsgTypeVideoNote || msgType == models.MsgTypeText {
+		if payloadHasBuiltinGIFRefMT(payload) {
+			return "gif"
+		}
+		if msgType != models.MsgTypeText {
+			if boolFromAny(payload["is_animated"]) || boolFromAny(payload["is_gif"]) {
+				return "gif"
+			}
+		}
+	}
+	return nonGIFMediaKindFromMsgType(msgType, payload)
 }
 
 func (g *Gateway) handleSendMedia(
@@ -6325,11 +7383,21 @@ func (g *Gateway) handleSendMedia(
 	}
 
 	baseHasLink := messageHasLinkOrTextURL(req.Message, req.Entities)
-
-	if msgType, payload, err := g.buildMediaPayloadFromInput(ctx, me, msgID, req.Message, req.Media, nowISO); err != nil {
+	if baseHasLink {
+		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "", true); err != nil {
+			return nil, true, err
+		}
+	}
+	if err := g.checkInputMediaPreCommitGroup(ctx, me, rp, req.Media); err != nil {
+		return nil, true, err
+	}
+	if msgType, payload, err := g.buildMediaPayloadFromInput(ctx, me, rp, msgID, req.Message, req.Media, nowISO); err != nil {
 		return nil, true, err
 	} else if payload != nil {
 		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, mediaKindFromMsgType(msgType, payload), baseHasLink); err != nil {
+			return nil, true, err
+		}
+		if err := g.checkPostBuildThumbGroupGuard(ctx, me, rp, msgType, payload); err != nil {
 			return nil, true, err
 		}
 		upd, handled, sendErr := dispatchOrSchedule(msgType, payload)
@@ -6725,6 +7793,12 @@ func (g *Gateway) handleSendMultiMedia(
 	var albumFirstKind string
 	albumHasSpoiler := false
 
+	// Phase 0: Pre-check group granular & Thumb restrictions across ALL items before committing ANY file (0 orphans).
+	for _, item := range req.MultiMedia {
+		if err := g.checkInputMediaPreCommitGroup(ctx, me, rp, item.Media); err != nil {
+			return nil, true, err
+		}
+	}
 	// Phase 1: Validate & prepare ALL album items BEFORE persisting or consuming slow-mode.
 	for i, item := range req.MultiMedia {
 		mediaKind := "file"
@@ -6767,7 +7841,7 @@ func (g *Gateway) handleSendMultiMedia(
 		}
 
 		msgID := uuid.NewString()
-		msgType, payload, err := g.buildMediaPayloadFromInput(ctx, me, msgID, item.Message, item.Media, nowISO)
+		msgType, payload, err := g.buildMediaPayloadFromInput(ctx, me, rp, msgID, item.Message, item.Media, nowISO)
 		if err != nil {
 			return nil, true, err
 		}
@@ -6778,6 +7852,9 @@ func (g *Gateway) handleSendMultiMedia(
 			if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, actualKind, hasLink); err != nil {
 				return nil, true, err
 			}
+		}
+		if err := g.checkPostBuildThumbGroupGuard(ctx, me, rp, msgType, payload); err != nil {
+			return nil, true, err
 		}
 		// Store grouped_id as decimal string so encoding/json float64 unmarshaling never loses 64-bit precision
 		payload["grouped_id"] = groupedIDStr
@@ -6985,6 +8062,11 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 	if err := g.checkCanSendBase(ctx, me, toRP); err != nil {
 		return nil, true, err
 	}
+	schedDate, hasSched := req.GetScheduleDate()
+	isScheduled := hasSched && schedDate > int(time.Now().Unix())
+	if isScheduled && !g.isFeatureAllowed(ctx, me, "allow_scheduled_messages") {
+		return nil, true, tgerr.New(403, "SCHEDULE_DISABLED_BY_ADMIN")
+	}
 
 	// Resolve target forum topic if TopMsgID was specified on forward request.
 	targetTopMsgID, hasTargetTop := req.GetTopMsgID()
@@ -7063,17 +8145,88 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 			}
 		}
 
-		// P1-13 / P1-MTP-4 / R27-Iter3: Check effective post-edit MsgType, global feature flags,
-		// Geo/Contact flags, and destination group granular rights before forwarding!
+		// P1-13 / P1-MTP-4 / R27-Iter3 / R28: Check effective post-edit MsgType, authoritative MediaFile,
+		// built-in GIF refs, round video, global feature flags, Geo/Contact flags, and destination group granular rights!
 		effSrcType := effectiveAuditMsgType(*srcAudit, srcPayload)
+		srcHasBuiltinGIF := payloadHasBuiltinGIFRefMT(srcPayload)
+		if srcHasBuiltinGIF && !g.isFeatureAllowed(ctx, me, "allow_stickers_and_gif") {
+			return nil, true, tgerr.New(403, "CHAT_SEND_GIFS_FORBIDDEN")
+		}
+		srcMF := g.resolvePayloadMediaFileMT(ctx, srcPayload)
+		srcIsRound := payloadIsRoundVideoMT(srcPayload) || isRoundVideoMediaFileKindMT(srcMF)
+		if srcIsRound {
+			if !g.isFeatureAllowed(ctx, me, "allow_video_notes") {
+				return nil, true, tgerr.New(403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
+			}
+			delete(srcPayload, "is_animated")
+			delete(srcPayload, "is_gif")
+			delete(srcPayload, "builtin_gif_id")
+		}
 		fwdKind := mediaKindFromMsgType(effSrcType, srcPayload)
+		fwdGIFCapable := effSrcType == models.MsgTypeImage || effSrcType == models.MsgTypeFile || effSrcType == models.MsgTypeVideoNote || effSrcType == models.MsgTypeText
+		disqualifyFwdGIF := srcIsRound ||
+			!fwdGIFCapable ||
+			(srcMF != nil && (effSrcType == models.MsgTypeText || !isAuthoritativeGIFMediaFile(srcMF) || g.payloadHasUnrelatedSecondaryMediaMT(ctx, srcPayload, srcMF))) ||
+			(srcMF == nil && fwdKind == "gif" && !isKnownBuiltinGIFPayloadMT(srcPayload))
+		if disqualifyFwdGIF {
+			if effSrcType != models.MsgTypeSticker {
+				delete(srcPayload, "is_animated")
+			}
+			delete(srcPayload, "is_gif")
+			delete(srcPayload, "builtin_gif_id")
+			if strings.EqualFold(strings.TrimSpace(firstNonEmptyString(srcPayload["kind"])), "gif") {
+				delete(srcPayload, "kind")
+			}
+			fwdKind = nonGIFMediaKindFromMsgType(effSrcType, srcPayload)
+		}
+		if fwdKind != "gif" {
+			delete(srcPayload, "builtin_gif_id")
+		}
+		if srcIsRound {
+			fwdKind = "roundvideo"
+		}
 		if fwdKind != "" {
 			if err := g.checkMediaAllowed(ctx, me, fwdKind); err != nil {
 				return nil, true, err
 			}
 		}
-		if roundMsg, _ := srcPayload["round_message"].(bool); roundMsg && !g.isFeatureAllowed(ctx, me, "allow_video_notes") {
-			return nil, true, tgerr.New(403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
+		if effSrcType == models.MsgTypeImage || effSrcType == models.MsgTypeAlbum {
+			if boolFromAny(srcPayload["is_original"]) && !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
+				return nil, true, tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
+			}
+		}
+		if fwdKind == "file" {
+			fwdMime := strings.ToLower(strings.TrimSpace(firstNonEmptyString(srcPayload["mime_type"])))
+			fwdFileName := firstNonEmptyString(srcPayload["file_name"])
+			if srcMF != nil {
+				if strings.TrimSpace(srcMF.MimeType) != "" {
+					fwdMime = strings.ToLower(strings.TrimSpace(srcMF.MimeType))
+				}
+				if strings.TrimSpace(srcMF.FileName) != "" {
+					fwdFileName = srcMF.FileName
+				}
+			}
+			fwdCat := detectUploadedMediaCategory(nil, fwdFileName, fwdMime)
+			if fwdMime == "image/gif" || fwdCat == "gif" {
+				if !g.isFeatureAllowed(ctx, me, "allow_stickers_and_gif") {
+					return nil, true, tgerr.New(403, "CHAT_SEND_STICKERS_FORBIDDEN")
+				}
+			} else if strings.HasPrefix(fwdMime, "image/") || fwdCat == "image" {
+				if !g.isFeatureAllowed(ctx, me, "allow_send_image") {
+					return nil, true, tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+				}
+				if !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
+					return nil, true, tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
+				}
+			}
+			if strings.HasPrefix(fwdMime, "video/") || fwdCat == "video" {
+				if !g.isFeatureAllowed(ctx, me, "allow_send_video") {
+					return nil, true, tgerr.New(403, "CHAT_SEND_VIDEOS_FORBIDDEN")
+				}
+			}
+		}
+		if err := g.checkSecondaryPayloadMediaMIMEsMT(ctx, me, toRP, effSrcType, srcIsRound, srcPayload, srcMF); err != nil {
+			return nil, true, err
 		}
 		if effSrcType == models.MsgTypePoll && !g.isFeatureAllowed(ctx, me, "allow_create_poll") {
 			return nil, true, tgerr.New(403, "POLLS_DISABLED_BY_ADMIN")
@@ -7163,6 +8316,11 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 		if err := g.checkGroupGranularMediaAllowed(ctx, me, toRP, fwdKind, hasLink); err != nil {
 			return nil, true, err
 		}
+		if srcHasBuiltinGIF && fwdKind != "gif" {
+			if err := g.checkGroupGranularMediaAllowed(ctx, me, toRP, "gif", hasLink); err != nil {
+				return nil, true, err
+			}
+		}
 
 		newMsgID := uuid.NewString()
 		fwdPayload := make(map[string]any, len(srcPayload)+6)
@@ -7248,6 +8406,11 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 				fwdPayload["poll"] = clonedPoll
 			}
 		}
+		if effSrcType == models.MsgTypeTodoList {
+			if tErr := g.cloneTodoListForNewMessage(ctx, me, toRP.TargetID, toRP.ChannelType, srcAudit.MessageID, newMsgID, fwdPayload, true); tErr != nil {
+				return nil, true, tErr
+			}
+		}
 
 		if req.DropMediaCaptions && effSrcType != models.MsgTypeText {
 			fwdPayload["text"] = ""
@@ -7306,6 +8469,18 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 			delete(fwdPayload, "fwd_from_is_broadcast")
 			delete(fwdPayload, "fwd_post_author")
 			delete(fwdPayload, "fwd_date")
+		}
+
+		if isScheduled {
+			u, _, sErr := g.scheduleMTProtoMessage(ctx, me, toRP, newMsgID, effSrcType, fwdPayload, schedDate, item.randID)
+			if sErr != nil {
+				return nil, true, sErr
+			}
+			if u != nil {
+				allUpdates = append(allUpdates, u.Updates...)
+				collectUsersAndChats(userMap, chatMap, u.Users, u.Chats)
+			}
+			continue
 		}
 
 		if len(allUpdates) == 0 {
@@ -8352,10 +9527,14 @@ func (g *Gateway) mapChannel(ctx context.Context, grp *models.Group, viewerUID s
 	}
 	noForwards := grp.ProtectContent || g.isGlobalProtectContentActiveForViewer(ctx, viewerUID)
 	var viewerUser *models.User
+	viewerRole := ""
 	if viewerUID != "" && g.store != nil {
-		viewerUser, _ = g.store.GetUserByUID(ctx, viewerUID)
+		if viewerUser, _ = g.store.GetUserByUID(ctx, viewerUID); viewerUser != nil {
+			viewerRole = viewerUser.Role
+		}
 	}
 	allowComments := g.isFeatureAllowed(ctx, viewerUser, "allow_channel_comments")
+	hasValidLink := allowComments && g.resolveValidLinkedDiscussionGroup(ctx, grp, viewerUID, viewerRole) != nil
 	ch := &tg.Channel{
 		ID:                chID,
 		AccessHash:        g.idMap.AccessHash("channel", chID),
@@ -8365,7 +9544,7 @@ func (g *Gateway) mapChannel(ctx context.Context, grp *models.Group, viewerUID s
 		Megagroup:         !isBroadcast,
 		Broadcast:         isBroadcast,
 		Signatures:        grp.SignaturesEnabled,
-		HasLink:           strings.TrimSpace(grp.LinkedDiscussionGroupID) != "" && allowComments,
+		HasLink:           hasValidLink,
 		JoinToSend:        grp.JoinToSend,
 		JoinRequest:       grp.JoinRequestRequired,
 		Forum:             grp.Kind == models.GroupKindForum,
@@ -8523,13 +9702,16 @@ func (g *Gateway) mapAuditMessageWithBatch(ctx context.Context, audit *models.Au
 				msg.SetPostAuthor(authorName)
 			}
 		}
-		if linkedID := strings.TrimSpace(groupObj.LinkedDiscussionGroupID); linkedID != "" {
+		if strings.TrimSpace(groupObj.LinkedDiscussionGroupID) != "" {
 			var viewerUser *models.User
+			viewerRole := ""
 			if viewerUID != "" && g.store != nil {
-				viewerUser, _ = g.store.GetUserByUID(ctx, viewerUID)
+				if viewerUser, _ = g.store.GetUserByUID(ctx, viewerUID); viewerUser != nil {
+					viewerRole = viewerUser.Role
+				}
 			}
 			if g.isFeatureAllowed(ctx, viewerUser, "allow_channel_comments") {
-				if discGrp, dErr := g.store.GetGroup(ctx, linkedID); dErr == nil && discGrp != nil {
+				if discGrp := g.resolveValidLinkedDiscussionGroup(ctx, groupObj, viewerUID, viewerRole); discGrp != nil {
 					replyCount, maxReplyID, recentRepliers, commentUsers := g.computeChannelPostRepliesMeta(ctx, viewerUID, groupObj, discGrp, audit)
 					linkedChID := g.idMap.GroupID(ctx, g.store, discGrp.GroupID)
 					mr := tg.MessageReplies{
@@ -9503,6 +10685,9 @@ func (g *Gateway) handleEditScheduledMessage(
 	if !g.isFeatureAllowed(ctx, me, "allow_scheduled_messages") {
 		return nil, true, tgerr.New(403, "SCHEDULE_DISABLED_BY_ADMIN")
 	}
+	if !g.isFeatureAllowed(ctx, me, "allow_message_edit") {
+		return nil, true, tgerr.New(403, "MESSAGE_EDIT_DISABLED_BY_ADMIN")
+	}
 	if me.IsMuted(time.Now()) {
 		return nil, true, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
 	}
@@ -9538,15 +10723,26 @@ func (g *Gateway) handleEditScheduledMessage(
 	if mediaIn, hasMediaReq := req.GetMedia(); hasMediaReq {
 		switch mediaIn.(type) {
 		case *tg.InputMediaUploadedPhoto, *tg.InputMediaPhoto, *tg.InputMediaUploadedDocument, *tg.InputMediaDocument:
-			newMsgType, newMP, mErr := g.buildMediaPayloadFromInput(ctx, me, sm.ID, effectiveText, mediaIn, nowISO)
+			hasLink := messageHasLinkOrTextURL(effectiveText, effEntitiesForCheck)
+			if hasLink {
+				if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "", true); err != nil {
+					return nil, true, err
+				}
+			}
+			if err := g.checkInputMediaPreCommitGroup(ctx, me, rp, mediaIn); err != nil {
+				return nil, true, err
+			}
+			newMsgType, newMP, mErr := g.buildMediaPayloadFromInput(ctx, me, rp, sm.ID, effectiveText, mediaIn, nowISO)
 			if mErr != nil {
 				return nil, true, mErr
 			}
 			if newMP == nil {
 				return nil, true, tgerr.New(400, "MEDIA_EDIT_INVALID")
 			}
-			hasLink := messageHasLinkOrTextURL(effectiveText, effEntitiesForCheck)
 			if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, mediaKindFromMsgType(newMsgType, newMP), hasLink); err != nil {
+				return nil, true, err
+			}
+			if err := g.checkPostBuildThumbGroupGuard(ctx, me, rp, newMsgType, newMP); err != nil {
 				return nil, true, err
 			}
 			for _, k := range []string{"grouped_id", "reply_to_msg_id", "reply_to_tg_msg_id", "reply_to_top_id", "topic_id", "silent", "effect_id"} {
@@ -9805,6 +11001,36 @@ func (g *Gateway) filterUnreadThreadMessages(
 	return out
 }
 
+// resolveValidLinkedDiscussionGroup resolves the bidirectionally linked peer group/channel
+// for grp (broadcast channel <-> non-channel discussion group) and enforces viewer ban checks
+// when viewerUID is non-empty. Returns nil for unlinked, self-linked, same-kind, unidirectional,
+// missing, or banned cases.
+func (g *Gateway) resolveValidLinkedDiscussionGroup(ctx context.Context, grp *models.Group, viewerUID, viewerRole string) *models.Group {
+	if g == nil || g.store == nil || grp == nil {
+		return nil
+	}
+	linkedID := strings.TrimSpace(grp.LinkedDiscussionGroupID)
+	if linkedID == "" || linkedID == grp.GroupID {
+		return nil
+	}
+	linkedGrp, err := g.store.GetGroup(ctx, linkedID)
+	if err != nil || linkedGrp == nil {
+		return nil
+	}
+	if (grp.Kind == models.GroupKindChannel) == (linkedGrp.Kind == models.GroupKindChannel) {
+		return nil
+	}
+	if strings.TrimSpace(linkedGrp.LinkedDiscussionGroupID) != grp.GroupID {
+		return nil
+	}
+	if viewerUID != "" && !models.IsAdminRole(viewerRole) {
+		if g.store.IsGroupBanned(ctx, linkedGrp.GroupID, viewerUID) || g.store.IsGroupBanned(ctx, grp.GroupID, viewerUID) {
+			return nil
+		}
+	}
+	return linkedGrp
+}
+
 func (g *Gateway) computeChannelPostRepliesMeta(
 	ctx context.Context,
 	viewerUID string,
@@ -9812,7 +11038,7 @@ func (g *Gateway) computeChannelPostRepliesMeta(
 	discGrp *models.Group,
 	postAudit *models.AuditMessage,
 ) (replyCount int, maxReplyID int, recentRepliers []tg.PeerClass, users []tg.UserClass) {
-	if postAudit == nil {
+	if postAudit == nil || discGrp == nil {
 		return 0, 0, nil, nil
 	}
 	postTGID := g.idMap.MsgID(postAudit.MessageID)
@@ -9833,29 +11059,27 @@ func (g *Gateway) computeChannelPostRepliesMeta(
 		recentRepliers = append(recentRepliers, &tg.PeerUser{UserID: tgUID})
 	}
 
-	if discGrp != nil {
-		aliases := []string{postAudit.MessageID, "post:" + postAudit.MessageID, "top_" + strconv.Itoa(postTGID)}
-		discMsgs, _, _ := g.store.ListChannelMessagesByTGID(ctx, models.TGHistoryQuery{
-			ChannelID:       discGrp.GroupID,
-			ChannelType:     models.ChannelTypeGroup,
-			Limit:           200,
-			TopicID:         postAudit.MessageID,
-			TopicAliases:    aliases,
-			ViewerUID:       viewerUID,
-			ExcludeRecalled: true,
-		})
-		for i := range discMsgs {
-			seenGoIDs[discMsgs[i].MessageID] = true
-			replyCount++
-			mid := discMsgs[i].TGMsgID
-			if mid <= 0 {
-				mid = g.idMap.MsgID(discMsgs[i].MessageID)
-			}
-			if mid > maxReplyID {
-				maxReplyID = mid
-			}
-			addReplier(discMsgs[i].FromUID)
+	aliases := []string{postAudit.MessageID, "post:" + postAudit.MessageID, "top_" + strconv.Itoa(postTGID)}
+	discMsgs, _, _ := g.store.ListChannelMessagesByTGID(ctx, models.TGHistoryQuery{
+		ChannelID:       discGrp.GroupID,
+		ChannelType:     models.ChannelTypeGroup,
+		Limit:           200,
+		TopicID:         postAudit.MessageID,
+		TopicAliases:    aliases,
+		ViewerUID:       viewerUID,
+		ExcludeRecalled: true,
+	})
+	for i := range discMsgs {
+		seenGoIDs[discMsgs[i].MessageID] = true
+		replyCount++
+		mid := discMsgs[i].TGMsgID
+		if mid <= 0 {
+			mid = g.idMap.MsgID(discMsgs[i].MessageID)
 		}
+		if mid > maxReplyID {
+			maxReplyID = mid
+		}
+		addReplier(discMsgs[i].FromUID)
 	}
 	if comments, err := g.store.ListChannelComments(ctx, postAudit.MessageID, 200); err == nil {
 		for _, c := range comments {
@@ -9887,7 +11111,15 @@ func (g *Gateway) maybeSyncChannelCommentFromReply(ctx context.Context, me *mode
 	}
 	postID, _ := payload["channel_comment_post_id"].(string)
 	chID, _ := payload["channel_comment_channel_id"].(string)
-	if postID == "" {
+	if postID == "" || chID == "" {
+		return
+	}
+	discGrp, gErr := g.store.GetGroup(ctx, rp.TargetID)
+	if gErr != nil || discGrp == nil {
+		return
+	}
+	bGrp := g.resolveValidLinkedDiscussionGroup(ctx, discGrp, me.UID, me.Role)
+	if bGrp == nil || bGrp.Kind != models.GroupKindChannel || bGrp.GroupID != chID {
 		return
 	}
 	text, _ := payload["text"].(string)
@@ -9937,8 +11169,22 @@ func (g *Gateway) resolveOSSMediaFileIDFromURL(ctx context.Context, rawURL strin
 	return ""
 }
 
+func isMTProtoTTLMediaDisallowedForSender(mf *models.MediaFile, senderUID string) bool {
+	if mf == nil {
+		return false
+	}
+	senderUID = strings.TrimSpace(senderUID)
+	if senderUID == "" || mf.UploaderUID != senderUID {
+		return true
+	}
+	if isPublicMTProtoMediaKind(mf.Kind) || strings.EqualFold(mf.Kind, "avatar") || strings.EqualFold(mf.Kind, "story") {
+		return true
+	}
+	return false
+}
+
 func (g *Gateway) markTTLMediaPayloadFiles(ctx context.Context, ownerUID string, payload map[string]any) {
-	g.markTTLMediaPayloadFilesWithValue(ctx, ownerUID, payload)
+	g.markTTLMediaPayloadFilesWithValue(ctx, ownerUID, ownerUID, payload)
 }
 
 func (g *Gateway) markTTLMediaPayloadFilesForScheduled(ctx context.Context, smID, ownerUID string, payload map[string]any) {
@@ -9947,112 +11193,497 @@ func (g *Gateway) markTTLMediaPayloadFilesForScheduled(ctx context.Context, smID
 	if smID == "" || ownerUID == "" {
 		return
 	}
-	g.markTTLMediaPayloadFilesWithValue(ctx, "sched:"+smID+":"+ownerUID, payload)
+	g.markTTLMediaPayloadFilesWithValue(ctx, ownerUID, "sched:"+smID+":"+ownerUID, payload)
 }
 
-func (g *Gateway) markTTLMediaPayloadFilesWithValue(ctx context.Context, kvVal string, payload map[string]any) {
+func (g *Gateway) extractAllMediaFileIDsFromPayload(ctx context.Context, payload map[string]any) []string {
+	if g.store == nil || payload == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, 8)
+	out := make([]string, 0, 8)
+	addID := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	extractMap := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		for _, k := range []string{"file_id", "media_file_id", "thumb_file_id", "video_file_id"} {
+			if id, _ := m[k].(string); strings.TrimSpace(id) != "" {
+				addID(id)
+			}
+		}
+		for _, k := range []string{"url", "media_url", "thumb_url", "preview_url", "display_url", "poster_url"} {
+			if uStr, _ := m[k].(string); strings.TrimSpace(uStr) != "" {
+				if id := extractMediaFileIDFromURL(strings.TrimSpace(uStr)); id != "" {
+					addID(id)
+				} else if id := g.resolveOSSMediaFileIDFromURL(ctx, uStr); id != "" {
+					addID(id)
+				}
+			}
+		}
+	}
+	extractMap(payload)
+	for _, arrKey := range []string{"items", "media", "attachments"} {
+		switch typed := payload[arrKey].(type) {
+		case []any:
+			for _, elem := range typed {
+				if em, ok := elem.(map[string]any); ok {
+					extractMap(em)
+				}
+			}
+		case map[string]any:
+			extractMap(typed)
+		}
+	}
+	return out
+}
+
+func scrubMTProtoPayloadMediaFields(payload map[string]any) {
+	if payload == nil {
+		return
+	}
+	scrubKeys := []string{
+		"url", "thumb_url", "file_id", "thumb_path", "media_url", "preview_url",
+		"poster_url", "thumb_file_id", "video_file_id", "display_url",
+		"media_file_id", "thumb_data_uri", "transcription",
+	}
+	scrubOne := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		for _, k := range scrubKeys {
+			delete(m, k)
+		}
+	}
+	scrubOne(payload)
+	for _, arrKey := range []string{"items", "media", "attachments"} {
+		switch typed := payload[arrKey].(type) {
+		case []any:
+			for _, elem := range typed {
+				if em, ok := elem.(map[string]any); ok {
+					scrubOne(em)
+				}
+			}
+		case map[string]any:
+			scrubOne(typed)
+		}
+	}
+}
+
+func (g *Gateway) markTTLMediaPayloadFilesWithValue(ctx context.Context, expectedSenderUID, kvVal string, payload map[string]any) {
 	kvVal = strings.TrimSpace(kvVal)
+	expectedSenderUID = strings.TrimSpace(expectedSenderUID)
 	if g.store == nil || payload == nil || kvVal == "" {
 		return
 	}
 	if int(asFloat(payload["ttl_seconds"])) <= 0 && int(asFloat(payload["media_ttl"])) <= 0 {
 		return
 	}
-	mark := func(id string) {
-		id = strings.TrimSpace(id)
-		if id != "" {
-			_ = g.store.SetSystemKV(ctx, "ttl_media_file:"+id, kvVal)
+	for _, id := range g.extractAllMediaFileIDsFromPayload(ctx, payload) {
+		if mf, mErr := g.store.GetMediaFile(ctx, id); mErr == nil && mf != nil && isMTProtoTTLMediaDisallowedForSender(mf, expectedSenderUID) {
+			continue
 		}
-	}
-	markMap := func(m map[string]any) {
-		if m == nil {
-			return
-		}
-		for _, k := range []string{"file_id", "media_file_id", "thumb_file_id", "video_file_id"} {
-			if id, _ := m[k].(string); strings.TrimSpace(id) != "" {
-				mark(id)
-			}
-		}
-		for _, k := range []string{"url", "media_url", "thumb_url", "preview_url", "display_url", "poster_url"} {
-			if uStr, _ := m[k].(string); strings.TrimSpace(uStr) != "" {
-				if id := extractMediaFileIDFromURL(strings.TrimSpace(uStr)); id != "" {
-					mark(id)
-				} else if id := g.resolveOSSMediaFileIDFromURL(ctx, uStr); id != "" {
-					mark(id)
-				}
-			}
-		}
-	}
-	markMap(payload)
-	for _, arrKey := range []string{"items", "media", "attachments"} {
-		switch typed := payload[arrKey].(type) {
-		case []any:
-			for _, elem := range typed {
-				if em, ok := elem.(map[string]any); ok {
-					markMap(em)
-				}
-			}
-		case map[string]any:
-			markMap(typed)
-		}
+		_ = g.store.SetSystemKV(ctx, "ttl_media_file:"+id, kvVal)
 	}
 }
 
-func (g *Gateway) burnTTLMediaIfApplicable(ctx context.Context, audit *models.AuditMessage) {
+func (g *Gateway) burnTTLMediaIfApplicable(ctx context.Context, audit *models.AuditMessage) (bool, []string, error) {
 	if audit == nil || g.store == nil {
-		return
+		return false, nil, nil
 	}
 	var pm map[string]any
 	if json.Unmarshal([]byte(audit.PayloadJSON), &pm) != nil || pm == nil {
-		return
+		return false, nil, nil
 	}
 	ttl := int(asFloat(pm["ttl_seconds"]))
 	if ttl <= 0 {
 		ttl = int(asFloat(pm["media_ttl"]))
 	}
 	if ttl <= 0 {
+		return false, nil, nil
+	}
+	fileIDs := g.extractAllMediaFileIDsFromPayload(ctx, pm)
+	burnedIDs := make([]string, 0, len(fileIDs))
+	for _, fid := range fileIDs {
+		if mf, mErr := g.store.GetMediaFile(ctx, fid); mErr != nil && !errors.Is(mErr, store.ErrNotFound) {
+			return false, nil, mErr
+		} else if mf != nil && isMTProtoTTLMediaDisallowedForSender(mf, audit.FromUID) {
+			continue
+		}
+		if bErr := g.store.MarkTTLMediaBurned(ctx, fid, audit.MessageID); bErr != nil {
+			return false, nil, bErr
+		}
+		burnedIDs = append(burnedIDs, fid)
+	}
+	scrubMTProtoPayloadMediaFields(pm)
+	pm["ttl_read"] = true
+	b, mErr := json.Marshal(pm)
+	if mErr != nil {
+		return false, nil, mErr
+	}
+	if uErr := g.store.UpdateAuditMessagePayload(ctx, audit.MessageID, string(b)); uErr != nil {
+		return false, nil, uErr
+	}
+	audit.PayloadJSON = string(b)
+	return true, burnedIDs, nil
+}
+
+func (g *Gateway) broadcastContentsReadWS(ctx context.Context, audit *models.AuditMessage, tgMsgID int, readerUID string, burned bool) {
+	if g.hub == nil || audit == nil {
 		return
 	}
-	fileID, _ := pm["file_id"].(string)
-	fileID = strings.TrimSpace(fileID)
-	if fileID == "" {
-		if uStr, _ := pm["url"].(string); strings.TrimSpace(uStr) != "" {
-			fileID = extractMediaFileIDFromURL(uStr)
-			if fileID == "" {
-				fileID = g.resolveOSSMediaFileIDFromURL(ctx, uStr)
+	raw, err := json.Marshal(map[string]any{
+		"message_id":   audit.MessageID,
+		"tg_msg_id":    tgMsgID,
+		"channel_id":   audit.ChannelID,
+		"channel_type": audit.ChannelType,
+		"reader_uid":   readerUID,
+		"burned":       burned,
+		"origin":       "mtproto",
+	})
+	if err != nil {
+		return
+	}
+	seen := make(map[string]struct{}, 4)
+	targets := make([]string, 0, 4)
+	addTarget := func(uid string) {
+		uid = strings.TrimSpace(uid)
+		if uid == "" {
+			return
+		}
+		if _, dup := seen[uid]; dup {
+			return
+		}
+		seen[uid] = struct{}{}
+		targets = append(targets, uid)
+	}
+	addTarget(readerUID)
+	addTarget(audit.FromUID)
+	if burned && audit.ChannelType == models.ChannelTypeGroup && g.store != nil {
+		if memberUIDs, mErr := g.store.ListGroupMemberUIDs(ctx, audit.ChannelID); mErr == nil {
+			for _, mUID := range memberUIDs {
+				addTarget(mUID)
 			}
 		}
 	}
-	if fileID != "" {
-		_ = g.store.MarkTTLMediaBurned(ctx, fileID, audit.MessageID)
+	if len(targets) == 0 {
+		return
 	}
-	if mfid, _ := pm["media_file_id"].(string); strings.TrimSpace(mfid) != "" {
-		_ = g.store.MarkTTLMediaBurned(ctx, strings.TrimSpace(mfid), audit.MessageID)
+	g.hub.PushToUIDs(targets, wshub.Event{
+		Type:        "message.contents_read",
+		ChannelID:   audit.ChannelID,
+		ChannelType: audit.ChannelType,
+		FromUID:     readerUID,
+		Payload:     raw,
+		Timestamp:   time.Now().UnixMilli(),
+	})
+}
+
+func (g *Gateway) cloneTodoListForNewMessage(
+	ctx context.Context,
+	me *models.User,
+	targetChannelID string,
+	targetChannelType uint8,
+	srcMsgID string,
+	newMsgID string,
+	payload map[string]any,
+	resetCompletions bool,
+) error {
+	if g.store == nil || me == nil || strings.TrimSpace(newMsgID) == "" {
+		return nil
 	}
-	if tfid, _ := pm["thumb_file_id"].(string); strings.TrimSpace(tfid) != "" {
-		_ = g.store.MarkTTLMediaBurned(ctx, strings.TrimSpace(tfid), audit.MessageID)
+	var srcTodo *models.TodoList
+	if id := strings.TrimSpace(srcMsgID); id != "" {
+		if t, err := g.store.GetTodoList(ctx, id); err == nil && t != nil {
+			srcTodo = t
+		}
 	}
-	if vfid, _ := pm["video_file_id"].(string); strings.TrimSpace(vfid) != "" {
-		_ = g.store.MarkTTLMediaBurned(ctx, strings.TrimSpace(vfid), audit.MessageID)
+	if srcTodo == nil && payload != nil {
+		if tm, ok := payload["todo"].(map[string]any); ok && tm != nil {
+			if oldID := strings.TrimSpace(firstNonEmptyString(tm["message_id"])); oldID != "" && oldID != srcMsgID {
+				if t, err := g.store.GetTodoList(ctx, oldID); err == nil && t != nil {
+					srcTodo = t
+				}
+			}
+			if srcTodo == nil {
+				if rawBytes, err := json.Marshal(tm); err == nil {
+					var parsed models.TodoList
+					if uErr := json.Unmarshal(rawBytes, &parsed); uErr == nil && (len(parsed.Items) > 0 || strings.TrimSpace(parsed.Title) != "") {
+						srcTodo = &parsed
+					}
+				}
+			}
+		}
 	}
-	pm["ttl_read"] = true
-	delete(pm, "url")
-	delete(pm, "thumb_url")
-	delete(pm, "file_id")
-	delete(pm, "thumb_path")
-	delete(pm, "media_url")
-	delete(pm, "preview_url")
-	delete(pm, "poster_url")
-	delete(pm, "thumb_file_id")
-	delete(pm, "video_file_id")
-	delete(pm, "display_url")
-	delete(pm, "media_file_id")
-	delete(pm, "thumb_data_uri")
-	delete(pm, "transcription")
-	if b, err := json.Marshal(pm); err == nil {
-		_ = g.store.MarkMessageEdited(ctx, audit.MessageID, string(b), audit.EditHistoryJSON)
-		audit.PayloadJSON = string(b)
+	if srcTodo == nil || len(srcTodo.Items) == 0 {
+		return nil
 	}
+	clonedItems := make([]models.TodoItem, 0, len(srcTodo.Items))
+	for i, it := range srcTodo.Items {
+		itemID := it.ItemID
+		if itemID <= 0 {
+			itemID = i + 1
+		}
+		cp := models.TodoItem{
+			ItemID:    itemID,
+			Title:     it.Title,
+			SortOrder: i,
+		}
+		if !resetCompletions {
+			cp.CompletedBy = it.CompletedBy
+			if it.CompletedAt != nil {
+				ts := *it.CompletedAt
+				cp.CompletedAt = &ts
+			}
+		}
+		clonedItems = append(clonedItems, cp)
+	}
+	cloned := &models.TodoList{
+		MessageID:         newMsgID,
+		ChannelID:         targetChannelID,
+		ChannelType:       targetChannelType,
+		CreatorUID:        me.UID,
+		Title:             srcTodo.Title,
+		OthersCanAppend:   srcTodo.OthersCanAppend,
+		OthersCanComplete: srcTodo.OthersCanComplete,
+		Items:             clonedItems,
+		CreatedAt:         time.Now(),
+	}
+	if err := g.store.CreateTodoList(ctx, cloned); err != nil {
+		return tgerr.New(500, "TODO_CREATE_FAILED")
+	}
+	if payload != nil {
+		payload["todo"] = cloned
+		if strings.TrimSpace(firstNonEmptyString(payload["text"])) == "" && strings.TrimSpace(cloned.Title) != "" {
+			payload["text"] = "📋 " + cloned.Title
+		}
+	}
+	return nil
+}
+
+func isScheduledImageFilename(name string) bool {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(name))) {
+	case ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif", ".tif", ".tiff", ".avif":
+		return true
+	default:
+		return false
+	}
+}
+
+func boolFromAny(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		s := strings.ToLower(strings.TrimSpace(t))
+		return s == "true" || s == "1" || s == "yes"
+	case int:
+		return t != 0
+	case int64:
+		return t != 0
+	case float64:
+		return t != 0
+	default:
+		return false
+	}
+}
+
+func (g *Gateway) validateScheduledPayloadForSend(ctx context.Context, me *models.User, rp *resolvedPeer, msgType int, pm map[string]any) error {
+	// Unconditionally enforce allow_stickers_and_gif whenever payload references a built-in GIF, regardless of msgType.
+	hasBuiltinGIFRef := payloadHasBuiltinGIFRefMT(pm)
+	if hasBuiltinGIFRef && !g.isFeatureAllowed(ctx, me, "allow_stickers_and_gif") {
+		return tgerr.New(403, "CHAT_SEND_GIFS_FORBIDDEN")
+	}
+
+	// Resolve authoritative MediaFile from file_id/media_file_id/url/media_url (supporting /api/v1/media/, /oss-media/, bare ID).
+	attachedMF := g.resolvePayloadMediaFileMT(ctx, pm)
+
+	// Explicitly enforce allow_video_notes on round video payloads (never allow is_animated to downgrade round video to gif).
+	isRound := payloadIsRoundVideoMT(pm) || isRoundVideoMediaFileKindMT(attachedMF)
+	if isRound {
+		if !g.isFeatureAllowed(ctx, me, "allow_video_notes") {
+			return tgerr.New(403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
+		}
+		delete(pm, "is_animated")
+		delete(pm, "is_gif")
+		delete(pm, "builtin_gif_id")
+	}
+
+	mediaKind := mediaKindFromMsgType(msgType, pm)
+
+	// Do NOT let spoofed is_animated/is_gif/builtin_gif_id or secondary built-in GIF URLs reclassify a non-GIF
+	// MediaFile (e.g. static PNG/PDF/regular video) or secondary-media-smuggling payload as "gif".
+	// Strip spoofed GIF keys and fall back strictly to nonGIFMediaKindFromMsgType (never re-triggering "gif").
+	gifCapableType := msgType == models.MsgTypeImage || msgType == models.MsgTypeFile || msgType == models.MsgTypeVideoNote || msgType == models.MsgTypeText
+	disqualifyGIF := isRound ||
+		!gifCapableType ||
+		(attachedMF != nil && (msgType == models.MsgTypeText || !isAuthoritativeGIFMediaFile(attachedMF) || g.payloadHasUnrelatedSecondaryMediaMT(ctx, pm, attachedMF))) ||
+		(attachedMF == nil && mediaKind == "gif" && !isKnownBuiltinGIFPayloadMT(pm))
+	if disqualifyGIF {
+		if msgType != models.MsgTypeSticker {
+			delete(pm, "is_animated")
+		}
+		delete(pm, "is_gif")
+		delete(pm, "builtin_gif_id")
+		if strings.EqualFold(strings.TrimSpace(firstNonEmptyString(pm["kind"])), "gif") {
+			delete(pm, "kind")
+		}
+		mediaKind = nonGIFMediaKindFromMsgType(msgType, pm)
+	}
+	if mediaKind != "gif" {
+		delete(pm, "builtin_gif_id")
+	}
+	if isRound {
+		mediaKind = "roundvideo"
+	}
+
+	if mediaKind != "" {
+		if err := g.checkMediaAllowed(ctx, me, mediaKind); err != nil {
+			return err
+		}
+	}
+	if msgType == models.MsgTypeImage || msgType == models.MsgTypeAlbum {
+		if boolFromAny(pm["is_original"]) && !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
+			return tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
+		}
+	}
+	if mediaKind == "file" {
+		mimeLower := strings.ToLower(strings.TrimSpace(firstNonEmptyString(pm["mime_type"])))
+		fileName := firstNonEmptyString(pm["file_name"])
+		if attachedMF != nil {
+			if strings.TrimSpace(attachedMF.MimeType) != "" {
+				mimeLower = strings.ToLower(strings.TrimSpace(attachedMF.MimeType))
+			}
+			if strings.TrimSpace(attachedMF.FileName) != "" {
+				fileName = attachedMF.FileName
+			}
+		}
+		forceFile := boolFromAny(pm["force_file"])
+		schedCat := detectUploadedMediaCategory(nil, fileName, mimeLower)
+		if mimeLower == "image/gif" || schedCat == "gif" {
+			if !g.isFeatureAllowed(ctx, me, "allow_stickers_and_gif") {
+				return tgerr.New(403, "CHAT_SEND_STICKERS_FORBIDDEN")
+			}
+		} else if strings.HasPrefix(mimeLower, "image/") || schedCat == "image" || (forceFile && isScheduledImageFilename(fileName)) {
+			if !g.isFeatureAllowed(ctx, me, "allow_send_image") {
+				return tgerr.New(403, "CHAT_SEND_PHOTOS_FORBIDDEN")
+			}
+			if !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
+				return tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
+			}
+		}
+		if strings.HasPrefix(mimeLower, "video/") || schedCat == "video" {
+			if !g.isFeatureAllowed(ctx, me, "allow_send_video") {
+				return tgerr.New(403, "CHAT_SEND_VIDEOS_FORBIDDEN")
+			}
+		}
+	}
+	if err := g.checkSecondaryPayloadMediaMIMEsMT(ctx, me, rp, msgType, isRound, pm, attachedMF); err != nil {
+		return err
+	}
+	switch msgType {
+	case models.MsgTypePoll:
+		if !g.isFeatureAllowed(ctx, me, "allow_create_poll") {
+			return tgerr.New(403, "CHAT_SEND_POLL_FORBIDDEN")
+		}
+	case models.MsgTypeDice:
+		if !g.isFeatureAllowed(ctx, me, "allow_dice_games") {
+			return tgerr.New(403, "CHAT_SEND_GAMES_FORBIDDEN")
+		}
+		mediaKind = "sticker"
+	case models.MsgTypeTodoList:
+		if !g.isFeatureAllowed(ctx, me, "allow_todo_lists") {
+			return tgerr.New(403, "TODO_DISABLED_BY_ADMIN")
+		}
+		mediaKind = "image"
+	}
+	srcMediaKind := strings.ToLower(strings.TrimSpace(firstNonEmptyString(pm["media_kind"], pm["kind"])))
+	switch srcMediaKind {
+	case "geo", "geo_live", "venue", "location":
+		if !g.isFeatureAllowed(ctx, me, "allow_location_share") {
+			return tgerr.New(403, "LOCATION_SHARE_FORBIDDEN")
+		}
+		mediaKind = "image"
+	case "contact":
+		if !g.isFeatureAllowed(ctx, me, "allow_contact_share") {
+			return tgerr.New(403, "CONTACT_SHARE_FORBIDDEN")
+		}
+		mediaKind = "image"
+	}
+	if int(asFloat(pm["ttl_seconds"])) > 0 || int(asFloat(pm["media_ttl"])) > 0 {
+		if !g.isFeatureAllowed(ctx, me, "allow_auto_delete") {
+			return tgerr.New(403, "AUTO_DELETE_DISABLED_BY_ADMIN")
+		}
+	}
+	if strings.TrimSpace(firstNonEmptyString(pm["effect_id"])) != "" {
+		if !g.isFeatureAllowed(ctx, me, "allow_message_effects") {
+			return tgerr.New(403, "MESSAGE_EFFECTS_DISABLED_BY_ADMIN")
+		}
+	}
+	if strings.TrimSpace(firstNonEmptyString(pm["channel_comment_post_id"])) != "" {
+		if !g.isFeatureAllowed(ctx, me, "allow_channel_comments") {
+			return tgerr.New(403, "CHANNEL_COMMENTS_DISABLED_BY_ADMIN")
+		}
+	}
+	text, _ := pm["text"].(string)
+	hasLink := messageHasLinkOrTextURL(text, decodeMessageEntities(pm["entities"]))
+	if !hasLink {
+		if vm, ok := pm["venue"].(map[string]any); ok {
+			hasLink = messageHasLinkOrTextURL(firstNonEmptyString(vm["title"])+" "+firstNonEmptyString(vm["address"]), nil)
+		}
+	}
+	if !hasLink {
+		if cm, ok := pm["contact"].(map[string]any); ok {
+			hasLink = messageHasLinkOrTextURL(firstNonEmptyString(cm["first_name"])+" "+firstNonEmptyString(cm["last_name"])+" "+firstNonEmptyString(cm["vcard"]), nil)
+		}
+	}
+	if !hasLink && msgType == models.MsgTypePoll {
+		if pollMap, ok := pm["poll"].(map[string]any); ok {
+			if messageHasLinkOrTextURL(firstNonEmptyString(pollMap["question"])+" "+firstNonEmptyString(pollMap["solution"]), nil) {
+				hasLink = true
+			} else if opts, ok2 := pollMap["options"].([]any); ok2 {
+				for _, o := range opts {
+					if om, ok3 := o.(map[string]any); ok3 && messageHasLinkOrTextURL(firstNonEmptyString(om["text"]), nil) {
+						hasLink = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if !hasLink && msgType == models.MsgTypeTodoList {
+		if tm, ok := pm["todo"].(map[string]any); ok {
+			if messageHasLinkOrTextURL(firstNonEmptyString(tm["title"]), nil) {
+				hasLink = true
+			} else if its, ok2 := tm["items"].([]any); ok2 {
+				for _, it := range its {
+					if im, ok3 := it.(map[string]any); ok3 && messageHasLinkOrTextURL(firstNonEmptyString(im["title"]), nil) {
+						hasLink = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, mediaKind, hasLink); err != nil {
+		return err
+	}
+	if hasBuiltinGIFRef && mediaKind != "gif" {
+		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "gif", hasLink); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (g *Gateway) reconstructGeoOrContactMedia(msgID string, payload map[string]any) tg.MessageMediaClass {

@@ -23,6 +23,7 @@ import { formatStarsAsText } from '../../../util/localization/format';
 import requestActionTimeout from '../../../util/requestActionTimeout';
 import { debounce } from '../../../util/schedulers';
 import { extractCurrentThemeParams } from '../../../util/themeStyle';
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { callApi } from '../../../api/gramjs';
 import {
   getMainUsername,
@@ -704,6 +705,11 @@ addActionHandler('requestSimpleWebView', async (global, actions, payload): Promi
     tabId = getCurrentTabId(),
   } = payload;
 
+  if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+    actions.showNotification({ message: '管理员已禁用小程序应用', tabId });
+    return;
+  }
+
   if (checkIfOpenOrActivate(global, botId, tabId, url)) return;
 
   const bot = selectUser(global, botId);
@@ -764,6 +770,11 @@ addActionHandler('requestWebView', async (global, actions, payload): Promise<voi
     isFullscreen = false,
     tabId = getCurrentTabId(),
   } = payload;
+
+  if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+    actions.showNotification({ message: '管理员已禁用小程序应用', tabId });
+    return;
+  }
 
   if (checkIfOpenOrActivate(global, botId, tabId, url)) return;
 
@@ -842,6 +853,11 @@ addActionHandler('openChatInviteWebView', (global, actions, payload): ActionRetu
     botId, url, queryId, peerId, isFullscreen, isSameOrigin, isBroadcast,
     tabId = getCurrentTabId(),
   } = payload;
+
+  if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+    actions.showNotification({ message: '管理员已禁用小程序应用', tabId });
+    return;
+  }
 
   if (checkIfOpenOrActivate(global, botId, tabId, url)) return;
 
@@ -924,6 +940,11 @@ addActionHandler('requestMainWebView', async (global, actions, payload): Promise
     botId, peerId, theme, startParam, mode, shouldMarkBotTrusted,
     tabId = getCurrentTabId(),
   } = payload;
+
+  if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+    actions.showNotification({ message: '管理员已禁用小程序应用', tabId });
+    return;
+  }
 
   if (selectIsCurrentUserFrozen(global)) {
     actions.openFrozenAccountModal({ tabId });
@@ -1059,6 +1080,11 @@ addActionHandler('requestAppWebView', async (global, actions, payload): Promise<
     botId, appName, startApp, mode, theme, isWriteAllowed, isFromConfirm, shouldSkipBotTrustRequest,
     tabId = getCurrentTabId(),
   } = payload;
+
+  if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+    actions.showNotification({ message: '管理员已禁用小程序应用', tabId });
+    return;
+  }
 
   if (checkIfOpenOrActivate(global, botId, tabId, appName)) return;
 
@@ -1270,6 +1296,10 @@ addActionHandler('callAttachBot', (global, actions, payload): ActionReturnType =
   const {
     bot, startParam, isFromConfirm, tabId = getCurrentTabId(),
   } = payload;
+  if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+    actions.showNotification({ message: '管理员已禁用小程序应用', tabId });
+    return undefined;
+  }
   const isFromSideMenu = 'isFromSideMenu' in payload && payload.isFromSideMenu;
 
   const isFromBotMenu = !bot;

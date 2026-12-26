@@ -3464,7 +3464,16 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
       };
       await client.createRelease(payload);
       setNotice(`已发布 ${payload.platform} v${payload.version_name} (${payload.version_code})，并向全网在线客户端实时推送底部「更新 发电报」提示条！`);
-      setForm({ ...form, version_name: '', version_code: 0, download_url: '', fallback_url: '', sha256: '', changelog: '' });
+      setForm((prev) => ({
+        ...prev,
+        version_name: '',
+        version_code: 0,
+        download_url: '',
+        fallback_url: '',
+        sha256: '',
+        changelog: '',
+        force_update: false,
+      }));
       await load();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '发布新版本失败，请检查参数后重试');

@@ -54,6 +54,7 @@ export const ZH_HANS_STRINGS: Record<string, LangPackStringValue> = {
   ActionCreatedChannel: "频道已创建",
   ActionCreatedChat: "{from} 创建了群组“{title}”",
   ActionDisabledThemeChannel: "频道主题已停用",
+  ActionExpiredPhoto: "图片消息已过期",
   ActionExpiredVideo: "视频消息已过期",
   ActionExpiredVoice: "语音消息已过期",
   ActionFallbackChannel: "频道",

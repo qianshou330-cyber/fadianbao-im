@@ -4,6 +4,7 @@ import type { SettingsAction } from '../types';
 import type { RegularLangKey } from '../types/language';
 import { SettingsScreens } from '../types';
 
+import { fdbFeatureFlags } from '../api/fadianbao/featureFlags';
 import { FAQ_URL, PRIVACY_URL, TON_CURRENCY_CODE } from '../config';
 import {
   selectIsWallpaperUploading, selectTabState, selectTheme, selectUserFullInfo,
@@ -92,6 +93,7 @@ export function runSettingsAction(action: SettingsAction, tabId = getCurrentTabI
 }
 
 function openWallpaperUpload(tabId: number) {
+  if (!fdbFeatureFlags.isAllowed('allow_chat_themes')) return;
   getActions().openSettingsScreen({ screen: SettingsScreens.GeneralChatBackground, tabId });
   if (selectIsWallpaperUploading(getGlobal())) return;
 
@@ -99,6 +101,7 @@ function openWallpaperUpload(tabId: number) {
 }
 
 export function openWallpaperFileDialog() {
+  if (!fdbFeatureFlags.isAllowed('allow_chat_themes')) return;
   openSystemFilesDialog(WALLPAPER_FILE_TYPES, (e) => {
     const validatedFiles = validateFiles((e.target as HTMLInputElement).files);
     if (validatedFiles?.length) getActions().uploadWallpaper(validatedFiles[0]);

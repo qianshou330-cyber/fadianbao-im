@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -201,18 +201,65 @@ export default function InspectorPage({
     loading: false,
   });
 
-  const onSummaryChangeRef = React.useRef(onSummaryChange);
+  const onSummaryChangeRef = useRef(onSummaryChange);
   onSummaryChangeRef.current = onSummaryChange;
-  const reqSeqRef = React.useRef(0);
-  const toastTimerRef = React.useRef<number | null>(null);
+  const reqSeqRef = useRef(0);
+  const dryRunReqSeqRef = useRef(0);
+  const ticketReqSeqRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const isLiveRepairingRef = useRef(false);
+  const toastTimerRef = useRef<number | null>(null);
+  const ticketCopyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      isLiveRepairingRef.current = false;
+      dryRunReqSeqRef.current += 1;
+      ticketReqSeqRef.current += 1;
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      if (ticketCopyTimerRef.current !== null) {
+        window.clearTimeout(ticketCopyTimerRef.current);
+      }
     };
   }, []);
+
+  const closeDryRunModal = useCallback(() => {
+    if (isLiveRepairingRef.current) return;
+    dryRunReqSeqRef.current += 1;
+    setRepairModal({
+      open: false,
+      title: '',
+      loadingDryRun: false,
+      executing: false,
+    });
+  }, []);
+
+  const closeTicketModal = useCallback(() => {
+    ticketReqSeqRef.current += 1;
+    if (ticketCopyTimerRef.current !== null) {
+      window.clearTimeout(ticketCopyTimerRef.current);
+      ticketCopyTimerRef.current = null;
+    }
+    setTicketModal({ open: false, loading: false });
+  }, []);
+
+  useEffect(() => {
+    if (!repairModal.open && !ticketModal.open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (ticketModal.open) {
+        closeTicketModal();
+      } else if (repairModal.open && !repairModal.executing) {
+        closeDryRunModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [repairModal.open, repairModal.executing, ticketModal.open, closeDryRunModal, closeTicketModal]);
 
   const showToast = useCallback((type: 'ok' | 'err', text: string) => {
     if (toastTimerRef.current !== null) {
@@ -304,6 +351,8 @@ export default function InspectorPage({
 
   const openDryRunRepair = useCallback(
     async (opts: { title: string; findingIds?: number[]; actionKeys?: string[] }) => {
+      if (isLiveRepairingRef.current) return;
+      const seq = ++dryRunReqSeqRef.current;
       setRepairModal({
         open: true,
         title: opts.title,
@@ -322,17 +371,22 @@ export default function InspectorPage({
               ? { action_keys: opts.actionKeys }
               : {}),
         });
+        if (seq !== dryRunReqSeqRef.current) return;
         setRepairModal((prev) => ({
           ...prev,
           loadingDryRun: false,
           dryRunRes: res,
         }));
       } catch (err) {
+        if (seq !== dryRunReqSeqRef.current) return;
         setRepairModal((prev) => ({
           ...prev,
           loadingDryRun: false,
           error: err instanceof Error ? err.message : 'Dry-Run 影响评估失败',
         }));
+      } finally {
+        if (seq !== dryRunReqSeqRef.current) return;
+        setRepairModal((prev) => (prev.loadingDryRun ? { ...prev, loadingDryRun: false } : prev));
       }
     },
     [client],
@@ -367,56 +421,98 @@ export default function InspectorPage({
   }, [autoOpenRepair, subTab, statusFilter, loading, summary, findings, onConsumedAutoOpenRepair, openDryRunRepair]);
 
   const handleConfirmLiveRepair = async () => {
-    if (repairModal.executing) return;
+    if (repairModal.executing || isLiveRepairingRef.current) return;
+    const seq = ++dryRunReqSeqRef.current;
+    const targetFindingIds = repairModal.findingIds;
+    const targetActionKeys = repairModal.actionKeys;
+    isLiveRepairingRef.current = true;
     setRepairModal((prev) => ({ ...prev, executing: true, error: undefined }));
     try {
-      const res = await client.runInspectorRepair({
-        dry_run: false,
-        ...(repairModal.findingIds?.length ? { finding_ids: repairModal.findingIds } : {}),
-        ...(repairModal.actionKeys?.length === 1
-          ? { action_key: repairModal.actionKeys[0] }
-          : repairModal.actionKeys?.length
-            ? { action_keys: repairModal.actionKeys }
-            : {}),
-      });
-      setRepairModal((prev) => ({
-        ...prev,
-        executing: false,
-        liveRes: res,
-      }));
-      await loadAll(true);
-      showToast('ok', '深度修复执行完成，已自动复验相关探针并刷新缺陷清单与历史记录');
+      let res: InspectorRepairResponse;
+      try {
+        res = await client.runInspectorRepair({
+          dry_run: false,
+          ...(targetFindingIds?.length ? { finding_ids: targetFindingIds } : {}),
+          ...(targetActionKeys?.length === 1
+            ? { action_key: targetActionKeys[0] }
+            : targetActionKeys?.length
+              ? { action_keys: targetActionKeys }
+              : {}),
+        });
+      } finally {
+        isLiveRepairingRef.current = false;
+      }
+      if (seq === dryRunReqSeqRef.current) {
+        setRepairModal((prev) => ({
+          ...prev,
+          executing: false,
+          liveRes: res,
+          error: undefined,
+        }));
+      }
+      if (isMountedRef.current) {
+        await loadAll(true);
+      }
+      if (seq === dryRunReqSeqRef.current) {
+        showToast('ok', '深度修复执行完成，已自动复验相关探针并刷新缺陷清单与历史记录');
+      }
     } catch (err) {
+      if (seq !== dryRunReqSeqRef.current) return;
+      isLiveRepairingRef.current = false;
       setRepairModal((prev) => ({
         ...prev,
         executing: false,
         error: err instanceof Error ? err.message : '执行深度修复失败',
       }));
+    } finally {
+      if (seq === dryRunReqSeqRef.current) {
+        isLiveRepairingRef.current = false;
+        setRepairModal((prev) => (prev.executing ? { ...prev, executing: false } : prev));
+      }
     }
   };
 
   const handleExportTicket = async (finding: InspectorFinding) => {
+    const seq = ++ticketReqSeqRef.current;
+    if (ticketCopyTimerRef.current !== null) {
+      window.clearTimeout(ticketCopyTimerRef.current);
+      ticketCopyTimerRef.current = null;
+    }
     setTicketModal({ open: true, loading: true, finding });
     try {
       const ticket = await client.exportInspectorFindingTicket(finding.id);
+      if (seq !== ticketReqSeqRef.current) return;
       setTicketModal({ open: true, loading: false, finding, ticket });
     } catch (err) {
+      if (seq !== ticketReqSeqRef.current) return;
       setTicketModal({
         open: true,
         loading: false,
         finding,
         error: err instanceof Error ? err.message : '导出诊断工单失败',
       });
+    } finally {
+      if (seq !== ticketReqSeqRef.current) return;
+      setTicketModal((prev) => (prev.loading ? { ...prev, loading: false } : prev));
     }
   };
 
   const handleCopyTicket = async () => {
     const md = ticketModal.ticket?.markdown || '';
     if (!md) return;
+    const seq = ticketReqSeqRef.current;
     const ok = await copyTextToClipboard(md);
+    if (seq !== ticketReqSeqRef.current) return;
     if (ok) {
+      if (ticketCopyTimerRef.current !== null) {
+        window.clearTimeout(ticketCopyTimerRef.current);
+      }
       setTicketModal((prev) => ({ ...prev, copied: true }));
-      window.setTimeout(() => setTicketModal((prev) => ({ ...prev, copied: false })), 2500);
+      ticketCopyTimerRef.current = window.setTimeout(() => {
+        ticketCopyTimerRef.current = null;
+        if (seq !== ticketReqSeqRef.current) return;
+        setTicketModal((prev) => ({ ...prev, copied: false }));
+      }, 2500);
     } else {
       showToast('err', '剪贴板写入受限，请直接点击「下载 .md 工单」');
     }
@@ -992,7 +1088,12 @@ export default function InspectorPage({
 
       {/* Dry-Run Impact Preview & Confirmation Modal */}
       {repairModal.open && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !repairModal.executing) closeDryRunModal();
+          }}
+        >
           <div className="w-full max-w-2xl bg-[#111318] border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-sm font-bold text-white">
@@ -1001,8 +1102,9 @@ export default function InspectorPage({
               </div>
               <button
                 type="button"
-                onClick={() => setRepairModal((prev) => ({ ...prev, open: false }))}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                disabled={repairModal.executing}
+                onClick={closeDryRunModal}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1076,8 +1178,9 @@ export default function InspectorPage({
             <div className="px-5 py-3.5 border-t border-slate-800 flex items-center justify-end gap-2.5">
               <button
                 type="button"
-                onClick={() => setRepairModal((prev) => ({ ...prev, open: false }))}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer"
+                disabled={repairModal.executing}
+                onClick={closeDryRunModal}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {repairModal.liveRes ? '完成关闭' : '取消'}
               </button>
@@ -1109,7 +1212,12 @@ export default function InspectorPage({
 
       {/* Diagnostic Ticket Modal */}
       {ticketModal.open && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeTicketModal();
+          }}
+        >
           <div className="w-full max-w-2xl bg-[#111318] border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-sm font-bold text-white">
@@ -1118,7 +1226,7 @@ export default function InspectorPage({
               </div>
               <button
                 type="button"
-                onClick={() => setTicketModal({ open: false, loading: false })}
+                onClick={closeTicketModal}
                 className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -1144,7 +1252,7 @@ export default function InspectorPage({
             <div className="px-5 py-3.5 border-t border-slate-800 flex items-center justify-end gap-2.5">
               <button
                 type="button"
-                onClick={() => setTicketModal({ open: false, loading: false })}
+                onClick={closeTicketModal}
                 className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer"
               >
                 关闭

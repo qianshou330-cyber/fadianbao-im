@@ -285,6 +285,7 @@ addActionHandler('applyChatTheme', (global, actions, { emoticon, tabId = getCurr
 });
 
 addActionHandler('uploadWallpaper', async (global, actions, payload): Promise<void> => {
+  if (!fdbFeatureFlags.isAllowed('allow_chat_themes')) return;
   const file = payload;
   const previewBlobUrl = URL.createObjectURL(file);
 
