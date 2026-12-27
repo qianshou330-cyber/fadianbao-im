@@ -34,7 +34,6 @@ import type {
 import { MAIN_THREAD_ID, MESSAGE_DELETED } from '../../../api/types';
 import { LoadMoreDirection } from '../../../types';
 
-import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import {
   GIF_MIME_TYPE,
   MAX_MEDIA_FILES_FOR_ALBUM,
@@ -74,7 +73,10 @@ import { formatStarsAsText } from '../../../util/localization/format';
 import { debounce, onTickEnd, rafPromise } from '../../../util/schedulers';
 import { getServerTime } from '../../../util/serverTime';
 import { cancelVideoAttachmentProcessing, processVideoAttachment } from '../../../util/videoProcessingQueue';
-import { callApi, cancelApiProgress } from '../../../api/gramjs';
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
+import {
+  callApi, cancelApiProgress, getConnectorCloseEpoch, isConnectorApiClosed,
+} from '../../../api/gramjs';
 import {
   checkRichListItem,
   getIsSavedDialog,
@@ -233,6 +235,110 @@ const TTL_CLEANUP_DELAY_BUFFER = SECOND_IN_MS;
 const uploadProgressCallbacks = new Map<MessageKey, ApiOnProgress>();
 const processedVideoMessageKeys = new Set<MessageKey>();
 const VIDEO_PROCESSING_FAILED_ERROR = 'VIDEO_PROCESSING_FAILED';
+const MAX_FAILED_SEND_PARAMS_CACHE_SIZE = 200;
+const RETRY_EXPIRED_ATTACHMENT_TOAST = '原附件缓存已失效，请重新选择发送';
+const failedSendParamsByKey = new Map<string, SendMessageParams>();
+let retryGenSeq = 0;
+const activeRetryGenByKey = new Map<string, number>();
+
+export function makeFailedSendParamsKey(chatId: string, localId: number): string {
+  return `${chatId}:${localId}`;
+}
+
+let commitBarrierSeq = 0;
+
+function generateCommitBarrierId(): string {
+  commitBarrierSeq += 1;
+  return `cb_${getCurrentTabId()}_${commitBarrierSeq}_${generateUniqueId()}`;
+}
+
+function stripCommitBarrierParams(params: SendMessageParams): SendMessageParams {
+  const {
+    waitBeforeSend: _waitBeforeSend,
+    onSendSettled: _onSendSettled,
+    onSendAborted: _onSendAborted,
+    commitBarrierId: _commitBarrierId,
+    commitBarrierWaitId: _commitBarrierWaitId,
+    ...cleanParams
+  } = params;
+  return cleanParams;
+}
+
+export function rememberFailedSendParams(params: SendMessageParams): void {
+  const chatId = params.localMessage?.chatId || params.chat?.id;
+  const localId = params.localMessage?.id;
+  if (!chatId || localId === undefined) return;
+  const key = makeFailedSendParamsKey(chatId, localId);
+  const cleanParams = stripCommitBarrierParams(params);
+  if (failedSendParamsByKey.has(key)) {
+    failedSendParamsByKey.delete(key);
+  }
+  failedSendParamsByKey.set(key, cleanParams);
+  while (failedSendParamsByKey.size > MAX_FAILED_SEND_PARAMS_CACHE_SIZE) {
+    const oldestKey = failedSendParamsByKey.keys().next().value;
+    if (oldestKey === undefined) break;
+    failedSendParamsByKey.delete(oldestKey);
+  }
+}
+
+export function getFailedSendParams(chatId: string, localId: number): SendMessageParams | undefined {
+  return failedSendParamsByKey.get(makeFailedSendParamsKey(chatId, localId));
+}
+
+export function clearFailedSendParams(chatId: string, localId: number): void {
+  const key = makeFailedSendParamsKey(chatId, localId);
+  failedSendParamsByKey.delete(key);
+  activeRetryGenByKey.delete(key);
+}
+
+export function clearFailedSendParamsByIds(chatId: string | undefined, ids: number[]): void {
+  if (!ids.length) return;
+  if (chatId) {
+    ids.forEach((id) => {
+      const key = makeFailedSendParamsKey(chatId, id);
+      failedSendParamsByKey.delete(key);
+      activeRetryGenByKey.delete(key);
+    });
+    return;
+  }
+  const suffixSet = new Set(ids.map((id) => `:${id}`));
+  failedSendParamsByKey.forEach((_value, key) => {
+    const sepIdx = key.lastIndexOf(':');
+    if (sepIdx >= 0 && suffixSet.has(key.slice(sepIdx))) {
+      failedSendParamsByKey.delete(key);
+    }
+  });
+  activeRetryGenByKey.forEach((_value, key) => {
+    const sepIdx = key.lastIndexOf(':');
+    if (sepIdx >= 0 && suffixSet.has(key.slice(sepIdx))) {
+      activeRetryGenByKey.delete(key);
+    }
+  });
+}
+
+export function getFailedSendParamsCacheSize(): number {
+  return failedSendParamsByKey.size;
+}
+
+export function resetFailedSendParamsCache(): void {
+  failedSendParamsByKey.clear();
+  activeRetryGenByKey.clear();
+}
+
+export function createCommitBarrier(): { promise: Promise<void>; settle: () => void } {
+  let settled = false;
+  let resolveFn!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    resolveFn = resolve;
+  });
+  const settle = () => {
+    if (!settled) {
+      settled = true;
+      resolveFn();
+    }
+  };
+  return { promise, settle };
+}
 
 const ttlCleanupTimersByChatId = new Map<string, { timer: number; expiresAt: number }>();
 const chatIdsWithPriceRefresh = new Set<string>();
@@ -577,6 +683,8 @@ addActionHandler('loadMessagesById', async (global, actions, payload): Promise<v
 });
 
 addActionHandler('sendMessage', async (global, actions, payload): Promise<void> => {
+  const closeEpoch = getConnectorCloseEpoch();
+  if (isSendAborted(closeEpoch)) return;
   const { messageList, noCurrentStoryReply, tabId = getCurrentTabId() } = payload;
 
   const { storyId, peerId: storyPeerId } = selectCurrentViewedStory(global, tabId);
@@ -686,6 +794,7 @@ addActionHandler('sendMessage', async (global, actions, payload): Promise<void> 
     ? selectChatLastMessageId(global, chatId!) : threadInfo?.lastMessageId;
 
   const peerStars = await getPeerStarsForMessage(global, chatId!);
+  if (isSendAborted(closeEpoch)) return;
 
   if (peerStars && confirmedStars === undefined) {
     actions.requestPaidMessageConfirmation({
@@ -797,6 +906,7 @@ addActionHandler('sendMessage', async (global, actions, payload): Promise<void> 
       isTitleMissing: true,
       sendAs: params.sendAs,
     });
+    if (isSendAborted(closeEpoch)) return;
     if (topic) {
       threadId = topic;
       params.replyInfo = params.replyInfo?.type === 'message'
@@ -919,9 +1029,11 @@ addActionHandler('sendMessage', async (global, actions, payload): Promise<void> 
     global = updateTabState(global, { forwardMessages: {}, isShareMessageModalShown: false }, tabId);
     setGlobal(global);
   }
-  await sendWithVideoProcessing(global, queuedSends, localMessages, tabId);
+  await sendWithVideoProcessing(global, queuedSends, localMessages, tabId, closeEpoch);
+  if (isSendAborted(closeEpoch)) return;
   if (isForwarding) {
-    const localForwards = await executeForwardMessages(forwardingGlobal, params, tabId);
+    const localForwards = await executeForwardMessages(forwardingGlobal, params, tabId, closeEpoch);
+    if (isSendAborted(closeEpoch)) return;
     if (localForwards) {
       localMessages.push(...localForwards);
     }
@@ -1389,6 +1501,18 @@ addActionHandler('deleteMessages', (global, actions, payload): ActionReturnType 
     return;
   }
   const { chatId, threadId } = messageList;
+  clearFailedSendParamsByIds(chatId, messageIds);
+  const chatMessages = selectChatMessages(global, chatId);
+  if (chatMessages) {
+    messageIds.forEach((id) => {
+      if (!isLocalMessageId(id)) return;
+      const message = chatMessages[id];
+      if (message) {
+        cancelMessageUpload(message);
+        cancelVideoAttachmentProcessing(getMessageKey(message));
+      }
+    });
+  }
   const chat = selectChat(global, chatId)!;
   const messageIdsToDelete = messageIds.filter((id) => {
     const message = selectChatMessage(global, chatId, id);
@@ -2196,7 +2320,12 @@ addActionHandler('forwardMessages', (global, actions, payload): ActionReturnType
   executeForwardMessages(global, { chat: toChat, isSilent, scheduledAt, scheduleRepeatPeriod }, tabId);
 });
 
-async function executeForwardMessages(global: GlobalState, sendParams: SendMessageParams, tabId: number) {
+async function executeForwardMessages(
+  global: GlobalState,
+  sendParams: SendMessageParams,
+  tabId: number,
+  closeEpoch = getConnectorCloseEpoch(),
+) {
   const { forwardMessages } = selectTabState(global, tabId);
   const {
     fromChatId, messageIds, toChatId, withMyScore, noAuthors, noCaptions, toThreadId = MAIN_THREAD_ID,
@@ -2258,10 +2387,12 @@ async function executeForwardMessages(global: GlobalState, sendParams: SendMessa
         effectId: forwardEffectId,
       };
 
+      if (isSendAborted(closeEpoch)) return undefined;
       if (!messagePriceInStars) {
         callApi('forwardMessages', forwardParams);
       } else {
         const forwardedLocalMessagesSlice = await callApi('forwardMessagesLocal', forwardParams);
+        if (isSendAborted(closeEpoch)) return undefined;
         localMessages.push({
           ...sendParams,
           forwardParams: { ...forwardParams, forwardedLocalMessagesSlice },
@@ -2272,6 +2403,7 @@ async function executeForwardMessages(global: GlobalState, sendParams: SendMessa
   }
 
   for (const message of serviceMessages) {
+    if (isSendAborted(closeEpoch)) return undefined;
     const { text, entities } = message.content.text || {};
     const { sticker } = message.content;
 
@@ -2291,7 +2423,8 @@ async function executeForwardMessages(global: GlobalState, sendParams: SendMessa
       messagePriceInStars,
     };
 
-    await sendMessageOrReduceLocal(global, params, localMessages);
+    await sendMessageOrReduceLocal(global, params, localMessages, closeEpoch);
+    if (isSendAborted(closeEpoch)) return undefined;
   }
 
   global = getGlobal();
@@ -2593,20 +2726,224 @@ export function handlePaidMessageSendError<T extends GlobalState>(
   });
 }
 
+function isSendAborted(closeEpoch: number): boolean {
+  return isConnectorApiClosed() || getConnectorCloseEpoch() !== closeEpoch;
+}
+
+function settleRemainingSends(sends: SendMessageParams[], startIndex = 0): void {
+  for (let i = startIndex; i < sends.length; i += 1) {
+    sends[i].onSendSettled?.();
+  }
+}
+
+async function precreateLocalMessagesSequentially(
+  sends: SendMessageParams[],
+  closeEpoch = getConnectorCloseEpoch(),
+): Promise<SendMessageParams[]> {
+  if (isSendAborted(closeEpoch)) {
+    settleRemainingSends(sends);
+    return [];
+  }
+  const prepared: SendMessageParams[] = [];
+  for (const sendParams of sends) {
+    if (isSendAborted(closeEpoch)) {
+      settleRemainingSends(sends);
+      return [];
+    }
+    if (
+      !sendParams.localMessage
+      && !sendParams.scheduledAt
+      && !sendParams.forwardedLocalMessagesSlice
+      && sendParams.chat
+    ) {
+      const localMessage = await callApi('sendMessageLocal', stripCommitBarrierParams(sendParams));
+      if (isSendAborted(closeEpoch)) {
+        settleRemainingSends(sends);
+        return [];
+      }
+      prepared.push(localMessage ? { ...sendParams, localMessage } : sendParams);
+    } else {
+      prepared.push(sendParams);
+    }
+  }
+  return prepared;
+}
+
+async function awaitBatchRafAndFilterAlive(
+  sends: SendMessageParams[],
+  requireAlive = false,
+  closeEpoch = getConnectorCloseEpoch(),
+): Promise<SendMessageParams[]> {
+  if (isSendAborted(closeEpoch)) {
+    settleRemainingSends(sends);
+    return [];
+  }
+  const aliveBeforeRaf = requireAlive
+    ? undefined
+    : sends.map((item) => Boolean(item.localMessage && getIsMessageAlive(item.localMessage)));
+  await rafPromise();
+  if (isSendAborted(closeEpoch)) {
+    settleRemainingSends(sends);
+    return [];
+  }
+  const surviving: SendMessageParams[] = [];
+  for (let i = 0; i < sends.length; i += 1) {
+    const item = sends[i];
+    const mustBeAlive = requireAlive || Boolean(aliveBeforeRaf?.[i]);
+    if (item.localMessage && mustBeAlive && !getIsMessageAlive(item.localMessage)) {
+      item.onSendSettled?.();
+      continue;
+    }
+    surviving.push(item);
+  }
+  return surviving;
+}
+
+function launchWithCommitBarrier<T extends GlobalState>(
+  global: T,
+  sends: SendMessageParams[],
+  initialWait?: Promise<void>,
+  forceBarrier = false,
+  initialWaitBarrierId?: string,
+  closeEpoch = getConnectorCloseEpoch(),
+): { tasks: Promise<void>[]; tailPromise?: Promise<void>; tailBarrierId?: string } {
+  const normalizedInitialWait = initialWait
+    ? Promise.resolve(initialWait).catch(() => undefined)
+    : undefined;
+  if (sends.length === 0) {
+    return { tasks: [], tailPromise: normalizedInitialWait, tailBarrierId: initialWaitBarrierId };
+  }
+  if (isSendAborted(closeEpoch)) {
+    settleRemainingSends(sends);
+    return { tasks: [], tailPromise: normalizedInitialWait, tailBarrierId: initialWaitBarrierId };
+  }
+  const shouldChainBarrier = forceBarrier
+    || sends.length > 1
+    || Boolean(normalizedInitialWait)
+    || Boolean(initialWaitBarrierId);
+  let prevChainPromise = normalizedInitialWait;
+  let prevBarrierId = initialWaitBarrierId;
+
+  const tasks = sends.map((params) => {
+    if (!shouldChainBarrier) {
+      if (params.forwardedLocalMessagesSlice && params.forwardParams) {
+        const callerOnSendSettled = params.onSendSettled;
+        let settled = false;
+        const settleOnce = () => {
+          if (!settled) {
+            settled = true;
+            callerOnSendSettled?.();
+          }
+        };
+        return (async () => {
+          try {
+            if (isSendAborted(closeEpoch)) return;
+            await rafPromise();
+            if (isSendAborted(closeEpoch)) return;
+            await callApi('forwardApiMessages', params.forwardParams!);
+          } finally {
+            settleOnce();
+          }
+        })();
+      }
+      return sendMessage(global, params, closeEpoch);
+    }
+
+    const ownBarrier = createCommitBarrier();
+    const waitBeforeSend = prevChainPromise;
+    const nextChainPromise = prevChainPromise
+      ? Promise.all([prevChainPromise, ownBarrier.promise]).then(() => undefined)
+      : ownBarrier.promise;
+    prevChainPromise = nextChainPromise;
+
+    const callerOnSendSettled = params.onSendSettled;
+    let settled = false;
+    const settleOnce = () => {
+      if (!settled) {
+        settled = true;
+        ownBarrier.settle();
+        callerOnSendSettled?.();
+      }
+    };
+
+    if (params.forwardedLocalMessagesSlice && params.forwardParams) {
+      prevBarrierId = undefined;
+      return (async () => {
+        try {
+          if (isSendAborted(closeEpoch)) return;
+          if (waitBeforeSend) {
+            await waitBeforeSend;
+            if (isSendAborted(closeEpoch)) return;
+          }
+          await rafPromise();
+          if (isSendAborted(closeEpoch)) return;
+          await callApi('forwardApiMessages', params.forwardParams!);
+        } finally {
+          settleOnce();
+        }
+      })();
+    }
+
+    const callerWait = params.waitBeforeSend
+      ? Promise.resolve(params.waitBeforeSend).catch(() => undefined)
+      : undefined;
+    const effectiveWaitBeforeSend = waitBeforeSend && callerWait
+      ? Promise.all([waitBeforeSend, callerWait]).then(() => undefined)
+      : (waitBeforeSend || callerWait);
+    const commitBarrierId = generateCommitBarrierId();
+    // When a custom callerWait is present, omit commitBarrierWaitId so Secondary Tab awaits
+    // effectiveWaitBeforeSend locally instead of dropping callerWait on BroadcastChannel forward.
+    const commitBarrierWaitId = callerWait ? undefined : prevBarrierId;
+    // If Secondary Tab will defer posting this item locally (effectiveWaitBeforeSend without a
+    // Master-side commitBarrierWaitId), do NOT hand its commitBarrierId to subsequent items,
+    // preventing later items from posting to Master Tab before this item's barrier exists.
+    const willDeferLocally = Boolean(effectiveWaitBeforeSend) && !commitBarrierWaitId;
+    prevBarrierId = willDeferLocally ? undefined : commitBarrierId;
+
+    return (async () => {
+      try {
+        if (isSendAborted(closeEpoch)) return;
+        await sendMessage(global, {
+          ...params,
+          waitBeforeSend: effectiveWaitBeforeSend,
+          onSendSettled: settleOnce,
+          commitBarrierId,
+          commitBarrierWaitId,
+        }, closeEpoch);
+      } finally {
+        settleOnce();
+      }
+    })();
+  });
+
+  return { tasks, tailPromise: prevChainPromise, tailBarrierId: prevBarrierId };
+}
+
 async function sendMessageOrReduceLocal<T extends GlobalState>(
   global: T,
   sendParams: SendMessageParams,
   localMessages: SendMessageParams[],
+  closeEpoch = getConnectorCloseEpoch(),
 ) {
+  if (isSendAborted(closeEpoch)) {
+    sendParams.onSendSettled?.();
+    return;
+  }
   if (!sendParams.messagePriceInStars) {
-    sendMessage(global, sendParams);
+    sendMessage(global, sendParams, closeEpoch);
   } else {
-    const message = sendParams.localMessage || await callApi('sendMessageLocal', sendParams);
+    const message = sendParams.localMessage || await callApi('sendMessageLocal', stripCommitBarrierParams(sendParams));
+    if (isSendAborted(closeEpoch)) {
+      sendParams.onSendSettled?.();
+      return;
+    }
     if (message) {
       localMessages.push({
         ...sendParams,
         localMessage: message,
       });
+    } else {
+      sendParams.onSendSettled?.();
     }
   }
 }
@@ -2616,18 +2953,95 @@ async function sendWithVideoProcessing<T extends GlobalState>(
   sends: SendMessageParams[],
   localMessages: SendMessageParams[],
   tabId: number,
+  closeEpoch = getConnectorCloseEpoch(),
 ) {
   if (!sends.some(({ attachment }) => attachment?.videoProcessing)) {
-    for (const sendParams of sends) {
-      await sendMessageOrReduceLocal(global, sendParams, localMessages);
+    if (sends.length <= 1) {
+      for (let i = 0; i < sends.length; i += 1) {
+        if (isSendAborted(closeEpoch)) {
+          settleRemainingSends(sends, i);
+          return;
+        }
+        await sendMessageOrReduceLocal(global, sends[i], localMessages, closeEpoch);
+      }
+      return;
+    }
+
+    const preparedSends = await precreateLocalMessagesSequentially(sends, closeEpoch);
+    if (isSendAborted(closeEpoch)) {
+      settleRemainingSends(preparedSends);
+      return;
+    }
+    const immediateSends: SendMessageParams[] = [];
+    const pendingStarLocalMessages: SendMessageParams[] = [];
+    for (let i = 0; i < preparedSends.length; i += 1) {
+      const sendParams = preparedSends[i];
+      if (sendParams.messagePriceInStars) {
+        const message = sendParams.localMessage
+          || await callApi('sendMessageLocal', stripCommitBarrierParams(sendParams));
+        if (isSendAborted(closeEpoch)) {
+          settleRemainingSends(immediateSends);
+          settleRemainingSends(pendingStarLocalMessages);
+          settleRemainingSends(preparedSends, i);
+          return;
+        }
+        if (message) {
+          pendingStarLocalMessages.push({
+            ...sendParams,
+            localMessage: message,
+          });
+        } else {
+          sendParams.onSendSettled?.();
+        }
+      } else {
+        immediateSends.push(sendParams);
+      }
+    }
+    if (pendingStarLocalMessages.length > 0) {
+      localMessages.push(...pendingStarLocalMessages);
+    }
+    if (immediateSends.length > 0) {
+      const sendsToLaunch = immediateSends.length > 1
+        && (IS_IOS || immediateSends.some((item) => Boolean(item.replyInfo)))
+        ? await awaitBatchRafAndFilterAlive(immediateSends, false, closeEpoch)
+        : immediateSends;
+      if (isSendAborted(closeEpoch)) {
+        settleRemainingSends(sendsToLaunch);
+        return;
+      }
+      if (sendsToLaunch.length > 0) {
+        global = getGlobal();
+        launchWithCommitBarrier(global, sendsToLaunch, undefined, false, undefined, closeEpoch);
+      }
     }
     return;
   }
 
+  if (isSendAborted(closeEpoch)) {
+    settleRemainingSends(sends);
+    return;
+  }
+
   const withLocalMessages: SendMessageParams[] = [];
-  for (const sendParams of sends) {
-    const localMessage = await callApi('sendMessageLocal', sendParams);
-    if (localMessage) withLocalMessages.push({ ...sendParams, localMessage });
+  for (let i = 0; i < sends.length; i += 1) {
+    if (isSendAborted(closeEpoch)) {
+      settleRemainingSends(withLocalMessages);
+      settleRemainingSends(sends, i);
+      return;
+    }
+    const sendParams = sends[i];
+    const localMessage = sendParams.localMessage
+      || await callApi('sendMessageLocal', stripCommitBarrierParams(sendParams));
+    if (isSendAborted(closeEpoch)) {
+      settleRemainingSends(withLocalMessages);
+      settleRemainingSends(sends, i);
+      return;
+    }
+    if (localMessage) {
+      withLocalMessages.push({ ...sendParams, localMessage });
+    } else {
+      sendParams.onSendSettled?.();
+    }
   }
 
   withLocalMessages.forEach(({ attachment, localMessage }) => {
@@ -2635,11 +3049,36 @@ async function sendWithVideoProcessing<T extends GlobalState>(
     setUploadProgress(getMessageKey(localMessage!), 0);
   });
 
+  if (sends.length > 1 && (IS_IOS || withLocalMessages.some((item) => Boolean(item.replyInfo)))) {
+    await rafPromise();
+    if (isSendAborted(closeEpoch)) {
+      withLocalMessages.forEach(({ attachment, localMessage }) => {
+        if (attachment?.videoProcessing && localMessage) {
+          clearProcessedVideoProgress(getMessageKey(localMessage));
+        }
+      });
+      settleRemainingSends(withLocalMessages);
+      return;
+    }
+  }
+
+  let commitChainTail: Promise<void> | undefined;
+  let commitChainTailBarrierId: string | undefined;
+  const shouldUseCommitBarrier = sends.length > 1;
   let pendingGroup: SendMessageParams[] = [];
   // A dropped item's caption moves to the next surviving singleton or to the last item of the next album
   let orphanSend: SendMessageParams | undefined;
+  const clearRemainingVideoProgress = (items: SendMessageParams[], startIndex = 0) => {
+    for (let j = startIndex; j < items.length; j += 1) {
+      const rem = items[j];
+      if (rem.localMessage) {
+        clearProcessedVideoProgress(getMessageKey(rem.localMessage));
+      }
+    }
+  };
   const dropSend = (sendParams: SendMessageParams) => {
     clearProcessedVideoProgress(getMessageKey(sendParams.localMessage!));
+    sendParams.onSendSettled?.();
     if (sendParams.text && sendParams.attachment) orphanSend = sendParams;
   };
   const takeOrphanCaption = (sendParams: SendMessageParams): SendMessageParams => {
@@ -2652,7 +3091,51 @@ async function sendWithVideoProcessing<T extends GlobalState>(
     const content = { ...localMessage!.content, text: orphanMessage!.content.text };
     return { ...sendParams, text, entities, localMessage: updateLocalMessageContent(localMessage!, content) };
   };
+  const dispatchPreparedItems = async (items: SendMessageParams[]) => {
+    if (isSendAborted(closeEpoch)) {
+      clearRemainingVideoProgress(items);
+      settleRemainingSends(items);
+      return;
+    }
+    const immediateSends: SendMessageParams[] = [];
+    for (let k = 0; k < items.length; k += 1) {
+      const sendParams = items[k];
+      if (sendParams.messagePriceInStars) {
+        await sendMessageOrReduceLocal(global, sendParams, localMessages, closeEpoch);
+        if (isSendAborted(closeEpoch)) {
+          clearRemainingVideoProgress(immediateSends);
+          settleRemainingSends(immediateSends);
+          clearRemainingVideoProgress(items, k + 1);
+          settleRemainingSends(items, k + 1);
+          return;
+        }
+      } else {
+        immediateSends.push(sendParams);
+      }
+    }
+    if (!immediateSends.length) return;
+    if (shouldUseCommitBarrier || immediateSends.length > 1 || commitChainTail || commitChainTailBarrierId) {
+      const { tailPromise, tailBarrierId } = launchWithCommitBarrier(
+        global,
+        immediateSends,
+        commitChainTail,
+        shouldUseCommitBarrier,
+        commitChainTailBarrierId,
+        closeEpoch,
+      );
+      commitChainTail = tailPromise;
+      commitChainTailBarrierId = tailBarrierId;
+    } else {
+      await sendMessageOrReduceLocal(global, immediateSends[0], localMessages, closeEpoch);
+    }
+  };
   const flushPendingGroup = async () => {
+    if (isSendAborted(closeEpoch)) {
+      clearRemainingVideoProgress(pendingGroup);
+      settleRemainingSends(pendingGroup);
+      pendingGroup = [];
+      return;
+    }
     const group = pendingGroup.filter((sendParams) => {
       if (hasLocalMessage(sendParams)) return true;
       dropSend(sendParams);
@@ -2664,14 +3147,26 @@ async function sendWithVideoProcessing<T extends GlobalState>(
     if (lastIndex >= 0) group[lastIndex] = takeOrphanCaption(group[lastIndex]);
     if (group.length === 1) group[0] = { ...group[0], groupedId: undefined };
 
-    for (const sendParams of group) {
-      await sendMessageOrReduceLocal(global, sendParams, localMessages);
-    }
+    await dispatchPreparedItems(group);
   };
 
-  for (const sendParams of withLocalMessages) {
+  for (let i = 0; i < withLocalMessages.length; i += 1) {
+    if (isSendAborted(closeEpoch)) {
+      clearRemainingVideoProgress(pendingGroup);
+      settleRemainingSends(pendingGroup);
+      pendingGroup = [];
+      clearRemainingVideoProgress(withLocalMessages, i);
+      settleRemainingSends(withLocalMessages, i);
+      return;
+    }
+    const sendParams = withLocalMessages[i];
     if (pendingGroup.length && pendingGroup[0].groupedId !== sendParams.groupedId) {
       await flushPendingGroup();
+      if (isSendAborted(closeEpoch)) {
+        clearRemainingVideoProgress(withLocalMessages, i);
+        settleRemainingSends(withLocalMessages, i);
+        return;
+      }
     }
 
     let prepared: SendMessageParams | undefined = hasLocalMessage(sendParams) ? sendParams : undefined;
@@ -2680,14 +3175,27 @@ async function sendWithVideoProcessing<T extends GlobalState>(
         prepared = await processVideoSend(sendParams);
       } catch {
         prepared = undefined;
-        const { chatId, id, isScheduled } = sendParams.localMessage!;
-        getActions().apiUpdate({
-          '@type': isScheduled ? 'updateScheduledMessageSendFailed' : 'updateMessageSendFailed',
-          chatId,
-          localId: id,
-          error: VIDEO_PROCESSING_FAILED_ERROR,
-        });
-        getActions().showNotification({ message: { key: 'VideoProcessingFailed' }, tabId });
+        if (!isSendAborted(closeEpoch)) {
+          const { chatId, id, isScheduled } = sendParams.localMessage!;
+          getActions().apiUpdate({
+            '@type': isScheduled ? 'updateScheduledMessageSendFailed' : 'updateMessageSendFailed',
+            chatId,
+            localId: id,
+            error: VIDEO_PROCESSING_FAILED_ERROR,
+          });
+          getActions().showNotification({ message: { key: 'VideoProcessingFailed' }, tabId });
+        }
+      }
+      if (isSendAborted(closeEpoch)) {
+        if (prepared?.attachment && prepared.attachment !== sendParams.attachment) {
+          revokeAttachmentUrls(prepared.attachment, [sendParams.attachment]);
+        }
+        clearRemainingVideoProgress(pendingGroup);
+        settleRemainingSends(pendingGroup);
+        pendingGroup = [];
+        clearRemainingVideoProgress(withLocalMessages, i);
+        settleRemainingSends(withLocalMessages, i);
+        return;
       }
     }
     if (!prepared || !hasLocalMessage(prepared)) {
@@ -2698,7 +3206,15 @@ async function sendWithVideoProcessing<T extends GlobalState>(
     if (prepared.groupedId) {
       pendingGroup.push(prepared);
     } else {
-      await sendMessageOrReduceLocal(global, takeOrphanCaption(prepared), localMessages);
+      await dispatchPreparedItems([takeOrphanCaption(prepared)]);
+      if (isSendAborted(closeEpoch)) {
+        clearRemainingVideoProgress(pendingGroup);
+        settleRemainingSends(pendingGroup);
+        pendingGroup = [];
+        clearRemainingVideoProgress(withLocalMessages, i + 1);
+        settleRemainingSends(withLocalMessages, i + 1);
+        return;
+      }
     }
   }
 
@@ -2780,15 +3296,76 @@ function setUploadProgress(messageKey: MessageKey, progress: number | undefined)
   setGlobal(global);
 }
 
-async function sendMessage<T extends GlobalState>(global: T, params: SendMessageParams) {
-  // @optimization
-  if (params.replyInfo || IS_IOS) {
-    await rafPromise();
-  }
+async function sendMessage<T extends GlobalState>(
+  global: T,
+  params: SendMessageParams,
+  closeEpoch = getConnectorCloseEpoch(),
+) {
+  const normalizedWaitBeforeSend = params.waitBeforeSend
+    ? Promise.resolve(params.waitBeforeSend).catch(() => undefined)
+    : undefined;
+  let settled = false;
+  const settleOnce = params.onSendSettled
+    ? () => {
+      if (!settled) {
+        settled = true;
+        params.onSendSettled?.();
+      }
+    }
+    : undefined;
 
-  await sendWithUploadProgress(global, Boolean(params.attachment), (progressCallback) => (
-    callApi('sendMessage', params, progressCallback)
-  ), params.localMessage);
+  try {
+    if (isSendAborted(closeEpoch)) {
+      return;
+    }
+
+    // @optimization
+    if ((params.replyInfo || IS_IOS) && !params.commitBarrierId) {
+      await rafPromise();
+      if (isSendAborted(closeEpoch)) {
+        return;
+      }
+      if (params.localMessage && !getIsMessageAlive(params.localMessage)) {
+        return;
+      }
+    }
+
+    let effectiveParams: SendMessageParams = (normalizedWaitBeforeSend || settleOnce)
+      ? {
+        ...params,
+        ...(normalizedWaitBeforeSend ? { waitBeforeSend: normalizedWaitBeforeSend } : {}),
+        ...(settleOnce ? { onSendSettled: settleOnce } : {}),
+      }
+      : params;
+    if (
+      !effectiveParams.localMessage
+      && !effectiveParams.scheduledAt
+      && !effectiveParams.commitBarrierId
+      && effectiveParams.chat
+    ) {
+      const localMessage = await callApi('sendMessageLocal', stripCommitBarrierParams(effectiveParams));
+      if (isSendAborted(closeEpoch)) {
+        return;
+      }
+      if (localMessage) {
+        effectiveParams = { ...effectiveParams, localMessage };
+      }
+    }
+
+    if (isSendAborted(closeEpoch)) {
+      return;
+    }
+
+    if (effectiveParams.localMessage) {
+      rememberFailedSendParams(effectiveParams);
+    }
+
+    await sendWithUploadProgress(global, Boolean(effectiveParams.attachment), (progressCallback) => (
+      callApi('sendMessage', effectiveParams, progressCallback)
+    ), effectiveParams.localMessage);
+  } finally {
+    settleOnce?.();
+  }
 }
 
 export async function sendEphemeralMessages<T extends GlobalState>(
@@ -3001,17 +3578,240 @@ function sendMessagesWithNotification(allSendParams: SendMessageParams[]) {
   });
 }
 
+function hasNonTextMediaContent(content: MediaContent): boolean {
+  return Boolean(
+    content.photo
+    || content.video
+    || content.document
+    || content.audio
+    || content.voice
+    || content.sticker
+    || content.contact
+    || content.location
+    || content.pollId
+    || content.todo
+    || content.paidMedia
+    || content.invoice
+    || content.game
+    || content.storyData
+    || content.dice,
+  );
+}
+
+function buildPlainTextReplyInfo(replyInfo: ApiMessage['replyInfo']): ApiInputMessageReplyInfo | undefined {
+  if (replyInfo?.type !== 'message') return undefined;
+  const replyToMsgId = replyInfo.replyToMsgId || replyInfo.replyToTopId;
+  if (!replyToMsgId) return undefined;
+  return {
+    type: 'message',
+    replyToMsgId,
+    replyToTopId: replyInfo.replyToTopId,
+    ...(replyInfo.quoteText ? { quoteText: replyInfo.quoteText } : {}),
+    ...(replyInfo.quoteOffset !== undefined ? { quoteOffset: replyInfo.quoteOffset } : {}),
+  };
+}
+
 addActionHandler('sendMessages', async (global, actions, payload): Promise<void> => {
   const { sendParams } = payload;
-  await Promise.all(sendParams.map(async (params) => {
-    if (params.forwardedLocalMessagesSlice && params.forwardParams) {
-      await rafPromise();
-      await callApi('forwardApiMessages', params.forwardParams);
-    } else {
-      await sendMessage(global, params);
-    }
-  }));
+  const closeEpoch = getConnectorCloseEpoch();
+  if (isSendAborted(closeEpoch)) {
+    settleRemainingSends(sendParams);
+    return;
+  }
+  let prepared = sendParams.length > 1
+    ? await precreateLocalMessagesSequentially(sendParams, closeEpoch)
+    : sendParams;
+  if (isSendAborted(closeEpoch)) {
+    settleRemainingSends(prepared);
+    return;
+  }
+  if (prepared.length > 1 && (IS_IOS || prepared.some((item) => Boolean(item.replyInfo)))) {
+    prepared = await awaitBatchRafAndFilterAlive(prepared, false, closeEpoch);
+  }
+  if (isSendAborted(closeEpoch)) {
+    settleRemainingSends(prepared);
+    return;
+  }
+  if (!prepared.length) return;
+  global = getGlobal();
+  const { tasks } = launchWithCommitBarrier(global, prepared, undefined, false, undefined, closeEpoch);
+  await Promise.all(tasks);
+  if (isSendAborted(closeEpoch)) return;
   if (sendParams.length > 0 && sendParams[0].messagePriceInStars) actions.loadStarStatus();
+});
+
+function releaseOwnedRetryGens(
+  chatId: string,
+  retrySends: SendMessageParams[],
+  retryGenByLocalId: Map<number, number>,
+): void {
+  for (const sendItem of retrySends) {
+    const localId = sendItem.localMessage?.id;
+    if (localId === undefined) continue;
+    const expectedGen = retryGenByLocalId.get(localId);
+    if (expectedGen === undefined) continue;
+    const key = makeFailedSendParamsKey(chatId, localId);
+    if (activeRetryGenByKey.get(key) === expectedGen) {
+      activeRetryGenByKey.delete(key);
+    }
+  }
+}
+
+function restoreAbortedRetryPendingToFailed(
+  chatId: string,
+  retrySends: SendMessageParams[],
+  retryGenByLocalId: Map<number, number>,
+): void {
+  let global = getGlobal();
+  if (global.passcode?.isScreenLocked) return;
+
+  let hasUpdated = false;
+  for (const sendItem of retrySends) {
+    const localId = sendItem.localMessage?.id;
+    if (localId === undefined) continue;
+    const expectedGen = retryGenByLocalId.get(localId);
+    if (expectedGen === undefined) continue;
+    const key = makeFailedSendParamsKey(chatId, localId);
+    if (activeRetryGenByKey.get(key) !== expectedGen) continue;
+    const liveMessage = selectChatMessage(global, chatId, localId);
+    if (
+      liveMessage
+      && !liveMessage.isDeleting
+      && liveMessage.sendingState === 'messageSendingStatePending'
+    ) {
+      global = updateChatMessage(global, chatId, localId, {
+        sendingState: 'messageSendingStateFailed',
+      });
+      hasUpdated = true;
+    }
+  }
+  if (hasUpdated) {
+    setGlobal(global);
+  }
+}
+
+addActionHandler('retrySendMessage', async (global, actions, payload): Promise<void> => {
+  const closeEpoch = getConnectorCloseEpoch();
+  if (isSendAborted(closeEpoch)) return;
+  const {
+    chatId, messageId, groupedId, tabId = getCurrentTabId(),
+  } = payload;
+  const chat = selectChat(global, chatId);
+  if (!chat) return;
+
+  const anchorMessage = selectChatMessage(global, chatId, messageId);
+  const effectiveGroupedId = groupedId || anchorMessage?.groupedId;
+
+  let targetMessages: ApiMessage[] = [];
+  if (effectiveGroupedId) {
+    const groupIds = selectMessageIdsByGroupId(global, chatId, effectiveGroupedId) || [];
+    targetMessages = groupIds
+      .map((id) => selectChatMessage(global, chatId, id))
+      .filter((msg): msg is ApiMessage => Boolean(msg && msg.sendingState === 'messageSendingStateFailed'))
+      .sort((a, b) => a.id - b.id);
+  } else if (anchorMessage && anchorMessage.sendingState === 'messageSendingStateFailed') {
+    targetMessages = [anchorMessage];
+  }
+
+  if (!targetMessages.length) return;
+
+  const retrySends: SendMessageParams[] = [];
+  let hasExpiredMedia = false;
+
+  for (const msg of targetMessages) {
+    const cached = getFailedSendParams(chatId, msg.id);
+    if (cached) {
+      const cleanCached = stripCommitBarrierParams(cached);
+      retrySends.push({
+        ...cleanCached,
+        chat,
+        localMessage: {
+          ...msg,
+          sendingState: 'messageSendingStatePending',
+        },
+      });
+    } else if (!hasNonTextMediaContent(msg.content) && msg.content.text?.text) {
+      retrySends.push({
+        chat,
+        text: msg.content.text.text,
+        entities: msg.content.text.entities,
+        replyInfo: buildPlainTextReplyInfo(msg.replyInfo),
+        isSilent: msg.isSilent,
+        effectId: msg.effectId,
+        localMessage: {
+          ...msg,
+          sendingState: 'messageSendingStatePending',
+        },
+      });
+    } else {
+      hasExpiredMedia = true;
+    }
+  }
+
+  if (hasExpiredMedia) {
+    actions.showNotification({
+      message: RETRY_EXPIRED_ATTACHMENT_TOAST,
+      tabId,
+    });
+  }
+
+  if (!retrySends.length) return;
+
+  const retryGenByLocalId = new Map<number, number>();
+  global = getGlobal();
+  for (const sendItem of retrySends) {
+    if (sendItem.localMessage) {
+      const localId = sendItem.localMessage.id;
+      retryGenSeq += 1;
+      const gen = retryGenSeq;
+      activeRetryGenByKey.set(makeFailedSendParamsKey(chatId, localId), gen);
+      retryGenByLocalId.set(localId, gen);
+      global = updateChatMessage(global, chatId, localId, {
+        sendingState: 'messageSendingStatePending',
+      });
+    }
+  }
+  setGlobal(global);
+
+  const aliveRetrySends = retrySends.length > 1
+    && (IS_IOS || retrySends.some((item) => Boolean(item.replyInfo)))
+    ? await awaitBatchRafAndFilterAlive(retrySends, true, closeEpoch)
+    : retrySends;
+  if (isSendAborted(closeEpoch)) {
+    settleRemainingSends(aliveRetrySends);
+    restoreAbortedRetryPendingToFailed(chatId, retrySends, retryGenByLocalId);
+    releaseOwnedRetryGens(chatId, retrySends, retryGenByLocalId);
+    return;
+  }
+  if (!aliveRetrySends.length) {
+    releaseOwnedRetryGens(chatId, retrySends, retryGenByLocalId);
+    return;
+  }
+
+  const abortedRetrySends = new Set<SendMessageParams>();
+  const trackedRetrySends = aliveRetrySends.map((item) => {
+    const prevOnSendAborted = item.onSendAborted;
+    return {
+      ...item,
+      onSendAborted: () => {
+        abortedRetrySends.add(item);
+        prevOnSendAborted?.();
+      },
+    };
+  });
+
+  global = getGlobal();
+  const { tasks } = launchWithCommitBarrier(global, trackedRetrySends, undefined, false, undefined, closeEpoch);
+  try {
+    await Promise.all(tasks);
+  } finally {
+    if (isSendAborted(closeEpoch)) {
+      restoreAbortedRetryPendingToFailed(chatId, aliveRetrySends, retryGenByLocalId);
+    } else if (abortedRetrySends.size > 0) {
+      restoreAbortedRetryPendingToFailed(chatId, Array.from(abortedRetrySends), retryGenByLocalId);
+    }
+    releaseOwnedRetryGens(chatId, retrySends, retryGenByLocalId);
+  }
 });
 
 addActionHandler('loadPinnedMessages', async (global, actions, payload): Promise<void> => {

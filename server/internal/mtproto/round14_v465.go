@@ -423,6 +423,17 @@ func (g *Gateway) lockUserPush(uid string) func() {
 	return mu.Unlock
 }
 
+func (g *Gateway) lockChannelPush(channelKey string) func() {
+	if channelKey == "" {
+		return func() {}
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(channelKey))
+	mu := &g.channelPushMu[h.Sum32()%userPushShardCount]
+	mu.Lock()
+	return mu.Unlock
+}
+
 // ==================== Exported Privacy Cache Invalidation ====================
 
 // InvalidatePrivacyCache immediately evicts uid's cached privacy rules (invoked by REST API on rule updates).

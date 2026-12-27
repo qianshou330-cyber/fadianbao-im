@@ -607,6 +607,11 @@ export interface ActionPayloads {
   sendMessages: {
     sendParams: SendMessageParams[];
   };
+  retrySendMessage: {
+    chatId: string;
+    messageId: number;
+    groupedId?: string;
+  } & WithTabId;
   sendDiceInCurrentChat: {
     emoji: string;
   } & WithTabId;

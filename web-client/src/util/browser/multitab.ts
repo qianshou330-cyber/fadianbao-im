@@ -4,16 +4,27 @@ import { getActions, getGlobal, setGlobal } from '../../global';
 
 import type { LocalDb } from '../../api/gramjs/localDb';
 import type { MethodArgs, Methods } from '../../api/gramjs/methods/types';
-import type { ApiInitialArgs } from '../../api/types';
+import type { ApiInitialArgs, ApiOnProgress } from '../../api/types';
 import type { GlobalState } from '../../global/types';
 
 import { selectTabState } from '../../global/selectors';
 import {
+  fdbFeatureFlags,
+  type FdbFeatureSyncPayload,
+} from '../../api/fadianbao/featureFlags';
+import {
+  registerMasterCommitBarrier,
+  settleMasterCommitBarrier,
+} from '../../api/fadianbao/methods';
+import {
   callApiLocal,
+  cancelApiProgressBatchMaster,
   cancelApiProgressMaster,
+  getConnectorCloseEpoch,
   handleMethodCallback,
   handleMethodResponse,
   initApi,
+  isConnectorApiClosed,
   updateFullLocalDb,
   updateLocalDb,
 } from '../../api/gramjs';
@@ -21,10 +32,6 @@ import { deepDiff } from '../deepDiff';
 import { deepMerge } from '../deepMerge';
 import { getCurrentTabId, subscribeToTokenDied } from '../establishMultitabRole';
 import { omit } from '../iteratees';
-import {
-  type FdbFeatureSyncPayload,
-  fdbFeatureFlags,
-} from '../../api/fadianbao/featureFlags';
 import {
   DATA_BROADCAST_CHANNEL_NAME,
   LOCAL_DB_BROADCAST_CHANNEL_NAME,
@@ -58,6 +65,12 @@ type BroadcastChannelCancelApiProgress = {
   messageId: string;
 };
 
+type BroadcastChannelCancelApiProgressBatch = {
+  type: 'cancelApiProgressBatch';
+  token: number;
+  messageIds: string[];
+};
+
 type BroadcastChannelCallApi = {
   type: 'callApi';
   token: number;
@@ -72,6 +85,7 @@ type BroadcastChannelMessageResponse = {
   token: number;
   messageId: string;
   response?: any;
+  isAborted?: boolean;
   error?: { message: string; code?: number | string; hasErrorKey?: boolean };
 };
 
@@ -121,6 +135,7 @@ type BroadcastChannelMessage = (
   BroadcastChannelMessageResponse | BroadcastChannelRefreshLangpack |
   BroadcastChannelFeatureFlagsSync |
   BroadcastChannelMessageCallback | BroadcastChannelCancelApiProgress |
+  BroadcastChannelCancelApiProgressBatch |
   BroadcastChannelGlobalDiff | BroadcastChannelInitApi
 );
 
@@ -337,6 +352,18 @@ export function handleMessage({ data }: { data: BroadcastChannelMessage }) {
       break;
     }
 
+    case 'cancelApiProgressBatch': {
+      if (!isFirstGlobalResolved) return;
+      const global = getGlobal();
+      if (!selectTabState(global).isMasterTab) return;
+
+      const { messageIds } = data;
+      if (Array.isArray(messageIds) && messageIds.length > 0) {
+        cancelApiProgressBatchMaster(messageIds);
+      }
+      break;
+    }
+
     case 'callApi': {
       if (!isFirstGlobalResolved) return;
       const global = getGlobal();
@@ -345,6 +372,31 @@ export function handleMessage({ data }: { data: BroadcastChannelMessage }) {
       const {
         name, messageId, token, args, withCallback,
       } = data;
+
+      if (isConnectorApiClosed()) {
+        channel.postMessage({
+          type: 'messageResponse',
+          token,
+          messageId,
+          response: undefined,
+          isAborted: true,
+        });
+        break;
+      }
+
+      const sendParams = (name === 'sendMessage' || name === 'sendApiMessage')
+        && Array.isArray(args) && args[0] && typeof args[0] === 'object'
+        ? (args[0] as { commitBarrierId?: unknown; commitBarrierWaitId?: unknown })
+        : undefined;
+      const commitBarrierId = typeof sendParams?.commitBarrierId === 'string' && sendParams.commitBarrierId
+        ? sendParams.commitBarrierId
+        : undefined;
+      const commitBarrierWaitId = typeof sendParams?.commitBarrierWaitId === 'string' && sendParams.commitBarrierWaitId
+        ? sendParams.commitBarrierWaitId
+        : undefined;
+      if (commitBarrierId) {
+        registerMasterCommitBarrier(commitBarrierId, commitBarrierWaitId);
+      }
 
       const forwardCallback = withCallback ? Object.assign((...callbackArgs: any[]) => {
         channel.postMessage({
@@ -355,11 +407,37 @@ export function handleMessage({ data }: { data: BroadcastChannelMessage }) {
         });
       }, { __masterMessageId: messageId }) : undefined;
 
-      const argsWithCallback = (forwardCallback ? [...args, forwardCallback] : args) as MethodArgs<keyof Methods>;
+      let argsWithCallback: MethodArgs<keyof Methods>;
+      if (forwardCallback) {
+        argsWithCallback = [...args, forwardCallback] as MethodArgs<keyof Methods>;
+      } else if (name === 'sendMessage' || name === 'sendApiMessage') {
+        const cancelOnlyCallback: ApiOnProgress & { __masterMessageId?: string } = Object.assign(
+          () => undefined,
+          {
+            abortController: typeof AbortController !== 'undefined' ? new AbortController() : undefined,
+            isCanceled: false,
+            __masterMessageId: messageId,
+          },
+        );
+        const nextArgs: any[] = Array.isArray(args) ? [...args] : [];
+        if (nextArgs.length <= 1) {
+          nextArgs[1] = cancelOnlyCallback;
+        } else if (nextArgs[nextArgs.length - 1] === undefined) {
+          nextArgs[nextArgs.length - 1] = cancelOnlyCallback;
+        } else {
+          nextArgs.push(cancelOnlyCallback);
+        }
+        argsWithCallback = nextArgs as MethodArgs<keyof Methods>;
+      } else {
+        argsWithCallback = args;
+      }
+
+      const epochBefore = getConnectorCloseEpoch();
 
       (async () => {
         try {
           const result = await (callApiLocal(name, ...argsWithCallback));
+          const isAborted = getConnectorCloseEpoch() !== epochBefore || isConnectorApiClosed();
 
           try {
             channel.postMessage({
@@ -367,27 +445,35 @@ export function handleMessage({ data }: { data: BroadcastChannelMessage }) {
               token,
               messageId,
               response: result,
+              ...(isAborted ? { isAborted: true } : undefined),
             });
           } catch (cloneErr: any) {
             channel.postMessage({
               type: 'messageResponse',
               token,
               messageId,
+              ...(isAborted ? { isAborted: true } : undefined),
               error: {
                 message: cloneErr instanceof Error ? cloneErr.message : 'Uncloneable RPC response',
               },
             });
           }
         } catch (err: any) {
+          const isAborted = getConnectorCloseEpoch() !== epochBefore || isConnectorApiClosed();
           channel.postMessage({
             type: 'messageResponse',
             token,
             messageId,
+            ...(isAborted ? { isAborted: true } : undefined),
             error: {
               message: err instanceof Error ? err.message : String(err || 'API error'),
               code: err?.status ?? err?.code,
             },
           });
+        } finally {
+          if (commitBarrierId) {
+            settleMasterCommitBarrier(commitBarrierId);
+          }
         }
       })();
 

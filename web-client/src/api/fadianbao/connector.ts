@@ -15,7 +15,12 @@ import generateUniqueId from '../../util/generateUniqueId';
 import { DATA_BROADCAST_CHANNEL_NAME } from '../../util/multiaccount';
 import { FdbApiError, fdbClient } from './client';
 import { fdbFeatureFlags } from './featureFlags';
-import { dispatchFdbMethod } from './methods';
+import {
+  dispatchFdbMethod,
+  registerMasterCommitBarrier,
+  settleAllMasterCommitBarriers,
+  settleMasterCommitBarrier,
+} from './methods';
 
 type EnsurePromise<T> = Promise<Awaited<T>>;
 
@@ -24,10 +29,12 @@ type RequestState = {
   resolve: AnyToVoidFunction;
   reject: AnyToVoidFunction;
   callback?: AnyToVoidFunction;
+  onAborted?: () => void;
 };
 
 type TaggedProgressCallback = ApiOnProgress & {
   __masterMessageId?: string;
+  __isTeardownCancel?: boolean;
 };
 
 const AUTH_METHOD_NAMES = new Set([
@@ -50,11 +57,14 @@ const NO_QUEUE_BEFORE_INIT = new Set([
 
 let isInited = false;
 let isMasterTab = true;
+let isApiClosed = false;
 let updateCallback: OnApiUpdate | undefined;
+let connectorCloseEpoch = 0;
 
 const requestStates = new Map<string, RequestState>();
 const requestStatesByCallback = new Map<AnyToVoidFunction, RequestState>();
 const masterProgressCallbacks = new Map<string, ApiOnProgress>();
+const activeLocalProgressCallbacks = new Set<ApiOnProgress>();
 let apiRequestsQueue: { fnName: keyof Methods; args: any[]; deferred: Deferred<any> }[] = [];
 
 const channel = typeof BroadcastChannel !== 'undefined'
@@ -83,9 +93,17 @@ subscribeToMasterChange((isMasterTabNew) => {
     flushApiRequestsQueue(true);
   } else if (!wasMasterTab) {
     // Promoted from Secondary Tab to Master Tab: settle pending RPCs targeting the previous master
-    requestStates.forEach(({ resolve }) => resolve(undefined));
+    const pendingStates = [...requestStates.values()];
     requestStates.clear();
     requestStatesByCallback.clear();
+    pendingStates.forEach(({ onAborted, resolve }) => {
+      try {
+        onAborted?.();
+      } catch {
+        // ignore abort callback errors during promotion
+      }
+      resolve(undefined);
+    });
   }
 });
 
@@ -112,6 +130,7 @@ export function callApiOnMasterTab(payload: {
 
 export function initApi(onUpdate: OnApiUpdate, initialArgs: ApiInitialArgs) {
   updateCallback = onUpdate;
+  isApiClosed = false;
   if (!isMasterTab && channel) {
     initApiOnMasterTab(initialArgs);
     return Promise.resolve();
@@ -134,6 +153,7 @@ export function initApi(onUpdate: OnApiUpdate, initialArgs: ApiInitialArgs) {
 
 export function initReadOnlyApi(onUpdate: OnApiUpdate) {
   updateCallback = onUpdate;
+  isApiClosed = false;
   return fdbClient.hydrateReadOnlySession(onUpdate);
 }
 
@@ -152,15 +172,115 @@ export async function closeApi(shouldClearLocalDb: boolean) {
   } else if (shouldClearLocalDb) {
     fdbClient.clearAuthStorage();
   }
+  connectorCloseEpoch += 1;
+  isApiClosed = true;
   isInited = false;
-  requestStates.forEach(({ resolve }) => resolve(undefined));
+  if (!isMasterTab && channel) {
+    const secondaryCallbacks = [...requestStatesByCallback.keys()];
+    secondaryCallbacks.forEach((cb) => {
+      const progressCb = cb as ApiOnProgress;
+      progressCb.isCanceled = true;
+      if (!progressCb.abortController && typeof AbortController !== 'undefined') {
+        progressCb.abortController = new AbortController();
+      }
+    });
+    secondaryCallbacks.forEach((cb) => {
+      try {
+        (cb as ApiOnProgress).abortController?.abort();
+      } catch {
+        // ignore abort listener errors during teardown
+      }
+    });
+    const pendingMessageIds = Array.from(requestStates.keys());
+    if (pendingMessageIds.length > 0) {
+      try {
+        channel.postMessage({
+          type: 'cancelApiProgressBatch',
+          token: getCurrentTabId(),
+          messageIds: pendingMessageIds,
+        });
+      } catch {
+        // ignore broadcast errors during teardown
+      }
+    }
+  }
+  const pendingStates = [...requestStates.values()];
   requestStates.clear();
   requestStatesByCallback.clear();
-  masterProgressCallbacks.forEach((cb) => cancelApiProgress(cb));
-  masterProgressCallbacks.clear();
-  apiRequestsQueue.forEach(({ deferred }) => deferred.resolve(undefined));
+  pendingStates.forEach(({ onAborted, resolve }) => {
+    try {
+      onAborted?.();
+    } catch {
+      // ignore abort callback errors during teardown
+    }
+    resolve(undefined);
+  });
+  if (masterProgressCallbacks.size > 0) {
+    cancelApiProgressBatchMaster(Array.from(masterProgressCallbacks.keys()));
+  }
+  const localCallbacks = Array.from(activeLocalProgressCallbacks);
+  activeLocalProgressCallbacks.clear();
+  localCallbacks.forEach((cb) => {
+    cb.isCanceled = true;
+    (cb as TaggedProgressCallback).__isTeardownCancel = true;
+    if (!cb.abortController && typeof AbortController !== 'undefined') {
+      cb.abortController = new AbortController();
+    }
+  });
+  localCallbacks.forEach((cb) => {
+    try {
+      cb.abortController?.abort();
+    } catch {
+      // ignore abort listener errors during teardown
+    }
+  });
+  settleAllMasterCommitBarriers();
+  const queuedRequests = apiRequestsQueue;
   apiRequestsQueue = [];
+  queuedRequests.forEach(({ fnName, args, deferred }) => {
+    if (fnName === 'sendMessage' || fnName === 'sendApiMessage') {
+      const sendParams = args[0] && typeof args[0] === 'object'
+        ? (args[0] as { onSendSettled?: unknown; onSendAborted?: unknown; commitBarrierId?: unknown })
+        : undefined;
+      if (typeof sendParams?.commitBarrierId === 'string' && sendParams.commitBarrierId) {
+        settleMasterCommitBarrier(sendParams.commitBarrierId);
+      }
+      if (typeof sendParams?.onSendAborted === 'function') {
+        try {
+          (sendParams.onSendAborted as () => void)();
+        } catch {
+          // ignore abort callback errors during teardown
+        }
+      }
+      if (typeof sendParams?.onSendSettled === 'function') {
+        (sendParams.onSendSettled as () => void)();
+      }
+      const maybeCb = args.length > 0 && typeof args[args.length - 1] === 'function'
+        ? (args[args.length - 1] as ApiOnProgress)
+        : undefined;
+      if (maybeCb) {
+        maybeCb.isCanceled = true;
+        if (!maybeCb.abortController && typeof AbortController !== 'undefined') {
+          maybeCb.abortController = new AbortController();
+        }
+        maybeCb.abortController?.abort();
+      }
+    }
+    deferred.resolve(undefined);
+  });
   return true;
+}
+
+export function getConnectorCloseEpoch(): number {
+  return connectorCloseEpoch;
+}
+
+export function isConnectorApiClosed(): boolean {
+  return isApiClosed;
+}
+
+export function markConnectorApiReopening(): void {
+  isApiClosed = false;
 }
 
 export async function reconnectApi() {
@@ -176,11 +296,13 @@ function makeRequestToMaster<T extends keyof Methods>(
   fnName: T,
   rawArgs: any[],
 ): Promise<any> {
+  const closeEpoch = connectorCloseEpoch;
   if (!channel) {
     return callApiLocal(fnName, ...(rawArgs as MethodArgs<T>));
   }
 
-  const messageId = generateUniqueId();
+  const isSendMessageCall = fnName === 'sendMessage' || fnName === 'sendApiMessage';
+  const isSendMessageLocalCall = fnName === 'sendMessageLocal';
   const callArgs = [...rawArgs];
   let callback: AnyToVoidFunction | undefined;
   let withCallback = false;
@@ -190,43 +312,162 @@ function makeRequestToMaster<T extends keyof Methods>(
     callback = callArgs.pop() as AnyToVoidFunction;
   }
 
-  const requestState = { messageId, callback } as RequestState;
-  const promise = new Promise<any>((resolve, reject) => {
-    requestState.resolve = resolve;
-    requestState.reject = reject;
-  });
+  let rawWaitBeforeSend: Promise<void> | undefined;
+  let onSendSettled: (() => void) | undefined;
+  let onSendAborted: (() => void) | undefined;
+  let hasCommitBarrierWaitId = false;
 
-  if (callback) {
-    requestStatesByCallback.set(callback, requestState);
+  if (
+    (isSendMessageCall || isSendMessageLocalCall)
+    && callArgs.length > 0
+    && callArgs[0]
+    && typeof callArgs[0] === 'object'
+  ) {
+    const sendParams = callArgs[0] as Record<string, any>;
+    if (
+      'waitBeforeSend' in sendParams
+      || 'onSendSettled' in sendParams
+      || 'onSendAborted' in sendParams
+      || (isSendMessageLocalCall && ('commitBarrierId' in sendParams || 'commitBarrierWaitId' in sendParams))
+    ) {
+      const {
+        waitBeforeSend: extractedWait,
+        onSendSettled: extractedSettled,
+        onSendAborted: extractedAborted,
+        commitBarrierId,
+        commitBarrierWaitId,
+        ...restParams
+      } = sendParams;
+      if (extractedWait) {
+        rawWaitBeforeSend = Promise.resolve(extractedWait).catch(() => undefined);
+      }
+      if (isSendMessageCall && typeof extractedSettled === 'function') {
+        onSendSettled = extractedSettled;
+      }
+      if (isSendMessageCall && typeof extractedAborted === 'function') {
+        onSendAborted = extractedAborted;
+      }
+      if (isSendMessageCall) {
+        const cloneableParams: Record<string, any> = { ...restParams };
+        if (commitBarrierId !== undefined) {
+          cloneableParams.commitBarrierId = commitBarrierId;
+        }
+        if (commitBarrierWaitId !== undefined) {
+          cloneableParams.commitBarrierWaitId = commitBarrierWaitId;
+        }
+        hasCommitBarrierWaitId = Boolean(commitBarrierWaitId);
+        callArgs[0] = cloneableParams;
+      } else {
+        callArgs[0] = restParams;
+      }
+    }
   }
-  requestStates.set(messageId, requestState);
 
-  promise
-    .catch(() => undefined)
-    .finally(() => {
+  let settled = false;
+  const settleOnce = () => {
+    if (!settled) {
+      settled = true;
+      onSendSettled?.();
+    }
+  };
+  let abortedNotified = false;
+  const notifyAbortedOnce = onSendAborted
+    ? () => {
+      if (!abortedNotified) {
+        abortedNotified = true;
+        onSendAborted?.();
+      }
+    }
+    : undefined;
+
+  const dispatchToMaster = (): Promise<any> => {
+    const messageId = generateUniqueId();
+    const requestState = {
+      messageId,
+      callback,
+      onAborted: notifyAbortedOnce,
+    } as RequestState;
+    const promise = new Promise<any>((resolve, reject) => {
+      requestState.resolve = resolve;
+      requestState.reject = reject;
+    });
+
+    if (callback) {
+      requestStatesByCallback.set(callback, requestState);
+    }
+    requestStates.set(messageId, requestState);
+
+    promise
+      .catch(() => undefined)
+      .finally(() => {
+        requestStates.delete(messageId);
+        if (callback) {
+          requestStatesByCallback.delete(callback);
+        }
+        settleOnce();
+      });
+
+    try {
+      callApiOnMasterTab({
+        messageId,
+        name: fnName,
+        args: callArgs as MethodArgs<keyof Methods>,
+        ...(withCallback ? { withCallback: true } : {}),
+      });
+    } catch {
+      // Non-cloneable payload fallback: clean up pending state and execute locally
       requestStates.delete(messageId);
       if (callback) {
         requestStatesByCallback.delete(callback);
       }
-    });
-
-  try {
-    callApiOnMasterTab({
-      messageId,
-      name: fnName,
-      args: callArgs as MethodArgs<keyof Methods>,
-      ...(withCallback ? { withCallback: true } : {}),
-    });
-  } catch {
-    // Non-cloneable payload fallback: clean up pending state and execute locally
-    requestStates.delete(messageId);
-    if (callback) {
-      requestStatesByCallback.delete(callback);
+      const fallbackArgs = [...callArgs];
+      if (isSendMessageCall && fallbackArgs[0] && typeof fallbackArgs[0] === 'object') {
+        fallbackArgs[0] = {
+          ...(fallbackArgs[0] as Record<string, any>),
+          ...(rawWaitBeforeSend ? { waitBeforeSend: rawWaitBeforeSend } : {}),
+          ...(onSendSettled ? { onSendSettled: settleOnce } : {}),
+          ...(notifyAbortedOnce ? { onSendAborted: notifyAbortedOnce } : {}),
+        };
+      }
+      if (callback) {
+        fallbackArgs.push(callback);
+      }
+      return callApiLocal(fnName, ...(fallbackArgs as MethodArgs<T>)).finally(settleOnce);
     }
-    return callApiLocal(fnName, ...(rawArgs as MethodArgs<T>));
+
+    return promise;
+  };
+
+  if (isSendMessageCall && rawWaitBeforeSend && !hasCommitBarrierWaitId) {
+    return rawWaitBeforeSend.then(() => {
+      if (
+        connectorCloseEpoch !== closeEpoch
+        || (callback as ApiOnProgress | undefined)?.isCanceled
+        || (callback as ApiOnProgress | undefined)?.abortController?.signal.aborted
+      ) {
+        notifyAbortedOnce?.();
+        settleOnce();
+        return undefined;
+      }
+      if (isMasterTab) {
+        const localArgs = [...callArgs];
+        if (localArgs[0] && typeof localArgs[0] === 'object') {
+          localArgs[0] = {
+            ...(localArgs[0] as Record<string, any>),
+            ...(onSendSettled ? { onSendSettled: settleOnce } : {}),
+            ...(notifyAbortedOnce ? { onSendAborted: notifyAbortedOnce } : {}),
+          };
+        }
+        if (callback) {
+          localArgs.push(callback);
+        }
+        return callApi(fnName, ...(localArgs as MethodArgs<T>)).finally(settleOnce);
+      }
+      return dispatchToMaster();
+    });
   }
 
-  return promise;
+  return dispatchToMaster();
 }
 
 export function callApiLocal<T extends keyof Methods>(
@@ -250,14 +491,46 @@ export function callApiLocal<T extends keyof Methods>(
   if (masterMessageId && onProgress) {
     masterProgressCallbacks.set(masterMessageId, onProgress);
   }
+  if (onProgress) {
+    activeLocalProgressCallbacks.add(onProgress);
+  }
 
   const name = String(fnName);
-  const promise = dispatchFdbMethod(name, callArgs, onProgress);
+  let commitBarrierId: string | undefined;
+  if (
+    (name === 'sendMessage' || name === 'sendApiMessage')
+    && callArgs[0]
+    && typeof callArgs[0] === 'object'
+  ) {
+    const sendParams = callArgs[0] as Record<string, any>;
+    if (typeof sendParams.commitBarrierId === 'string' && sendParams.commitBarrierId) {
+      commitBarrierId = sendParams.commitBarrierId;
+      const commitBarrierWaitId = typeof sendParams.commitBarrierWaitId === 'string' && sendParams.commitBarrierWaitId
+        ? sendParams.commitBarrierWaitId
+        : undefined;
+      registerMasterCommitBarrier(commitBarrierId, commitBarrierWaitId);
+    }
+  }
+
   const cleanup = () => {
     if (masterMessageId) {
       masterProgressCallbacks.delete(masterMessageId);
     }
+    if (onProgress) {
+      activeLocalProgressCallbacks.delete(onProgress);
+    }
+    if (commitBarrierId) {
+      settleMasterCommitBarrier(commitBarrierId);
+    }
   };
+
+  let promise: Promise<any>;
+  try {
+    promise = dispatchFdbMethod(name, callArgs, onProgress);
+  } catch (err) {
+    cleanup();
+    return Promise.reject(err);
+  }
 
   if (AUTH_METHOD_NAMES.has(name)) {
     return promise.finally(cleanup) as EnsurePromise<MethodResponse<T>>;
@@ -332,15 +605,52 @@ export function cancelApiProgressMaster(messageId: string) {
   masterProgressCallbacks.delete(messageId);
 }
 
+export function cancelApiProgressBatchMaster(messageIds: string[]) {
+  if (!messageIds.length) return;
+  const callbacks: TaggedProgressCallback[] = [];
+  // Pass 1 (synchronous across all messageIds): mark every pending handle canceled BEFORE any abort fires
+  // so settling an upstream item's commit barrier in a microtask can never unblock a downstream item.
+  messageIds.forEach((messageId) => {
+    const cb = masterProgressCallbacks.get(messageId) as TaggedProgressCallback | undefined;
+    if (cb) {
+      cb.isCanceled = true;
+      cb.__isTeardownCancel = true;
+      callbacks.push(cb);
+    }
+  });
+  // Pass 2 (synchronous across all messageIds): detach handles and abort AbortControllers.
+  messageIds.forEach((messageId) => {
+    masterProgressCallbacks.delete(messageId);
+  });
+  callbacks.forEach((cb) => {
+    if (!cb.abortController && typeof AbortController !== 'undefined') {
+      cb.abortController = new AbortController();
+    }
+    try {
+      cb.abortController?.abort();
+    } catch {
+      // ignore abort listener errors during batch teardown
+    }
+  });
+}
+
 export function handleMethodResponse(data: {
   token?: number;
   messageId: string;
   response?: any;
+  isAborted?: boolean;
   error?: Pick<ApiError, 'message' | 'code' | 'hasErrorKey'> | { message?: string; code?: number | string };
 }) {
   if (data.token !== undefined && data.token !== getCurrentTabId()) return;
   const requestState = requestStates.get(data.messageId);
   if (requestState) {
+    if (data.isAborted) {
+      try {
+        requestState.onAborted?.();
+      } catch {
+        // ignore abort callback errors
+      }
+    }
     if (data.error) {
       requestState.reject(data.error);
     } else {

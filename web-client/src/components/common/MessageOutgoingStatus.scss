@@ -17,6 +17,14 @@
     height: 100%;
   }
 
+  .MessageOutgoingStatus--clickable {
+    cursor: pointer;
+  }
+
+  .Transition_slide-active .MessageOutgoingStatus--clickable {
+    pointer-events: auto;
+  }
+
   .MessageOutgoingStatus--failed::before {
     content: "";
 

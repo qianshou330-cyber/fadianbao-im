@@ -81,6 +81,7 @@ import { getPeerFullTitle, getPeerTitle } from '../../../global/helpers/peers';
 import { getEphemeralReplyInfo, getMessageReplyInfo, getStoryReplyInfo } from '../../../global/helpers/replies';
 import {
   selectActiveDownloads,
+  selectAlbumOutgoingStatus,
   selectAnimatedEmoji,
   selectCanAutoLoadMedia,
   selectCanAutoPlayMedia,
@@ -93,7 +94,6 @@ import {
   selectChatTranslationCacheKey,
   selectCurrentMiddleSearch,
   selectDefaultReaction,
-  selectEphemeralOutgoingStatus,
   selectForwardedSender,
   selectFullWebPageFromMessage,
   selectIsChatRestricted,
@@ -109,7 +109,6 @@ import {
   selectMessageSummary,
   selectMessageTranslation,
   selectMessageTranslationCacheKey,
-  selectOutgoingStatus,
   selectPeer,
   selectPeerStory,
   selectPerformanceSettingsValue,
@@ -2251,7 +2250,7 @@ export default memo(withGlobal<OwnProps>(
       isLastInDocumentGroup, shouldIgnoreSendFocus,
     } = ownProps;
     const {
-      id, chatId, viaBotId, guestChatViaId, isOutgoing, forwardInfo, transcriptionId, isPinned,
+      id, chatId, viaBotId, guestChatViaId, forwardInfo, transcriptionId, isPinned,
       viaBusinessBotId, effectId, paidMessageStars,
     } = message;
 
@@ -2493,11 +2492,9 @@ export default memo(withGlobal<OwnProps>(
         && loadingThread?.loadingChatId === repliesThreadInfo?.originChannelId
         && loadingThread?.loadingMessageId === repliesThreadInfo?.originMessageId,
       shouldWarnAboutFiles,
-      outgoingStatus: isOutgoing
-        ? message.isEphemeral
-          ? selectEphemeralOutgoingStatus(global, chatId, message.id)
-          : selectOutgoingStatus(global, chatId, threadId, message.id, messageListType)
-        : undefined,
+      outgoingStatus: selectAlbumOutgoingStatus(
+        global, chatId, threadId, message, messageListType, album, documentGroup,
+      ),
       uploadProgress: typeof uploadProgress === 'number' ? uploadProgress : undefined,
       focusDirection: isFocused ? focusDirection : undefined,
       noFocusHighlight: isFocused ? noFocusHighlight : undefined,

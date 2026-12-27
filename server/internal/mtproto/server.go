@@ -56,7 +56,7 @@ const (
 	maxFrameDecompressedBytes         = 12 << 20 // 12 MiB per frame cumulative decompression cap
 	maxMediaDimsEntries               = 10000
 	maxSlowModeEntries                = 10000
-	maxConcurrentUploadsPerUser       = 32
+	maxConcurrentUploadsPerUser       = 64
 	shardedRateLimiterMaxEntries      = 20000
 	maxMTProtoBatchIDs                = 200
 	defaultMaxConcurrentDH            = 128
@@ -66,6 +66,9 @@ const (
 	maxPtsCacheEntries                = 20000
 	pushWriteTimeout                  = 1500 * time.Millisecond
 	ossBackedUploadTTL                = 15 * time.Minute
+	sendMediaWorkerPoolSize           = 16
+	sendMediaQueueCapacity            = 128
+	invokeAfterWaitTimeout            = 30 * time.Second
 )
 
 var errEnvelopeLimitExceeded = errors.New("mtproto envelope limit exceeded")
@@ -102,15 +105,17 @@ type Gateway struct {
 	uploadsMu         sync.Mutex
 	uploads           map[uploadKey]*uploadBuffer
 	userUploadBytes   map[string]int64
-	userUploadCount   map[string]int // P2-1: concurrent active upload files per user (<= 32)
+	userUploadCount   map[string]int // P2-1 / SRV-4: concurrent active upload files per user (<= 64)
 	globalUploadBytes atomic.Int64
 	lastUploadSweep   atomic.Int64
 	mediaDims         map[string][2]int // goFileID -> [width, height] (capped at 10k)
 	mediaMetaCache    *mtMediaMetaCache
 
-	// Round 20: Zero-copy direct-OSS upload stub bridge (uid + mtproto_file_id -> ready MediaFile)
-	ossBackedMu      sync.Mutex
-	ossBackedUploads map[uploadKey]ossBackedUpload
+	// Round 20 / Stage 1 Iter3: Zero-copy direct-OSS upload stub bridge (uid + mtproto_file_id -> ready MediaFile)
+	// and per-uploadKey direct-thumb flight serialization (pure leaf lock, never held across I/O).
+	ossBackedMu         sync.Mutex
+	ossBackedUploads    map[uploadKey]ossBackedUpload
+	directThumbInFlight map[uploadKey]chan struct{}
 
 	// Round 20: Short-TTL (5s) positive auth cache eliminating 2x PG queries per saveBigFilePart
 	authCacheMu sync.RWMutex
@@ -198,8 +203,9 @@ type Gateway struct {
 	privacyCacheMu sync.RWMutex
 	privacyCache   map[string]cachedPrivacyEntry
 
-	// v4.6.5 (Round 14): 64-shard per-viewer DM push lock, 10s group create dedup, 10s status push throttle
+	// v4.6.5 (Round 14) / v4.6.20 (SRV-2b): 64-shard per-viewer DM push & per-channel album persistence locks, 10s group create dedup, 10s status push throttle
 	userPushMu         [userPushShardCount]sync.Mutex
+	channelPushMu      [userPushShardCount]sync.Mutex
 	groupCreateDedupMu sync.Mutex
 	groupCreateDedup   map[string]groupCreateDedupEntry
 	statusPushMu       sync.Mutex
@@ -230,9 +236,10 @@ type cachedAuthEntry struct {
 }
 
 type ossBackedUpload struct {
-	UID       string
-	MediaFile *models.MediaFile
-	ExpiresAt time.Time
+	UID             string
+	MediaFile       *models.MediaFile
+	IsolatedByThumb map[string]*models.MediaFile // key: "kind:thumbFID" for isolateDirectThumb 60s idempotency (SRV-3)
+	ExpiresAt       time.Time
 }
 
 type cachedPrivacyEntry struct {
@@ -513,14 +520,314 @@ func (p *connMediaPool) wait() {
 	}
 }
 
+// connSendMediaPool is a lazy-worker non-blocking bounded async execution pool (SRV-1a)
+// for media send/upload RPCs. Workers spawn on demand up to maxWorkers and exit cleanly when
+// the bounded FIFO queue drains; trySubmit never blocks the caller TCP read loop.
+type connSendMediaPool struct {
+	mu         sync.Mutex
+	closed     bool
+	maxWorkers int
+	maxQueue   int
+	active     int
+	queue      []func()
+	head       int
+	count      int
+	wg         sync.WaitGroup
+}
+
+func newConnSendMediaPool(maxWorkers, maxQueue int) *connSendMediaPool {
+	if maxWorkers <= 0 {
+		maxWorkers = sendMediaWorkerPoolSize
+	}
+	if maxQueue < 0 {
+		maxQueue = sendMediaQueueCapacity
+	}
+	return &connSendMediaPool{
+		maxWorkers: maxWorkers,
+		maxQueue:   maxQueue,
+	}
+}
+
+func (p *connSendMediaPool) trySubmit(fn func()) bool {
+	if p == nil {
+		if fn != nil {
+			fn()
+		}
+		return true
+	}
+	if fn == nil {
+		return true
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return false
+	}
+	if p.active < p.maxWorkers && p.count == 0 {
+		p.active++
+		p.wg.Add(1)
+		p.mu.Unlock()
+		go p.runWorker(fn)
+		return true
+	}
+	if p.count >= p.maxQueue {
+		p.mu.Unlock()
+		return false
+	}
+	if p.queue == nil {
+		p.queue = make([]func(), p.maxQueue)
+	}
+	tail := (p.head + p.count) % p.maxQueue
+	p.queue[tail] = fn
+	p.count++
+	if p.active < p.maxWorkers {
+		next := p.queue[p.head]
+		p.queue[p.head] = nil
+		p.head = (p.head + 1) % p.maxQueue
+		p.count--
+		p.active++
+		p.wg.Add(1)
+		p.mu.Unlock()
+		go p.runWorker(next)
+		return true
+	}
+	p.mu.Unlock()
+	return true
+}
+
+func (p *connSendMediaPool) runWorker(first func()) {
+	defer p.wg.Done()
+	task := first
+	for {
+		if task != nil {
+			func(fn func()) {
+				defer func() {
+					if rec := recover(); rec != nil {
+						log.Printf("[mtproto] sendMediaPool worker panic recovered: %v", rec)
+					}
+				}()
+				fn()
+			}(task)
+		}
+		p.mu.Lock()
+		if p.count == 0 {
+			p.active--
+			p.mu.Unlock()
+			return
+		}
+		task = p.queue[p.head]
+		p.queue[p.head] = nil
+		p.head = (p.head + 1) % p.maxQueue
+		p.count--
+		p.mu.Unlock()
+	}
+}
+
+func (p *connSendMediaPool) closeAndWait() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.wg.Wait()
+}
+
+// connRPCTracker tracks per-connection in-flight RPC msg_ids so InvokeAfterMsg / InvokeAfterMsgs
+// strictly serialize dependent RPCs (e.g., over-10 album Group 1 -> Group 2) with bounded 30s wait.
+type connRPCTracker struct {
+	mu       sync.Mutex
+	inFlight map[int64]chan struct{}
+}
+
+func newConnRPCTracker() *connRPCTracker {
+	return &connRPCTracker{
+		inFlight: make(map[int64]chan struct{}, 32),
+	}
+}
+
+func (t *connRPCTracker) begin(msgID int64) func() {
+	if t == nil || msgID == 0 {
+		return func() {}
+	}
+	ch := make(chan struct{})
+	t.mu.Lock()
+	if t.inFlight == nil {
+		t.inFlight = make(map[int64]chan struct{}, 32)
+	}
+	t.inFlight[msgID] = ch
+	t.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			if cur, ok := t.inFlight[msgID]; ok && cur == ch {
+				delete(t.inFlight, msgID)
+			}
+			t.mu.Unlock()
+			close(ch)
+		})
+	}
+}
+
+func (t *connRPCTracker) wait(ctx context.Context, selfMsgID int64, depIDs ...int64) error {
+	if t == nil || len(depIDs) == 0 {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return errRequestCanceled
+	}
+	var deadline time.Time
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for _, depID := range depIDs {
+		if depID == 0 || depID == selfMsgID {
+			continue
+		}
+		t.mu.Lock()
+		ch := t.inFlight[depID]
+		t.mu.Unlock()
+		if ch == nil {
+			continue
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return errRequestCanceled
+		}
+		select {
+		case <-ch:
+			continue
+		default:
+		}
+		if deadline.IsZero() {
+			deadline = time.Now().Add(invokeAfterWaitTimeout)
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return nil
+		}
+		if timer == nil {
+			timer = time.NewTimer(rem)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(rem)
+		}
+		if ctx != nil {
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return errRequestCanceled
+			case <-timer.C:
+				return nil
+			}
+		} else {
+			select {
+			case <-ch:
+			case <-timer.C:
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func (t *connRPCTracker) hasAnyActive() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	n := len(t.inFlight)
+	t.mu.Unlock()
+	return n > 0
+}
+
+func (t *connRPCTracker) hasAnyInFlight(selfMsgID int64, depIDs ...int64) bool {
+	if t == nil || len(depIDs) == 0 {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, depID := range depIDs {
+		if depID != 0 && depID != selfMsgID && t.inFlight[depID] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isMessageContainerPayload(raw []byte) bool {
+	if len(raw) < 4 {
+		return false
+	}
+	b := &bin.Buffer{Buf: raw}
+	for depth := 0; depth <= maxEnvelopeRecursionDepth; depth++ {
+		id, err := b.PeekID()
+		if err != nil {
+			return false
+		}
+		switch id {
+		case proto.MessageContainerTypeID:
+			return true
+		case proto.GZIPTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			packed, err := b.Bytes()
+			if err != nil {
+				return false
+			}
+			prefix, ok := gunzipPrefix(packed, maxPeekGunzipBytes)
+			if !ok {
+				return false
+			}
+			b = &bin.Buffer{Buf: prefix}
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func (g *Gateway) sendPoolSaturatedFloodWait(r *reqCtx, baseCtx context.Context) {
+	if g == nil || r == nil {
+		return
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if baseCtx.Err() != nil {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(baseCtx, pushWriteTimeout)
+	defer cancel()
+	errReq := *r
+	errReq.ctx = writeCtx
+	_ = g.sendRPCError(&errReq, 420, "FLOOD_WAIT_3")
+}
+
 type reqCtx struct {
 	ctx               context.Context
+	connCtx           context.Context
+	closeConn         func()
 	session           *liveSession
 	reqConn           *mtConn
 	msgID             int64
 	buf               *bin.Buffer
 	mediaPool         *connMediaPool
-	sendMediaPool     *connMediaPool
+	sendMediaPool     *connSendMediaPool
+	rpcTracker        *connRPCTracker
+	finishSelf        func()
 	withoutUpdates    bool
 	depth             int
 	decompressedBytes *atomic.Int64
@@ -540,22 +847,23 @@ type uploadPartLoc struct {
 }
 
 type uploadBuffer struct {
-	ioMu          sync.RWMutex // RLock for concurrent WriteAt; Lock for Close/Rename/cleanup (strict lock order: ioMu -> mu)
-	mu            sync.Mutex   // protects parts, partLocs, spillFile, spillPath, spillWriteOff, directLayout, totalParts, totalBytes, lastActiveAt
-	parts         map[int][]byte
-	partLocs      map[int]uploadPartLoc
-	spillFile     *os.File
-	spillPath     string
-	spillWriteOff int64
-	directLayout  bool
-	directPartSz  int
-	irregularPart bool
-	totalParts    int
-	totalBytes    int64
-	committing    int // guarded by Gateway.uploadsMu
-	inFlight      int // guarded by Gateway.uploadsMu
-	createdAt     time.Time
-	lastActiveAt  time.Time
+	ioMu           sync.RWMutex // RLock for concurrent WriteAt; Lock for Close/Rename/cleanup (strict lock order: ioMu -> mu)
+	mu             sync.Mutex   // protects parts, partLocs, spillFile, spillPath, spillWriteOff, directLayout, totalParts, totalBytes, lastActiveAt
+	parts          map[int][]byte
+	partLocs       map[int]uploadPartLoc
+	spillFile      *os.File
+	spillPath      string
+	spillWriteOff  int64
+	directLayout   bool
+	directPartSz   int
+	irregularPart  bool
+	totalParts     int
+	totalBytes     int64
+	committing     int  // guarded by Gateway.uploadsMu
+	inFlight       int  // guarded by Gateway.uploadsMu
+	releasePending bool // guarded by Gateway.uploadsMu (SRV-3: deferred release queued while committing/inFlight > 0)
+	createdAt      time.Time
+	lastActiveAt   time.Time
 }
 
 func (b *uploadBuffer) cleanup() {
@@ -1178,14 +1486,21 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 	}
 
 	connCtx, cancelConn := context.WithCancel(ctx)
+	var closeConnOnce sync.Once
+	closeConn := func() {
+		closeConnOnce.Do(func() {
+			cancelConn()
+			_ = conn.Close()
+		})
+	}
 	mediaPool := newConnMediaPool(connMediaWorkerPoolSize)
-	sendMediaPool := newConnMediaPool(4)
+	sendMediaPool := newConnSendMediaPool(sendMediaWorkerPoolSize, sendMediaQueueCapacity)
+	rpcTracker := newConnRPCTracker()
 	connSessions := make(map[sessionKey]struct{})
 	defer func() {
-		cancelConn()
-		_ = conn.Close()
+		closeConn()
 		mediaPool.wait()
-		sendMediaPool.wait()
+		sendMediaPool.closeAndWait()
 		for sk := range connSessions {
 			g.unregisterLiveSession(sk, conn)
 		}
@@ -1345,32 +1660,60 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 		reqData := append([]byte(nil), plain.Data()...)
 		rc := &reqCtx{
 			ctx:               withSessionDC(connCtx, g.connDC(sess)),
+			connCtx:           connCtx,
+			closeConn:         closeConn,
 			session:           sess,
 			reqConn:           conn,
 			msgID:             plain.MessageID,
 			buf:               &bin.Buffer{Buf: reqData},
 			mediaPool:         mediaPool,
 			sendMediaPool:     sendMediaPool,
+			rpcTracker:        rpcTracker,
 			decompressedBytes: &atomic.Int64{},
 		}
 		if isIdempotentMediaPayload(reqData) {
+			finish := rpcTracker.begin(rc.msgID)
+			rc.finishSelf = finish
 			mediaPool.submit(func() {
+				defer finish()
 				if err := g.dispatchEnvelope(rc); err != nil && !errors.Is(err, errRequestCanceled) {
 					log.Printf("[mtproto] dispatch err uid=%s: %v", sess.getUserUID(), err)
+					if errors.Is(err, errEnvelopeLimitExceeded) && rc.closeConn != nil {
+						rc.closeConn()
+					}
 				}
 			})
-		} else if isAsyncMediaSendPayload(reqData) {
-			sendMediaPool.submit(func() {
-				sendCtx, sendCancel := context.WithTimeout(withSessionDC(context.WithoutCancel(connCtx), g.connDC(sess)), 180*time.Second)
+		} else if isAsyncMediaSendPayload(reqData) || hasInFlightInvokeAfterDep(reqData, rc.msgID, rpcTracker) {
+			finish := rpcTracker.begin(rc.msgID)
+			rc.finishSelf = finish
+			submitted := sendMediaPool.trySubmit(func() {
+				defer finish()
+				sendCtx, sendCancel := context.WithTimeout(withSessionDC(connCtx, g.connDC(sess)), 180*time.Second)
 				defer sendCancel()
 				rc.ctx = sendCtx
 				if err := g.dispatchEnvelope(rc); err != nil && !errors.Is(err, errRequestCanceled) {
 					log.Printf("[mtproto] async media send err uid=%s: %v", sess.getUserUID(), err)
+					if errors.Is(err, errEnvelopeLimitExceeded) && rc.closeConn != nil {
+						rc.closeConn()
+					}
 				}
 			})
+			if !submitted {
+				finish()
+				g.sendPoolSaturatedFloodWait(rc, connCtx)
+			}
 		} else {
 			// Never block unrelated non-media RPCs (chat/pings/sync) behind in-flight media downloads!
-			if err := g.dispatchEnvelope(rc); err != nil && !errors.Is(err, errRequestCanceled) {
+			var finish func()
+			if !isMessageContainerPayload(reqData) {
+				finish = rpcTracker.begin(rc.msgID)
+				rc.finishSelf = finish
+			}
+			err := g.dispatchEnvelope(rc)
+			if finish != nil {
+				finish()
+			}
+			if err != nil && !errors.Is(err, errRequestCanceled) {
 				log.Printf("[mtproto] dispatch err uid=%s: %v", sess.getUserUID(), err)
 				if errors.Is(err, errEnvelopeLimitExceeded) {
 					return
@@ -3025,6 +3368,11 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 
 	switch id {
 	case proto.MessageContainerTypeID:
+		// Never keep an outer container's msgID registered in rpcTracker.inFlight while children run
+		// (even if wrapped in GzipPacked or another outer envelope).
+		if r.finishSelf != nil {
+			r.finishSelf()
+		}
 		// P0-D7: Validate container item count BEFORE proto.MessageContainer.Decode allocates slices.
 		if len(r.buf.Buf) < 8 {
 			return io.ErrUnexpectedEOF
@@ -3047,28 +3395,82 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 			bodyCopy := append([]byte(nil), m.Body...)
 			child := &reqCtx{
 				ctx:               r.ctx,
+				connCtx:           r.connCtx,
+				closeConn:         r.closeConn,
 				session:           r.session,
 				reqConn:           r.reqConn,
 				msgID:             m.ID,
 				buf:               &bin.Buffer{Buf: bodyCopy},
 				mediaPool:         r.mediaPool,
 				sendMediaPool:     r.sendMediaPool,
+				rpcTracker:        r.rpcTracker,
 				depth:             r.depth + 1,
 				decompressedBytes: r.decompressedBytes,
 			}
 			if r.mediaPool != nil && isIdempotentMediaPayload(bodyCopy) {
+				finish := r.rpcTracker.begin(child.msgID)
+				child.finishSelf = finish
+				if r.connCtx != nil {
+					child.ctx = withSessionDC(r.connCtx, g.connDC(r.session))
+				}
 				r.mediaPool.submit(func() {
-					_ = g.dispatchEnvelope(child)
+					defer finish()
+					if err := g.dispatchEnvelope(child); err != nil && !errors.Is(err, errRequestCanceled) {
+						uid := ""
+						if r.session != nil {
+							uid = r.session.getUserUID()
+						}
+						log.Printf("[mtproto] async container media err uid=%s: %v", uid, err)
+						if errors.Is(err, errEnvelopeLimitExceeded) && child.closeConn != nil {
+							child.closeConn()
+						}
+					}
 				})
-			} else if r.sendMediaPool != nil && isAsyncMediaSendPayload(bodyCopy) {
-				r.sendMediaPool.submit(func() {
-					sendCtx, sendCancel := context.WithTimeout(withSessionDC(context.WithoutCancel(r.ctx), g.connDC(r.session)), 180*time.Second)
+			} else if r.sendMediaPool != nil && (isAsyncMediaSendPayload(bodyCopy) || hasInFlightInvokeAfterDep(bodyCopy, child.msgID, r.rpcTracker)) {
+				finish := r.rpcTracker.begin(child.msgID)
+				child.finishSelf = finish
+				submitted := r.sendMediaPool.trySubmit(func() {
+					defer finish()
+					parentCtx := r.connCtx
+					if parentCtx == nil {
+						parentCtx = r.ctx
+					}
+					if parentCtx == nil {
+						parentCtx = context.Background()
+					}
+					sendCtx, sendCancel := context.WithTimeout(withSessionDC(parentCtx, g.connDC(r.session)), 180*time.Second)
 					defer sendCancel()
 					child.ctx = sendCtx
-					_ = g.dispatchEnvelope(child)
+					if err := g.dispatchEnvelope(child); err != nil && !errors.Is(err, errRequestCanceled) {
+						uid := ""
+						if r.session != nil {
+							uid = r.session.getUserUID()
+						}
+						log.Printf("[mtproto] async container media send err uid=%s: %v", uid, err)
+						if errors.Is(err, errEnvelopeLimitExceeded) && child.closeConn != nil {
+							child.closeConn()
+						}
+					}
 				})
+				if !submitted {
+					finish()
+					parentCtx := r.connCtx
+					if parentCtx == nil {
+						parentCtx = r.ctx
+					}
+					g.sendPoolSaturatedFloodWait(child, parentCtx)
+				}
 			} else {
-				if err := g.dispatchEnvelope(child); errors.Is(err, errEnvelopeLimitExceeded) {
+				var finish func()
+				if !isMessageContainerPayload(bodyCopy) {
+					finish = r.rpcTracker.begin(child.msgID)
+					child.finishSelf = finish
+				}
+				err := g.dispatchEnvelope(child)
+				if finish != nil {
+					finish()
+				}
+				if errors.Is(err, errEnvelopeLimitExceeded) {
 					return err
 				}
 			}
@@ -3076,7 +3478,8 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		return nil
 
 	case proto.GZIPTypeID:
-		// P0-D7: Bounded GZIP decompression (<= 12 MiB cumulative per frame) to neutralize zip bombs.
+		// P0-D7: Bounded streaming GZIP decompression (<= 12 MiB cumulative per frame) with per-chunk
+		// atomic accounting to eliminate concurrent MessageContainer decompression TOCTOU amplification.
 		if err := r.buf.ConsumeID(proto.GZIPTypeID); err != nil {
 			return err
 		}
@@ -3084,24 +3487,46 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if err != nil {
 			return err
 		}
-		rem := int64(maxFrameDecompressedBytes) - r.decompressedBytes.Load()
-		if rem <= 0 {
+		if r.decompressedBytes != nil && r.decompressedBytes.Load() >= maxFrameDecompressedBytes {
 			return fmt.Errorf("%w: decompressed byte budget exceeded", errEnvelopeLimitExceeded)
 		}
 		gzr, err := gzip.NewReader(bytes.NewReader(packed))
 		if err != nil {
 			return err
 		}
-		unpacked, readErr := io.ReadAll(io.LimitReader(gzr, rem+1))
-		_ = gzr.Close()
-		if readErr != nil {
-			return readErr
+		var out bytes.Buffer
+		var chunk [32 << 10]byte
+		for {
+			if r.ctx != nil && r.ctx.Err() != nil {
+				_ = gzr.Close()
+				return errRequestCanceled
+			}
+			n, readErr := gzr.Read(chunk[:])
+			if n > 0 {
+				if r.decompressedBytes != nil {
+					if r.decompressedBytes.Add(int64(n)) > maxFrameDecompressedBytes {
+						_ = gzr.Close()
+						return fmt.Errorf("%w: decompressed payload exceeds %d bytes", errEnvelopeLimitExceeded, maxFrameDecompressedBytes)
+					}
+				} else if int64(out.Len()+n) > maxFrameDecompressedBytes {
+					_ = gzr.Close()
+					return fmt.Errorf("%w: decompressed payload exceeds %d bytes", errEnvelopeLimitExceeded, maxFrameDecompressedBytes)
+				}
+				_, _ = out.Write(chunk[:n])
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				_ = gzr.Close()
+				return readErr
+			}
 		}
-		if int64(len(unpacked)) > rem || r.decompressedBytes.Add(int64(len(unpacked))) > maxFrameDecompressedBytes {
-			return fmt.Errorf("%w: decompressed payload exceeds %d bytes", errEnvelopeLimitExceeded, maxFrameDecompressedBytes)
+		if err := gzr.Close(); err != nil {
+			return err
 		}
 		r.depth++
-		r.buf = &bin.Buffer{Buf: unpacked}
+		r.buf = &bin.Buffer{Buf: out.Bytes()}
 		return g.dispatchEnvelope(r)
 
 	case mt.MsgsAckTypeID:
@@ -3225,7 +3650,11 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if _, err := r.buf.ID(); err != nil {
 			return err
 		}
-		if _, err := r.buf.Long(); err != nil {
+		depID, err := r.buf.Long()
+		if err != nil {
+			return err
+		}
+		if err := r.rpcTracker.wait(r.ctx, r.msgID, depID); err != nil {
 			return err
 		}
 		r.depth++
@@ -3242,10 +3671,19 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if n < 0 || n > maxInvokeAfterMsgs {
 			return fmt.Errorf("%w: invokeAfterMsgs count %d > %d", errEnvelopeLimitExceeded, n, maxInvokeAfterMsgs)
 		}
-		for i := 0; i < n; i++ {
-			if _, err := r.buf.Long(); err != nil {
-				return err
+		var depIDs []int64
+		if n > 0 {
+			depIDs = make([]int64, n)
+			for i := 0; i < n; i++ {
+				depID, err := r.buf.Long()
+				if err != nil {
+					return err
+				}
+				depIDs[i] = depID
 			}
+		}
+		if err := r.rpcTracker.wait(r.ctx, r.msgID, depIDs...); err != nil {
+			return err
 		}
 		r.depth++
 		return g.dispatchEnvelope(r)

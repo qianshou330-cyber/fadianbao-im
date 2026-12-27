@@ -132,7 +132,11 @@ import {
   selectThreadLocalStateParam,
   selectThreadReadState,
 } from '../../selectors/threads';
-import { handlePaidMessageSendError } from '../api/messages';
+import {
+  clearFailedSendParams,
+  clearFailedSendParamsByIds,
+  handlePaidMessageSendError,
+} from '../api/messages';
 
 const ANIMATION_DELAY = 350;
 const VIDEO_PROCESSING_NOTIFICATION_DELAY = 1000;
@@ -771,6 +775,7 @@ addActionHandler('apiUpdate', (global, actions, update): ActionReturnType => {
         chatId, localId, message, poll, webPages,
       } = update;
 
+      clearFailedSendParams(chatId, localId);
       global = updateListedAndViewportIds(global, message);
 
       const currentMessage = selectChatMessage(global, chatId, localId);
@@ -1724,6 +1729,7 @@ export function deleteThread<T extends GlobalState>(
 export function deleteMessages<T extends GlobalState>(
   global: T, chatId: string | undefined, ids: number[], actions: RequiredGlobalActions,
 ) {
+  clearFailedSendParamsByIds(chatId, ids);
   if (chatId) {
     global = deleteMessageWidgetStorage(global, chatId, ids);
   } else {

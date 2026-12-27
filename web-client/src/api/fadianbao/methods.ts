@@ -335,6 +335,68 @@ let defaultHistoryTtlSec = 0;
 let localMessageSeq = 0;
 let lastWebRtcCallStartAt = 0;
 
+type MasterCommitBarrierEntry = {
+  waitPromise?: Promise<void>;
+  chainPromise: Promise<void>;
+  settle: () => void;
+};
+
+const masterCommitBarriers = new Map<string, MasterCommitBarrierEntry>();
+let masterCommitBarrierEpoch = 0;
+
+export function registerMasterCommitBarrier(barrierId: string, waitForId?: string): void {
+  if (!barrierId || masterCommitBarriers.has(barrierId)) return;
+  const prevChain = waitForId ? masterCommitBarriers.get(waitForId)?.chainPromise : undefined;
+  let settled = false;
+  let resolveOwn!: () => void;
+  const ownPromise = new Promise<void>((resolve) => {
+    resolveOwn = resolve;
+  });
+  const settle = () => {
+    if (!settled) {
+      settled = true;
+      resolveOwn();
+    }
+  };
+  const chainPromise = prevChain
+    ? Promise.all([prevChain, ownPromise]).then(() => undefined)
+    : ownPromise;
+  const entry: MasterCommitBarrierEntry = {
+    waitPromise: prevChain,
+    chainPromise,
+    settle,
+  };
+  masterCommitBarriers.set(barrierId, entry);
+  void chainPromise.finally(() => {
+    if (masterCommitBarriers.get(barrierId) === entry) {
+      masterCommitBarriers.delete(barrierId);
+    }
+  });
+}
+
+export function getMasterCommitWaitPromise(barrierId: string): Promise<void> | undefined {
+  return masterCommitBarriers.get(barrierId)?.waitPromise;
+}
+
+export function getMasterCommitChainPromise(barrierId: string): Promise<void> | undefined {
+  return masterCommitBarriers.get(barrierId)?.chainPromise;
+}
+
+export function settleMasterCommitBarrier(barrierId?: string): void {
+  if (!barrierId) return;
+  masterCommitBarriers.get(barrierId)?.settle();
+}
+
+export function getMasterCommitBarrierCount(): number {
+  return masterCommitBarriers.size;
+}
+
+export function settleAllMasterCommitBarriers(): void {
+  masterCommitBarrierEpoch += 1;
+  masterCommitBarriers.forEach((entry) => entry.settle());
+  masterCommitBarriers.clear();
+}
+
 function buildPeerSettingsForUid(uid: string | undefined) {
   return fdbClient.buildPeerSettings(uid);
 }
@@ -718,6 +780,7 @@ export async function dispatchFdbMethod(
   args: any[],
   onProgress?: ApiOnProgress,
 ): Promise<any> {
+  const barrierEpoch = masterCommitBarrierEpoch;
   const v34Res = await dispatchFdbV34Method(fnName, args, onProgress);
   if (v34Res.handled) {
     return v34Res.value;
@@ -3256,29 +3319,65 @@ export async function dispatchFdbMethod(
     }
 
     case 'sendMessageLocal': {
+      if (masterCommitBarrierEpoch !== barrierEpoch) {
+        return undefined;
+      }
+      if (p?.location && !fdbFeatureFlags.isAllowed('allow_location_share')) {
+        return undefined;
+      }
+      if (p?.contact && !fdbFeatureFlags.isAllowed('allow_contact_share')) {
+        return undefined;
+      }
+      if (p?.audio && !fdbFeatureFlags.isAllowed('allow_send_file')) {
+        return undefined;
+      }
       return buildAndEmitLocalMessage(p);
     }
 
     case 'sendMessage':
     case 'sendApiMessage': {
-      const chat: ApiChat = p?.chat;
-      if (!chat?.id) return undefined;
-      if (p?.location && !fdbFeatureFlags.isAllowed('allow_location_share')) {
-        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用分享位置功能', isSlowMode: false } });
-        return undefined;
-      }
-      if (p?.contact && !fdbFeatureFlags.isAllowed('allow_contact_share')) {
-        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用分享名片功能', isSlowMode: false } });
-        return undefined;
-      }
-      if (p?.audio && !fdbFeatureFlags.isAllowed('allow_send_file')) {
-        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止发送文件', isSlowMode: false } });
-        return undefined;
-      }
-      const isScheduled = Boolean(p?.scheduledAt);
-      const existingLocal: ApiMessage | undefined = p?.localMessage || (args[1]?.id ? args[1] : undefined);
-      const localMessageArg: ApiMessage | undefined = existingLocal
-        || (!isScheduled ? buildAndEmitLocalMessage(p) : undefined);
+      const waitBeforeSend: Promise<void> | undefined = p?.waitBeforeSend
+        ? Promise.resolve(p.waitBeforeSend).catch(() => undefined)
+        : undefined;
+      const onSendSettled: (() => void) | undefined = typeof p?.onSendSettled === 'function'
+        ? p.onSendSettled
+        : undefined;
+      const commitBarrierId = typeof p?.commitBarrierId === 'string' && p.commitBarrierId
+        ? p.commitBarrierId
+        : undefined;
+      const commitBarrierWaitId = typeof p?.commitBarrierWaitId === 'string' && p.commitBarrierWaitId
+        ? p.commitBarrierWaitId
+        : undefined;
+
+      try {
+        if (masterCommitBarrierEpoch !== barrierEpoch) {
+          return undefined;
+        }
+        if (commitBarrierId) {
+          registerMasterCommitBarrier(commitBarrierId, commitBarrierWaitId);
+        }
+        const masterWaitBeforeSend: Promise<void> | undefined = commitBarrierId
+          ? getMasterCommitWaitPromise(commitBarrierId)
+          : (commitBarrierWaitId ? getMasterCommitChainPromise(commitBarrierWaitId) : undefined);
+
+        const chat: ApiChat = p?.chat;
+        if (!chat?.id) return undefined;
+        if (p?.location && !fdbFeatureFlags.isAllowed('allow_location_share')) {
+          fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用分享位置功能', isSlowMode: false } });
+          return undefined;
+        }
+        if (p?.contact && !fdbFeatureFlags.isAllowed('allow_contact_share')) {
+          fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用分享名片功能', isSlowMode: false } });
+          return undefined;
+        }
+        if (p?.audio && !fdbFeatureFlags.isAllowed('allow_send_file')) {
+          fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止发送文件', isSlowMode: false } });
+          return undefined;
+        }
+        const isScheduled = Boolean(p?.scheduledAt);
+        const existingLocal: ApiMessage | undefined = p?.localMessage || (args[1]?.id ? args[1] : undefined);
+        const localMessageArg: ApiMessage | undefined = existingLocal
+          || (!isScheduled ? buildAndEmitLocalMessage(p) : undefined);
 
       const reportProgress = (progress: number) => {
         if (!onProgress) return;
@@ -3327,6 +3426,9 @@ export async function dispatchFdbMethod(
               others_can_complete: Boolean(todoObj?.othersCanComplete ?? true),
             }),
           });
+          if (masterCommitBarrierEpoch !== barrierEpoch) {
+            return undefined;
+          }
           if (!todoRes?.todo || !todoRes.message_id) {
             throw new Error('创建待办清单失败');
           }
@@ -3401,6 +3503,9 @@ export async function dispatchFdbMethod(
               ...(closeDate ? { close_date: closeDate } : {}),
             }),
           });
+          if (masterCommitBarrierEpoch !== barrierEpoch) {
+            return undefined;
+          }
           if (!pollRes?.poll) {
             throw new Error('发起投票失败');
           }
@@ -3738,7 +3843,11 @@ export async function dispatchFdbMethod(
               || (isVoice ? 'voice.ogg' : isRoundVideo ? 'video_note.mp4' : isGifFile ? (rawMime.startsWith('video/') ? 'animation.mp4' : 'animation.gif') : isImage ? 'photo.jpg' : isVideo ? 'video.mp4' : 'file.bin');
             const durationMs = attachment.voice?.duration ? Math.max(1000, Math.round(attachment.voice.duration * 1000)) : 0;
 
-            const isUploadCanceled = () => Boolean(onProgress?.isCanceled || onProgress?.abortController?.signal.aborted);
+            const isUploadCanceled = () => Boolean(
+              onProgress?.isCanceled
+              || onProgress?.abortController?.signal.aborted
+              || masterCommitBarrierEpoch !== barrierEpoch,
+            );
             if (isUploadCanceled()) {
               throw new Error('上传已取消');
             }
@@ -3869,9 +3978,33 @@ export async function dispatchFdbMethod(
           }
         }
 
-        // Guard: NEVER proceed to send message if the user canceled the upload!
-        if (onProgress?.isCanceled || onProgress?.abortController?.signal.aborted) {
+        // Guard: NEVER proceed to send message if the user canceled the upload or closeApi tore down barriers!
+        if (
+          onProgress?.isCanceled
+          || onProgress?.abortController?.signal.aborted
+          || masterCommitBarrierEpoch !== barrierEpoch
+        ) {
           throw new Error('上传已取消');
+        }
+
+        // Sequential commit barrier: file uploads run concurrently above, while
+        // POST /api/v1/messages/send (or /api/v1/scheduled) commits in strict order
+        // so intra-group tg_msg_id span stays <= MAX_ALBUM_ID_DISTANCE (9).
+        if (waitBeforeSend || masterWaitBeforeSend) {
+          if (waitBeforeSend && masterWaitBeforeSend) {
+            await Promise.all([waitBeforeSend, masterWaitBeforeSend]);
+          } else if (waitBeforeSend) {
+            await waitBeforeSend;
+          } else if (masterWaitBeforeSend) {
+            await masterWaitBeforeSend;
+          }
+          if (
+            onProgress?.isCanceled
+            || onProgress?.abortController?.signal.aborted
+            || masterCommitBarrierEpoch !== barrierEpoch
+          ) {
+            throw new Error('上传已取消');
+          }
         }
 
         // Support Scheduled Messages when `scheduledAt` is specified
@@ -3898,6 +4031,9 @@ export async function dispatchFdbMethod(
               ...(isWhenOnline ? { send_when_online: true } : {}),
             }),
           });
+          if (masterCommitBarrierEpoch !== barrierEpoch) {
+            return undefined;
+          }
           if (!schedRes?.scheduled) {
             throw new Error('创建定时消息失败');
           }
@@ -3983,6 +4119,10 @@ export async function dispatchFdbMethod(
             }),
           });
 
+          if (masterCommitBarrierEpoch !== barrierEpoch) {
+            return undefined;
+          }
+
           if (!sendRes?.message) {
             throw new Error('服务端未确认消息发送');
           }
@@ -4037,13 +4177,16 @@ export async function dispatchFdbMethod(
           fdbClient.clearPendingClientMsg(clientMessageId);
         }
       } catch (err: any) {
+        const isCloseTeardown = masterCommitBarrierEpoch !== barrierEpoch
+          || Boolean((onProgress as { __isTeardownCancel?: boolean } | undefined)?.__isTeardownCancel);
         const isCanceled = Boolean(
           onProgress?.isCanceled
           || onProgress?.abortController?.signal.aborted
+          || isCloseTeardown
           || String(err?.message || '') === '上传已取消',
         );
         if (isCanceled) {
-          if (localMessageArg?.id) {
+          if (localMessageArg?.id && !isCloseTeardown) {
             retryClientMsgIdMap.delete(`${chat.id}:${localMessageArg.id}`);
           }
           return undefined;
@@ -4100,6 +4243,10 @@ export async function dispatchFdbMethod(
           });
         }
         return undefined;
+      }
+      } finally {
+        settleMasterCommitBarrier(commitBarrierId);
+        onSendSettled?.();
       }
     }
 
@@ -4972,6 +5119,9 @@ export async function dispatchFdbMethod(
 
     case 'forwardMessages':
     case 'forwardApiMessages': {
+      if (masterCommitBarrierEpoch !== barrierEpoch) {
+        return undefined;
+      }
       if (!fdbFeatureFlags.isAllowed('allow_forward_messages') || fdbFeatureFlags.isAllowed('global_protect_content')) {
         fdbClient.showToast('管理员已禁止转发消息');
         return false;
@@ -5002,9 +5152,15 @@ export async function dispatchFdbMethod(
             hide_sender: Boolean(p?.withoutAuthor),
           }),
         });
+        if (masterCommitBarrierEpoch !== barrierEpoch) {
+          return undefined;
+        }
         fdbClient.ensureChatListedInActive(toChat.id);
         return true;
       } catch (err: any) {
+        if (masterCommitBarrierEpoch !== barrierEpoch) {
+          return undefined;
+        }
         const errCode = err instanceof FdbApiError ? err.code : String(err?.code || '');
         const isRestricted = errCode === 'CHAT_FORWARDS_RESTRICTED'
           || String(err?.message || '').includes('CHAT_FORWARDS_RESTRICTED')

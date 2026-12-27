@@ -43,7 +43,14 @@ import { interruptWebLogin, rejectWebLogin, resolveWebLogin } from '../../../uti
 import { webLoginHandoffPromise } from '../../../util/webLoginHandoff';
 import { forceWebsync } from '../../../util/websync';
 import {
-  callApi, callApiLocal, closeApi, initApi, setShouldEnableDebugLog,
+  callApi,
+  callApiLocal,
+  closeApi,
+  getConnectorCloseEpoch,
+  initApi,
+  initReadOnlyApi,
+  markConnectorApiReopening,
+  setShouldEnableDebugLog,
 } from '../../../api/gramjs';
 import { removeGlobalFromCache, removeSharedStateFromCache } from '../../cache';
 import {
@@ -67,6 +74,8 @@ addActionHandler('initApi', async (global, actions): Promise<void> => {
   isInitializingApi = true;
   try {
     if (global.passcode.isScreenLocked || checkSessionLocked()) return;
+    if (!selectTabState(global, getCurrentTabId())?.isMasterTab) return;
+    markConnectorApiReopening();
     if (!await webLoginHandoffPromise) rejectWebLogin();
     if (consumeInvalidWebLogin()) rejectWebLogin(true);
     interruptWebLogin();
@@ -338,10 +347,23 @@ addActionHandler('disconnect', (): ActionReturnType => {
   void callApiLocal('disconnect');
 });
 
-addActionHandler('destroyConnection', (): ActionReturnType => {
+addActionHandler('destroyConnection', (global, actions): ActionReturnType => {
   if (getPendingWebLogin()) {
     interruptWebLogin();
-    void closeApi(false);
+    const closePromise = closeApi(false);
+    const demotionCloseEpoch = getConnectorCloseEpoch();
+    void closePromise.then(async () => {
+      await Promise.resolve();
+      if (getConnectorCloseEpoch() !== demotionCloseEpoch) return;
+      global = getGlobal();
+      if (
+        !global.passcode.isScreenLocked
+        && !checkSessionLocked()
+        && !selectTabState(global, getCurrentTabId())?.isMasterTab
+      ) {
+        void initReadOnlyApi(actions.apiUpdate);
+      }
+    });
     return;
   }
   void callApiLocal('destroy', true, true);

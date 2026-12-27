@@ -1000,6 +1000,11 @@ export type SendMessageParams = {
   forwardParams?: ForwardMessagesParams;
   isStoryReply?: boolean;
   suggestedMedia?: MediaContent;
+  waitBeforeSend?: Promise<void>;
+  onSendSettled?: () => void;
+  onSendAborted?: () => void;
+  commitBarrierId?: string;
+  commitBarrierWaitId?: string;
 };
 
 export type ForwardedLocalMessagesSlice = {

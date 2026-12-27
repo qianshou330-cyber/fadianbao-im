@@ -3,6 +3,7 @@ package mtproto
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -1250,8 +1251,9 @@ func TestRound2LiveSessionsConcurrencyAndAuthKeyIsolation(t *testing.T) {
 			break
 		}
 	}
-	if !tgerr.Is(capErr, "FILE_PART_TOO_BIG") {
-		t.Fatalf("P0-4: expected FILE_PART_TOO_BIG when exceeding 64 MB per-user upload cap, got: %v", capErr)
+	var te *tgerr.Error
+	if !errors.As(capErr, &te) || te.Code != 420 || te.Message != "FLOOD_WAIT_3" {
+		t.Fatalf("P0-4/SRV-4: expected 420 FLOOD_WAIT_3 when exceeding 64 MB per-user upload cap, got: %v", capErr)
 	}
 	// Verify bin package import is clean and unused-free
 	_ = bin.Buffer{}

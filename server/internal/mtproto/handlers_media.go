@@ -133,10 +133,18 @@ const (
 	maxPerUserUploadBufBytes  = 2 * 1024 * 1024 * 1024 // 2 GB per user hard cap (spilled to temp disk files > 4 MB)
 	maxGlobalUploadBufBytes   = 8 * 1024 * 1024 * 1024 // 8 GB global in-flight disk/RAM cap
 	maxUploadPartIndex        = 65536
-	directUploadPartSize      = 512 * 1024 // standard Telegram saveBigFilePart uniform chunk size
-	directUploadMinParts      = 8          // >= 4 MiB immediately opens direct-offset temp file
-	ossBackedUploadMaxEntries = 4096
+	directUploadPartSize          = 512 * 1024 // standard Telegram saveBigFilePart uniform chunk size
+	directUploadMinParts          = 8          // >= 4 MiB immediately opens direct-offset temp file
+	ossBackedUploadMaxEntries     = 4096
+	ossBackedUploadIdempotencyTTL = 60 * time.Second
 )
+
+func detachedCommitContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+}
 
 // RegisterDirectUploadMedia binds a direct-to-OSS / CDN-chunked MediaFile to an MTProto file_id
 // scoped strictly to uid (15-min TTL) so the immediately-following messages.sendMedia(InputFileBig)
@@ -185,19 +193,223 @@ func (g *Gateway) peekDirectUploadMedia(uid string, mtprotoFileID int64) *models
 	now := time.Now()
 	g.ossBackedMu.Lock()
 	entry, ok := g.ossBackedUploads[key]
-	if ok && (entry.MediaFile == nil || entry.UID != uid || now.After(entry.ExpiresAt)) {
-		if now.After(entry.ExpiresAt) {
+	if !ok || entry.MediaFile == nil || entry.UID != uid || now.After(entry.ExpiresAt) {
+		if ok && now.After(entry.ExpiresAt) {
 			delete(g.ossBackedUploads, key)
 		}
 		g.ossBackedMu.Unlock()
 		return nil
 	}
+	cp := *entry.MediaFile
 	g.ossBackedMu.Unlock()
-	if !ok {
+	return &cp
+}
+
+// syncDirectUploadMediaMetadata propagates updated thumbnail/poster/OSS-sync fields back into
+// an active direct-upload stub using copy-on-write so 60s idempotent retries never overwrite
+// mediaMetaCache with stale empty ThumbKey/PosterKey (SRV-3).
+func (g *Gateway) syncDirectUploadMediaMetadata(uid string, mtprotoFileID int64, mf *models.MediaFile) {
+	if g == nil || strings.TrimSpace(uid) == "" || mtprotoFileID == 0 || mf == nil {
+		return
+	}
+	key := uploadKey{UploaderUID: uid, FileID: mtprotoFileID}
+	now := time.Now()
+	g.ossBackedMu.Lock()
+	if entry, ok := g.ossBackedUploads[key]; ok && entry.UID == uid && entry.MediaFile != nil && !now.After(entry.ExpiresAt) && entry.MediaFile.FileID == mf.FileID {
+		updated := *entry.MediaFile
+		if mf.ThumbKey != "" {
+			updated.ThumbKey = mf.ThumbKey
+			updated.ThumbSizeBytes = mf.ThumbSizeBytes
+		}
+		if mf.PosterKey != "" {
+			updated.PosterKey = mf.PosterKey
+			updated.PosterSizeBytes = mf.PosterSizeBytes
+		}
+		updated.OSSSynced = mf.OSSSynced
+		updated.LocalEvicted = mf.LocalEvicted
+		entry.MediaFile = &updated
+		g.ossBackedUploads[key] = entry
+	}
+	g.ossBackedMu.Unlock()
+}
+
+// peekIsolatedDirectUploadMedia returns a copy of a previously isolated thumb-bearing MediaFile
+// bound to (uid, mtprotoFileID, isoKey) so 60s retries of handleUploadMedia/sendMultiMedia return
+// the exact same MediaFile with its attached thumbnail intact and zero duplicate DB rows (SRV-3).
+func (g *Gateway) peekIsolatedDirectUploadMedia(uid string, mtprotoFileID int64, isoKey string) *models.MediaFile {
+	if g == nil || strings.TrimSpace(uid) == "" || mtprotoFileID == 0 || isoKey == "" {
 		return nil
 	}
-	cp := *entry.MediaFile
+	key := uploadKey{UploaderUID: uid, FileID: mtprotoFileID}
+	now := time.Now()
+	g.ossBackedMu.Lock()
+	entry, ok := g.ossBackedUploads[key]
+	if !ok || entry.UID != uid || now.After(entry.ExpiresAt) || entry.IsolatedByThumb == nil {
+		g.ossBackedMu.Unlock()
+		return nil
+	}
+	isoMF := entry.IsolatedByThumb[isoKey]
+	if isoMF == nil {
+		g.ossBackedMu.Unlock()
+		return nil
+	}
+	cp := *isoMF
+	g.ossBackedMu.Unlock()
 	return &cp
+}
+
+// acquireDirectThumbFlight serializes concurrent direct-upload custom-thumb attachments sharing the
+// same (uid, mtproto_file_id) so overlapping handleUploadMedia retries never race to create duplicate
+// isolated DB rows, drop thumbs, or overwrite mediaMetaCache with stale empty ThumbKey/PosterKey.
+// g.ossBackedMu remains a pure leaf lock and is NEVER held while waiting or during I/O (Iter3 P1-2).
+func (g *Gateway) acquireDirectThumbFlight(ctx context.Context, key uploadKey) (func(), bool, error) {
+	if g == nil || strings.TrimSpace(key.UploaderUID) == "" || key.FileID == 0 {
+		return func() {}, false, nil
+	}
+	waited := false
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, waited, errRequestCanceled
+		}
+		g.ossBackedMu.Lock()
+		if ch := g.directThumbInFlight[key]; ch != nil {
+			g.ossBackedMu.Unlock()
+			if ctx != nil {
+				select {
+				case <-ch:
+					waited = true
+				case <-ctx.Done():
+					return nil, waited, errRequestCanceled
+				}
+			} else {
+				<-ch
+				waited = true
+			}
+			continue
+		}
+		if g.directThumbInFlight == nil {
+			g.directThumbInFlight = make(map[uploadKey]chan struct{})
+		}
+		ch := make(chan struct{})
+		g.directThumbInFlight[key] = ch
+		g.ossBackedMu.Unlock()
+
+		var once sync.Once
+		release := func() {
+			once.Do(func() {
+				g.ossBackedMu.Lock()
+				if cur, ok := g.directThumbInFlight[key]; ok && cur == ch {
+					delete(g.directThumbInFlight, key)
+				}
+				g.ossBackedMu.Unlock()
+				close(ch)
+			})
+		}
+		return release, waited, nil
+	}
+}
+
+func mergeDirectThumbMeta(dst, src *models.MediaFile) {
+	if dst == nil || src == nil || dst.FileID != src.FileID {
+		return
+	}
+	adopted := false
+	if dst.ThumbKey == "" && src.ThumbKey != "" {
+		dst.ThumbKey = src.ThumbKey
+		dst.ThumbSizeBytes = src.ThumbSizeBytes
+		adopted = true
+	}
+	if dst.PosterKey == "" && src.PosterKey != "" {
+		dst.PosterKey = src.PosterKey
+		dst.PosterSizeBytes = src.PosterSizeBytes
+		adopted = true
+	}
+	if adopted {
+		dst.OSSSynced = src.OSSSynced
+		dst.LocalEvicted = src.LocalEvicted
+	}
+}
+
+// putMediaFileCachePreservingThumb atomically inserts/updates mf in mediaMetaCache while merging
+// any already-cached non-empty ThumbKey/PosterKey into mf under c.mu (pure leaf lock), closing
+// the TOCTOU window where a concurrent thumb-less direct-upload call could regress mediaMetaCache.
+func (g *Gateway) putMediaFileCachePreservingThumb(mf *models.MediaFile) {
+	if g == nil || g.mediaMetaCache == nil || mf == nil || mf.FileID == "" {
+		return
+	}
+	c := g.mediaMetaCache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[mf.FileID]; ok {
+		entry := el.Value.(*mtMediaCacheEntry)
+		if mf.ThumbKey == "" || mf.PosterKey == "" {
+			mergeDirectThumbMeta(mf, &entry.val)
+		}
+		entry.val = *mf
+		c.order.MoveToFront(el)
+		return
+	}
+	el := c.order.PushFront(&mtMediaCacheEntry{key: mf.FileID, val: *mf})
+	c.items[mf.FileID] = el
+	for c.order.Len() > c.cap {
+		back := c.order.Back()
+		if back == nil {
+			break
+		}
+		c.order.Remove(back)
+		delete(c.items, back.Value.(*mtMediaCacheEntry).key)
+	}
+}
+
+// storeIsolatedDirectUploadMedia records a copy of an isolated thumb-bearing MediaFile on the
+// active direct-upload stub under g.ossBackedMu so 60s retries are idempotent without retaining
+// g.uploads[thumbFID] (SRV-3).
+func (g *Gateway) storeIsolatedDirectUploadMedia(uid string, mtprotoFileID int64, isoKey string, mf *models.MediaFile) {
+	if g == nil || strings.TrimSpace(uid) == "" || mtprotoFileID == 0 || isoKey == "" || mf == nil {
+		return
+	}
+	key := uploadKey{UploaderUID: uid, FileID: mtprotoFileID}
+	now := time.Now()
+	g.ossBackedMu.Lock()
+	if entry, ok := g.ossBackedUploads[key]; ok && entry.UID == uid && !now.After(entry.ExpiresAt) {
+		if entry.IsolatedByThumb == nil {
+			entry.IsolatedByThumb = make(map[string]*models.MediaFile, 2)
+		}
+		if cur, exists := entry.IsolatedByThumb[isoKey]; exists {
+			if cur != nil && cur.FileID == mf.FileID {
+				cp := *mf
+				entry.IsolatedByThumb[isoKey] = &cp
+				g.ossBackedUploads[key] = entry
+			}
+		} else if len(entry.IsolatedByThumb) < 16 {
+			cp := *mf
+			entry.IsolatedByThumb[isoKey] = &cp
+			g.ossBackedUploads[key] = entry
+		}
+	}
+	g.ossBackedMu.Unlock()
+}
+
+// shortenDirectUploadMediaTTL clamps an existing direct-upload stub's ExpiresAt to at most
+// now+ttl (never extending an already-shorter TTL) so retried messages.uploadMedia calls within
+// the 60s idempotency window succeed cleanly while stale stubs expire promptly (SRV-3).
+func (g *Gateway) shortenDirectUploadMediaTTL(uid string, mtprotoFileID int64, ttl time.Duration) {
+	if g == nil || strings.TrimSpace(uid) == "" || mtprotoFileID == 0 || ttl <= 0 {
+		return
+	}
+	key := uploadKey{UploaderUID: uid, FileID: mtprotoFileID}
+	now := time.Now()
+	newExp := now.Add(ttl)
+	g.ossBackedMu.Lock()
+	if entry, ok := g.ossBackedUploads[key]; ok && entry.UID == uid {
+		if now.After(entry.ExpiresAt) {
+			delete(g.ossBackedUploads, key)
+		} else if newExp.Before(entry.ExpiresAt) {
+			entry.ExpiresAt = newExp
+			g.ossBackedUploads[key] = entry
+		}
+	}
+	g.ossBackedMu.Unlock()
 }
 
 // consumeDirectUploadMedia removes a direct-upload stub strictly owned by uid after send/persist succeeds.
@@ -209,14 +421,18 @@ func (g *Gateway) consumeDirectUploadMedia(uid string, mtprotoFileID int64) *mod
 	now := time.Now()
 	g.ossBackedMu.Lock()
 	entry, ok := g.ossBackedUploads[key]
+	var cp models.MediaFile
+	valid := ok && entry.MediaFile != nil && entry.UID == uid && !now.After(entry.ExpiresAt)
+	if valid {
+		cp = *entry.MediaFile
+	}
 	if ok && entry.UID == uid {
 		delete(g.ossBackedUploads, key)
 	}
 	g.ossBackedMu.Unlock()
-	if !ok || entry.MediaFile == nil || entry.UID != uid || now.After(entry.ExpiresAt) {
+	if !valid {
 		return nil
 	}
-	cp := *entry.MediaFile
 	return &cp
 }
 
@@ -232,6 +448,72 @@ func (g *Gateway) consumeDirectUploadMediaFromInputMedia(uid string, mediaIn tg.
 	case *tg.InputMediaUploadedDocument:
 		if fid := inputFileIDOf(m.File); fid != 0 {
 			g.consumeDirectUploadMedia(uid, fid)
+		}
+	}
+}
+
+// evictUploadBufferLocked cleans up buf and removes key from g.uploads + byte/count accounting.
+// Caller MUST hold g.uploadsMu and verify buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf.
+// Preserves global lock order: uploadsMu -> buf.ioMu -> buf.mu.
+func (g *Gateway) evictUploadBufferLocked(key uploadKey, buf *uploadBuffer) {
+	buf.ioMu.Lock()
+	buf.mu.Lock()
+	freed := buf.totalBytes
+	buf.cleanup()
+	buf.mu.Unlock()
+	buf.ioMu.Unlock()
+	delete(g.uploads, key)
+	g.decUserUploadCountLocked(key.UploaderUID)
+	if freed > 0 {
+		g.globalUploadBytes.Add(-freed)
+		if g.userUploadBytes != nil {
+			g.userUploadBytes[key.UploaderUID] -= freed
+			if g.userUploadBytes[key.UploaderUID] <= 0 {
+				delete(g.userUploadBytes, key.UploaderUID)
+			}
+		}
+	}
+}
+
+// releaseUploadBuffer cleans up and removes a deferred upload buffer strictly after Phase 2 commits,
+// obeying the global lock order: uploadsMu -> buf.ioMu -> buf.mu (SRV-3). If another goroutine is
+// still unwinding a concurrent commit/read/part write (committing > 0 || inFlight > 0), marks
+// buf.releasePending = true so the last unwinding goroutine performs cleanup with zero slot/FD/spill leak.
+func (g *Gateway) releaseUploadBuffer(uid string, fileID int64) {
+	if g == nil || strings.TrimSpace(uid) == "" || fileID == 0 {
+		return
+	}
+	key := uploadKey{UploaderUID: uid, FileID: fileID}
+	g.uploadsMu.Lock()
+	buf, ok := g.uploads[key]
+	if ok && buf != nil {
+		buf.releasePending = true
+		if buf.committing == 0 && buf.inFlight == 0 {
+			g.evictUploadBufferLocked(key, buf)
+		}
+	}
+	g.uploadsMu.Unlock()
+}
+
+// releaseUploadedInputMedia releases both main file and optional thumbnail upload buffers
+// for an InputMedia after Phase 2 message persistence succeeds (SRV-3).
+func (g *Gateway) releaseUploadedInputMedia(uid string, mediaIn tg.InputMediaClass) {
+	if g == nil || strings.TrimSpace(uid) == "" || mediaIn == nil {
+		return
+	}
+	switch m := mediaIn.(type) {
+	case *tg.InputMediaUploadedPhoto:
+		if fid := inputFileIDOf(m.File); fid != 0 {
+			g.releaseUploadBuffer(uid, fid)
+		}
+	case *tg.InputMediaUploadedDocument:
+		if fid := inputFileIDOf(m.File); fid != 0 {
+			g.releaseUploadBuffer(uid, fid)
+		}
+		if thumb, ok := m.GetThumb(); ok && thumb != nil {
+			if tid := inputFileIDOf(thumb); tid != 0 {
+				g.releaseUploadBuffer(uid, tid)
+			}
 		}
 	}
 }
@@ -272,9 +554,9 @@ func isDirectUploadCompatible(mf *models.MediaFile, targetKind, targetDefaultMim
 		return (dk == "voice" || dk == "audio") && (strings.HasPrefix(dm, "audio/") || dm == "application/ogg")
 	case "gif":
 		if dk == "gif" {
-			return true
+			return dm == "image/gif" || strings.HasPrefix(dm, "video/")
 		}
-		if (dk == "video" || dk == "video_note") && dm == "video/mp4" {
+		if (dk == "video" || dk == "video_note") && strings.HasPrefix(dm, "video/") {
 			return true
 		}
 		return (dk == "image" || dk == "photo") && dm == "image/gif"
@@ -499,7 +781,7 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 	g.uploadsMu.Lock()
 	buf, ok := g.uploads[key]
 	if !ok || buf == nil {
-		// P2-1: Limit concurrent in-flight upload files per user (<= 32) to prevent upload map/FD exhaustion.
+		// P2-1 / SRV-4: Limit concurrent in-flight upload files per user (<= 64) to prevent upload map/FD exhaustion.
 		if g.userUploadCount == nil {
 			g.userUploadCount = make(map[string]int)
 		}
@@ -521,6 +803,7 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 
 	var appliedDelta int64
 	evictOversize := false
+	partFailed := true
 	defer func() {
 		g.uploadsMu.Lock()
 		buf.inFlight--
@@ -534,20 +817,31 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 				delete(g.userUploadBytes, uploaderUID)
 			}
 		}
-		if evictOversize && buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf {
+		// SRV-4 / SRV-3: Evict on oversize error, pending deferred release, OR when a failing part
+		// leaves a brand-new empty 0-part slot (prevents 60-minute slot leaks without destroying
+		// valid partially-uploaded buffers on transient 420).
+		if (evictOversize || partFailed || buf.releasePending) && buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf {
 			buf.ioMu.Lock()
 			buf.mu.Lock()
-			freed := buf.totalBytes
-			buf.cleanup()
+			shouldEvict := evictOversize || buf.releasePending || (partFailed && buf.totalBytes == 0 && len(buf.parts) == 0 && len(buf.partLocs) == 0)
+			var freed int64
+			if shouldEvict {
+				freed = buf.totalBytes
+				buf.cleanup()
+			}
 			buf.mu.Unlock()
 			buf.ioMu.Unlock()
-			delete(g.uploads, key)
-			g.decUserUploadCountLocked(uploaderUID)
-			if freed > 0 {
-				g.globalUploadBytes.Add(-freed)
-				g.userUploadBytes[uploaderUID] -= freed
-				if g.userUploadBytes[uploaderUID] <= 0 {
-					delete(g.userUploadBytes, uploaderUID)
+			if shouldEvict {
+				delete(g.uploads, key)
+				g.decUserUploadCountLocked(uploaderUID)
+				if freed > 0 {
+					g.globalUploadBytes.Add(-freed)
+					if g.userUploadBytes != nil {
+						g.userUploadBytes[uploaderUID] -= freed
+						if g.userUploadBytes[uploaderUID] <= 0 {
+							delete(g.userUploadBytes, uploaderUID)
+						}
+					}
 				}
 			}
 		}
@@ -555,8 +849,8 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 	}()
 
 	// Hold ioMu.RLock across the part write so multiple concurrent parts can execute WriteAt
-	// in parallel while commit/cleanup waits via ioMu.Lock() (strict lock order: ioMu -> mu).
-	// Registered AFTER the outer defer so LIFO guarantees ioMu.RUnlock() runs before evictOversize.
+	// in parallel while commit/cleanup waits via ioMu.Lock() (strict lock order: uploadsMu -> ioMu -> mu).
+	// Registered AFTER the outer defer so LIFO guarantees ioMu.RUnlock() runs before eviction.
 	buf.ioMu.RLock()
 	defer buf.ioMu.RUnlock()
 
@@ -578,7 +872,7 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 	}
 	if curUserBytes+delta > maxUserBytes {
 		buf.mu.Unlock()
-		return tgerr.New(400, "FILE_PART_TOO_BIG")
+		return tgerr.New(420, "FLOOD_WAIT_3")
 	}
 	if g.globalUploadBytes.Load()+delta > maxGlobalUploadBufBytes {
 		buf.mu.Unlock()
@@ -642,6 +936,7 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 				}
 			}
 			if buf.spillWriteOff+int64(len(data)) > maxBytes*2+uploadSpillThresholdBytes {
+				evictOversize = true
 				buf.mu.Unlock()
 				return tgerr.New(400, "FILE_TOO_BIG")
 			}
@@ -677,6 +972,7 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 		buf.totalBytes += finalDelta
 		buf.lastActiveAt = now
 		appliedDelta = finalDelta
+		partFailed = false
 		buf.mu.Unlock()
 		return nil
 	}
@@ -689,6 +985,7 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 	buf.totalBytes = newTotal
 	buf.lastActiveAt = now
 	appliedDelta = delta
+	partFailed = false
 	buf.mu.Unlock()
 	return nil
 }
@@ -748,6 +1045,10 @@ func inputFileIDOf(in tg.InputFileClass) int64 {
 }
 
 func (g *Gateway) readUploadedFileBytes(uploaderUID string, in tg.InputFileClass, maxBytes int64) ([]byte, error) {
+	return g.readUploadedFileBytesOpts(uploaderUID, in, maxBytes, false)
+}
+
+func (g *Gateway) readUploadedFileBytesOpts(uploaderUID string, in tg.InputFileClass, maxBytes int64, deferCleanup bool) ([]byte, error) {
 	if in == nil {
 		return nil, nil
 	}
@@ -777,24 +1078,8 @@ func (g *Gateway) readUploadedFileBytes(uploaderUID string, in tg.InputFileClass
 	defer func() {
 		g.uploadsMu.Lock()
 		buf.committing--
-		if committed && buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf {
-			buf.ioMu.Lock()
-			buf.mu.Lock()
-			freed := buf.totalBytes
-			buf.cleanup()
-			buf.mu.Unlock()
-			buf.ioMu.Unlock()
-			delete(g.uploads, key)
-			g.decUserUploadCountLocked(uploaderUID)
-			if freed > 0 {
-				g.globalUploadBytes.Add(-freed)
-				if g.userUploadBytes != nil {
-					g.userUploadBytes[uploaderUID] -= freed
-					if g.userUploadBytes[uploaderUID] <= 0 {
-						delete(g.userUploadBytes, uploaderUID)
-					}
-				}
-			}
+		if (buf.releasePending || (committed && !deferCleanup)) && buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf {
+			g.evictUploadBufferLocked(key, buf)
 		}
 		g.uploadsMu.Unlock()
 	}()
@@ -969,6 +1254,22 @@ func (g *Gateway) commitInputFileWithPreCheck(
 	skipDedup bool,
 	preCommitCheck func(headBytes []byte, directMF *models.MediaFile) error,
 ) (*models.MediaFile, int, int, error) {
+	return g.commitInputFileWithPreCheckOpts(ctx, uploaderUID, in, thumbIn, kind, defaultMime, skipDedup, preCommitCheck, false)
+}
+
+func (g *Gateway) commitInputFileWithPreCheckOpts(
+	ctx context.Context,
+	uploaderUID string,
+	in tg.InputFileClass,
+	thumbIn tg.InputFileClass,
+	kind, defaultMime string,
+	skipDedup bool,
+	preCommitCheck func(headBytes []byte, directMF *models.MediaFile) error,
+	deferCleanup bool,
+) (*models.MediaFile, int, int, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, 0, 0, errRequestCanceled
+	}
 	var fileID int64
 	var partsCount int
 	var fileName string
@@ -1006,7 +1307,46 @@ func (g *Gateway) commitInputFileWithPreCheck(
 		if skipDedup && (directMF.UploaderUID != uploaderUID || isPublicMTProtoMediaKind(directMF.Kind) || strings.EqualFold(directMF.Kind, "avatar") || strings.EqualFold(directMF.Kind, "story")) {
 			return nil, 0, 0, tgerr.New(403, "MEDIA_INVALID")
 		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, 0, 0, errRequestCanceled
+		}
+		if !skipDedup && thumbIn != nil && !strings.EqualFold(kind, "voice") {
+			releaseFlight, _, fErr := g.acquireDirectThumbFlight(ctx, uploadKey{UploaderUID: uploaderUID, FileID: fileID})
+			if fErr != nil {
+				return nil, 0, 0, fErr
+			}
+			defer releaseFlight()
+			// Re-peek unconditionally after acquiring flight so any Call 1 that completed either while
+			// we waited on directThumbInFlight OR while we were inside checkTTLMediaReuseBlocked / preCommitCheck
+			// is immediately reflected on directMF; if the stub was hard-consumed or expired while waiting,
+			// reject cleanly instead of bypassing hard-consume or inserting duplicate orphan rows (Iter3 P1-2).
+			refreshed := g.peekDirectUploadMedia(uploaderUID, fileID)
+			if refreshed == nil {
+				if kind == "image" || kind == "avatar" {
+					return nil, 0, 0, tgerr.New(400, "PHOTO_INVALID")
+				}
+				return nil, 0, 0, tgerr.New(400, "FILE_INVALID")
+			}
+			directMF = refreshed
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, 0, 0, errRequestCanceled
+		}
 		isolateDirectThumb := thumbIn != nil && (strings.EqualFold(kind, "file") || strings.EqualFold(kind, "sticker"))
+		thumbFID := inputFileIDOf(thumbIn)
+		isoKey := ""
+		if !skipDedup && isolateDirectThumb && thumbFID != 0 {
+			isoKey = fmt.Sprintf("%s:%d", strings.ToLower(strings.TrimSpace(kind)), thumbFID)
+			if existingIso := g.peekIsolatedDirectUploadMedia(uploaderUID, fileID, isoKey); existingIso != nil {
+				if !deferCleanup {
+					g.releaseUploadBuffer(uploaderUID, thumbFID)
+				}
+				_ = g.idMap.FileID(existingIso.FileID)
+				g.setMediaDims(existingIso.FileID, existingIso.Width, existingIso.Height)
+				g.putMediaFileCache(existingIso)
+				return existingIso, existingIso.Width, existingIso.Height, nil
+			}
+		}
 		if skipDedup || isolateDirectThumb {
 			// R27-Iter4 / R28-Iter9 (BreakI): Never bind a view-once (TTL) message OR a thumb-bearing
 			// file/sticker onto a shared/deduped direct-upload file_id; allocate an isolated MediaFile
@@ -1028,38 +1368,104 @@ func (g *Gateway) commitInputFileWithPreCheck(
 			directMF = &cloned
 		}
 		if thumbIn != nil && !strings.EqualFold(kind, "voice") {
-			if tb, tErr := g.readUploadedFileBytes(uploaderUID, thumbIn, 2<<20); tErr == nil && validateMTProtoThumbBytes(tb) {
-				mediaDir := g.mediaDirPath()
-				if err := os.MkdirAll(mediaDir, 0o755); err == nil {
-					tKey := directMF.FileID + ".thumb.jpg"
-					if wErr := os.WriteFile(filepath.Join(mediaDir, tKey), tb, 0o644); wErr == nil {
-						changed := false
-						if directMF.ThumbKey == "" {
-							directMF.ThumbKey = tKey
-							directMF.ThumbSizeBytes = int64(len(tb))
-							changed = true
+			isVideoDirect := strings.EqualFold(directMF.Kind, "video") || strings.EqualFold(directMF.Kind, "video_note") || strings.EqualFold(directMF.Kind, "roundvideo")
+			needThumbAttach := directMF.ThumbKey == "" || (isVideoDirect && directMF.PosterKey == "")
+			if !needThumbAttach {
+				if !deferCleanup && thumbFID != 0 {
+					g.releaseUploadBuffer(uploaderUID, thumbFID)
+				}
+			} else if tb, tErr := g.readUploadedFileBytesOpts(uploaderUID, thumbIn, 2<<20, true); tErr == nil {
+				if validateMTProtoThumbBytes(tb) {
+					mediaDir := g.mediaDirPath()
+					if err := os.MkdirAll(mediaDir, 0o755); err == nil {
+						prevThumbKey := directMF.ThumbKey
+						prevPosterKey := directMF.PosterKey
+						tKey := directMF.FileID + ".thumb.jpg"
+						tKeyPath := filepath.Join(mediaDir, tKey)
+						cleanupNewThumb := func() {
+							if prevThumbKey != tKey && prevPosterKey != tKey {
+								_ = os.Remove(tKeyPath)
+							}
 						}
-						if directMF.PosterKey == "" && (strings.EqualFold(directMF.Kind, "video") || strings.EqualFold(directMF.Kind, "video_note") || strings.EqualFold(directMF.Kind, "roundvideo")) {
-							directMF.PosterKey = tKey
-							directMF.PosterSizeBytes = int64(len(tb))
-							changed = true
+						if ctx != nil && ctx.Err() != nil {
+							return nil, 0, 0, errRequestCanceled
 						}
-						if changed {
-							directMF.OSSSynced = false
-							directMF.LocalEvicted = false
-							_ = g.store.MarkMediaOSSSynced(ctx, directMF.FileID, false)
-							_ = g.store.UpdateMediaFileMetadata(ctx, directMF)
-							if g.apiSrv != nil {
-								g.apiSrv.SyncMediaFileToOSS(ctx, directMF)
+						if wErr := os.WriteFile(tKeyPath, tb, 0o644); wErr == nil {
+							changed := false
+							if directMF.ThumbKey == "" {
+								directMF.ThumbKey = tKey
+								directMF.ThumbSizeBytes = int64(len(tb))
+								changed = true
+							}
+							if directMF.PosterKey == "" && isVideoDirect {
+								directMF.PosterKey = tKey
+								directMF.PosterSizeBytes = int64(len(tb))
+								changed = true
+							}
+							if changed {
+								if ctx != nil && ctx.Err() != nil {
+									cleanupNewThumb()
+									return nil, 0, 0, errRequestCanceled
+								}
+								directMF.OSSSynced = false
+								directMF.LocalEvicted = false
+								if g.store != nil {
+									if ossErr := g.store.MarkMediaOSSSynced(ctx, directMF.FileID, false); ossErr != nil {
+										cleanupNewThumb()
+										if ctx != nil && ctx.Err() != nil {
+											return nil, 0, 0, errRequestCanceled
+										}
+										return nil, 0, 0, ossErr
+									}
+									if updErr := g.store.UpdateMediaFileMetadata(ctx, directMF); updErr != nil {
+										cleanupNewThumb()
+										if ctx != nil && ctx.Err() != nil {
+											return nil, 0, 0, errRequestCanceled
+										}
+										return nil, 0, 0, updErr
+									}
+								}
+								// Publish updated metadata immediately after DB write succeeds (BEFORE synchronous OSS upload)
+								// so any concurrent reader observes ThumbKey/PosterKey/IsolatedByThumb immediately.
+								if !skipDedup && !isolateDirectThumb {
+									g.syncDirectUploadMediaMetadata(uploaderUID, fileID, directMF)
+								}
+								if isoKey != "" && directMF.ThumbKey != "" {
+									g.storeIsolatedDirectUploadMedia(uploaderUID, fileID, isoKey, directMF)
+								}
+								if g.apiSrv != nil {
+									g.apiSrv.SyncMediaFileToOSS(ctx, directMF)
+								}
+								if !skipDedup && !isolateDirectThumb {
+									g.syncDirectUploadMediaMetadata(uploaderUID, fileID, directMF)
+								}
 							}
 						}
 					}
 				}
+				if !deferCleanup && thumbFID != 0 {
+					g.releaseUploadBuffer(uploaderUID, thumbFID)
+				}
+			}
+		}
+		if isoKey != "" && directMF.ThumbKey != "" {
+			g.storeIsolatedDirectUploadMedia(uploaderUID, fileID, isoKey, directMF)
+		}
+		// Defense-in-depth (Iter3 P2-1): before updating mediaMetaCache for shared direct uploads
+		// (including thumb-less direct video calls), merge any fresher ThumbKey/PosterKey from the
+		// live direct stub or mediaMetaCache so cache entries never regress to empty keys.
+		if !skipDedup && !isolateDirectThumb && (directMF.ThumbKey == "" || directMF.PosterKey == "") {
+			if refreshed := g.peekDirectUploadMedia(uploaderUID, fileID); refreshed != nil {
+				mergeDirectThumbMeta(directMF, refreshed)
 			}
 		}
 		_ = g.idMap.FileID(directMF.FileID)
 		g.setMediaDims(directMF.FileID, directMF.Width, directMF.Height)
-		g.putMediaFileCache(directMF)
+		if !skipDedup && !isolateDirectThumb {
+			g.putMediaFileCachePreservingThumb(directMF)
+		} else {
+			g.putMediaFileCache(directMF)
+		}
 		return directMF, directMF.Width, directMF.Height, nil
 	}
 
@@ -1076,27 +1482,13 @@ func (g *Gateway) commitInputFileWithPreCheck(
 	g.uploadsMu.Unlock()
 
 	committed := false
+	forceEvict := false
 	defer func() {
 		g.uploadsMu.Lock()
 		buf.committing--
-		if committed && buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf {
-			buf.ioMu.Lock()
-			buf.mu.Lock()
-			freed := buf.totalBytes
-			buf.cleanup()
-			buf.mu.Unlock()
-			buf.ioMu.Unlock()
-			delete(g.uploads, key)
-			g.decUserUploadCountLocked(uploaderUID)
-			if freed > 0 {
-				g.globalUploadBytes.Add(-freed)
-				if g.userUploadBytes != nil {
-					g.userUploadBytes[uploaderUID] -= freed
-					if g.userUploadBytes[uploaderUID] <= 0 {
-						delete(g.userUploadBytes, uploaderUID)
-					}
-				}
-			}
+		shouldCleanup := forceEvict || buf.releasePending || (committed && !deferCleanup)
+		if shouldCleanup && buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf {
+			g.evictUploadBufferLocked(key, buf)
 		}
 		g.uploadsMu.Unlock()
 	}()
@@ -1140,7 +1532,9 @@ func (g *Gateway) commitInputFileWithPreCheck(
 				diskLocs[i] = loc
 				totalLen += int64(loc.length)
 			}
-			if buf.directLayout && !buf.irregularPart && buf.directPartSz > 0 && buf.spillPath != "" {
+			// SRV-3: MUST disable destructive os.Rename whenever deferCleanup == true so spilled >=4 MiB
+			// buffers remain intact on disk if a later album item fails or the client disconnects mid-Phase-1.
+			if !deferCleanup && buf.directLayout && !buf.irregularPart && buf.directPartSz > 0 && buf.spillPath != "" {
 				contiguous := true
 				var expectedOff int64
 				for i := 0; i < partsCount; i++ {
@@ -1186,7 +1580,7 @@ func (g *Gateway) commitInputFileWithPreCheck(
 	// Optional client-uploaded thumbnail (e.g., JPEG/PNG/WebP preview for GIF or video; never voice)
 	var uploadedThumbBytes []byte
 	if thumbIn != nil && !strings.EqualFold(kind, "voice") {
-		if tb, tErr := g.readUploadedFileBytes(uploaderUID, thumbIn, 2<<20); tErr == nil && validateMTProtoThumbBytes(tb) {
+		if tb, tErr := g.readUploadedFileBytesOpts(uploaderUID, thumbIn, 2<<20, deferCleanup); tErr == nil && validateMTProtoThumbBytes(tb) {
 			uploadedThumbBytes = tb
 		}
 	}
@@ -1385,6 +1779,9 @@ func (g *Gateway) commitInputFileWithPreCheck(
 			}
 		}
 
+		if ctx != nil && ctx.Err() != nil {
+			return nil, 0, 0, errRequestCanceled
+		}
 		finalName, mimeType, ext := normalizeCommittedMediaMeta(kind, defaultMime, api.SanitizeFilename(fileName), headBytes)
 		finalName = api.SanitizeFilename(finalName)
 		goFileID := "m_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
@@ -1458,7 +1855,7 @@ func (g *Gateway) commitInputFileWithPreCheck(
 					}
 				}
 				if !restored {
-					committed = true
+					forceEvict = true
 				}
 				return nil, 0, 0, renameErr
 			}
@@ -1484,7 +1881,7 @@ func (g *Gateway) commitInputFileWithPreCheck(
 			if dimErr := api.ValidateImageFileDimensions(fullPath); errors.Is(dimErr, api.ErrImageTooLarge) ||
 				((isImageMime || isRasterKind) && errors.Is(dimErr, api.ErrImageInvalidHeader)) {
 				_ = os.Remove(fullPath)
-				committed = true
+				forceEvict = true
 				return nil, 0, 0, tgerr.New(400, "IMAGE_PROCESS_FAILED")
 			}
 		}
@@ -1615,9 +2012,15 @@ func (g *Gateway) commitInputFileWithPreCheck(
 			CreatedAt:      time.Now(),
 		}
 		api.PopulateMediaDerivativeSizes(mediaDir, mf)
-		if err := g.store.SaveMediaFile(ctx, mf); err != nil {
-			// P1-SRV-5: On DB failure after canDirectRename, attempt to roll back the spill file so retries
-			// still have all parts intact; if rollback is not possible, mark committed=true to avoid quota leak!
+		var saveErr error
+		if ctx != nil && ctx.Err() != nil {
+			saveErr = errRequestCanceled
+		} else {
+			saveErr = g.store.SaveMediaFile(ctx, mf)
+		}
+		if saveErr != nil {
+			// P1-SRV-5: On DB failure or cancellation after canDirectRename, attempt to roll back the spill file so retries
+			// still have all parts intact; if rollback is not possible, mark forceEvict=true to avoid quota leak!
 			if canDirectRename {
 				restored := false
 				if origSpillPath != "" && fullPath == origFullPath {
@@ -1637,12 +2040,12 @@ func (g *Gateway) commitInputFileWithPreCheck(
 				}
 				if !restored {
 					_ = os.Remove(fullPath)
-					committed = true
+					forceEvict = true
 				}
 			} else {
 				_ = os.Remove(fullPath)
 			}
-			return nil, 0, 0, err
+			return nil, 0, 0, saveErr
 		}
 		if skipDedup && g.store != nil {
 			_ = g.store.SetSystemKV(ctx, "ttl_media_file:"+mf.FileID, uploaderUID)
@@ -1740,6 +2143,9 @@ func (g *Gateway) commitInputFileWithPreCheck(
 		}
 	}
 
+	if ctx != nil && ctx.Err() != nil {
+		return nil, 0, 0, errRequestCanceled
+	}
 	finalName, mimeType, ext := normalizeCommittedMediaMeta(kind, defaultMime, api.SanitizeFilename(fileName), headBytes)
 	finalName = api.SanitizeFilename(finalName)
 	goFileID := "m_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
@@ -1881,6 +2287,10 @@ func (g *Gateway) commitInputFileWithPreCheck(
 		CreatedAt:      time.Now(),
 	}
 	api.PopulateMediaDerivativeSizes(mediaDir, mf)
+	if ctx != nil && ctx.Err() != nil {
+		_ = os.Remove(fullPath)
+		return nil, 0, 0, errRequestCanceled
+	}
 	if err := g.store.SaveMediaFile(ctx, mf); err != nil {
 		_ = os.Remove(fullPath)
 		return nil, 0, 0, err
@@ -2433,9 +2843,9 @@ func (g *Gateway) buildFileUploadPreCommitCheck(
 	}
 }
 
-// isGIFUploadedDocument detects GIF / silent looping animation uploads across Desktop, Android, and iOS
-// (image/gif MIME, or video/* with NosoundVideo/DocumentAttributeAnimated/.gif — excluding stickers/voice/round videos
-// and NEVER classifying static image/png, image/jpeg, image/webp, image/bmp, or application/pdf as GIF).
+// isGIFUploadedDocument detects GIF / explicit animated document uploads across Desktop, Android, and iOS
+// (image/gif MIME, or video/* with DocumentAttributeAnimated/.gif — excluding stickers/voice/round videos
+// and ordinary muted videos carrying NosoundVideo without DocumentAttributeAnimated, SRV-5).
 func isGIFUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
 	if media == nil || media.ForceFile {
 		return false
@@ -2478,7 +2888,7 @@ func isGIFUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
 		return true
 	}
 	if strings.HasPrefix(mt, "video/") {
-		return media.NosoundVideo || hasAnimated || hasGifExt
+		return hasAnimated || hasGifExt
 	}
 	return false
 }
@@ -2527,6 +2937,9 @@ func isImageUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
 // handleUploadMedia handles messages.uploadMedia#14967978 (required for official Telegram Desktop
 // multi-photo albums / sendMultiMedia and pre-uploaded media references).
 func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.MessagesUploadMediaRequest) (bin.Encoder, bool, error) {
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return nil, true, errRequestCanceled
+	}
 	dcID := g.sessionDC(r)
 	switch media := req.Media.(type) {
 	case *tg.InputMediaUploadedPhoto:
@@ -2538,8 +2951,14 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		if isTTL && !g.isFeatureAllowed(r.ctx, me, "allow_auto_delete") {
 			return nil, true, tgerr.New(403, "AUTO_DELETE_DISABLED_BY_ADMIN")
 		}
-		mf, w, h, err := g.commitInputFileWithThumbOpts(r.ctx, me.UID, media.File, nil, "image", "image/jpeg", isTTL)
+		if r.ctx != nil && r.ctx.Err() != nil {
+			return nil, true, errRequestCanceled
+		}
+		mf, w, h, err := g.commitInputFileWithPreCheckOpts(r.ctx, me.UID, media.File, nil, "image", "image/jpeg", isTTL, nil, true)
 		if err != nil {
+			if errors.Is(err, errRequestCanceled) || (r.ctx != nil && r.ctx.Err() != nil) {
+				return nil, true, errRequestCanceled
+			}
 			log.Printf("[mtproto] handleUploadMedia photo commitInputFile failed uid=%s err=%v", me.UID, err)
 			var rpcErr *tgerr.Error
 			if errors.As(err, &rpcErr) {
@@ -2547,10 +2966,18 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 			}
 			return nil, true, tgerr.New(400, "PHOTO_INVALID")
 		}
-		if isTTL && g.store != nil {
-			_ = g.store.SetSystemKV(r.ctx, "ttl_media_file:"+mf.FileID, me.UID)
+		if r.ctx != nil && r.ctx.Err() != nil {
+			return nil, true, errRequestCanceled
 		}
-		g.consumeDirectUploadMedia(me.UID, inputFileIDOf(media.File))
+		commitCtx, commitCancel := detachedCommitContext(r.ctx)
+		defer commitCancel()
+		if isTTL && g.store != nil {
+			_ = g.store.SetSystemKV(commitCtx, "ttl_media_file:"+mf.FileID, me.UID)
+		}
+		g.releaseUploadedInputMedia(me.UID, req.Media)
+		// SRV-3: Clamp direct-upload stub TTL to 60s idempotency window (instead of immediate hard delete)
+		// so retried messages.uploadMedia calls on the same mtproto_file_id succeed cleanly.
+		g.shortenDirectUploadMediaTTL(me.UID, inputFileIDOf(media.File), ossBackedUploadIdempotencyTTL)
 		pid := g.idMap.FileIDNotEqual(mf.FileID, inputFileIDOf(media.File))
 		mPhoto := &tg.MessageMediaPhoto{
 			Photo: g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID),
@@ -2642,8 +3069,14 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 				}
 			}
 		}
-		mf, w, h, err := g.commitInputFileWithPreCheck(r.ctx, me.UID, media.File, thumbIn, kind, media.MimeType, isTTL, g.buildFileUploadPreCommitCheck(r.ctx, me, nil, kind, media))
+		if r.ctx != nil && r.ctx.Err() != nil {
+			return nil, true, errRequestCanceled
+		}
+		mf, w, h, err := g.commitInputFileWithPreCheckOpts(r.ctx, me.UID, media.File, thumbIn, kind, media.MimeType, isTTL, g.buildFileUploadPreCommitCheck(r.ctx, me, nil, kind, media), true)
 		if err != nil {
+			if errors.Is(err, errRequestCanceled) || (r.ctx != nil && r.ctx.Err() != nil) {
+				return nil, true, errRequestCanceled
+			}
 			log.Printf("[mtproto] handleUploadMedia doc commitInputFile failed uid=%s kind=%s mime=%s err=%v", me.UID, kind, media.MimeType, err)
 			var rpcErr *tgerr.Error
 			if errors.As(err, &rpcErr) {
@@ -2651,10 +3084,18 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 			}
 			return nil, true, tgerr.New(400, "FILE_INVALID")
 		}
-		if isTTL && g.store != nil {
-			_ = g.store.SetSystemKV(r.ctx, "ttl_media_file:"+mf.FileID, me.UID)
+		if r.ctx != nil && r.ctx.Err() != nil {
+			return nil, true, errRequestCanceled
 		}
-		g.consumeDirectUploadMedia(me.UID, inputFileIDOf(media.File))
+		commitCtx, commitCancel := detachedCommitContext(r.ctx)
+		defer commitCancel()
+		if isTTL && g.store != nil {
+			_ = g.store.SetSystemKV(commitCtx, "ttl_media_file:"+mf.FileID, me.UID)
+		}
+		g.releaseUploadedInputMedia(me.UID, req.Media)
+		// SRV-3: Clamp direct-upload stub TTL to 60s idempotency window (instead of immediate hard delete)
+		// so retried messages.uploadMedia calls on the same mtproto_file_id succeed cleanly.
+		g.shortenDirectUploadMediaTTL(me.UID, inputFileIDOf(media.File), ossBackedUploadIdempotencyTTL)
 		// Strictly guarantee returned docID != client's uploaded InputFile.ID so tdesktop clears uploadingData!
 		did := g.idMap.FileIDNotEqual(mf.FileID, inputFileIDOf(media.File))
 		var attrs []tg.DocumentAttributeClass

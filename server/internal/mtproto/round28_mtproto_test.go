@@ -496,8 +496,8 @@ func TestRound28_LIVE02_SixRPCsAndDecision5Quotas(t *testing.T) {
 
 	// ---- Decision #5 Quotas in help.getAppConfig ----
 	kv := appConfigKV(t, gw, s1)
-	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.19" {
-		t.Fatalf("expected fdb_version=4.6.19, got %#v", kv["fdb_version"])
+	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.20" {
+		t.Fatalf("expected fdb_version=4.6.20, got %#v", kv["fdb_version"])
 	}
 	for k, want := range map[string]float64{
 		"dialogs_pinned_limit_default":        20,

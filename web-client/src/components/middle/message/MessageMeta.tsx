@@ -18,6 +18,7 @@ import renderText from '../../common/helpers/renderText';
 
 import useFlag from '../../../hooks/useFlag';
 import useLang from '../../../hooks/useLang';
+import useLastCallback from '../../../hooks/useLastCallback';
 
 import AnimatedCounter from '../../common/AnimatedCounter';
 import Icon from '../../common/icons/Icon';
@@ -65,11 +66,20 @@ const MessageMeta = ({
   paidMessageStars,
   isMessagePrimaryEditedDateEnabled,
 }: OwnProps) => {
-  const { showNotification } = getActions();
+  const { showNotification, retrySendMessage } = getActions();
 
   const [isActivated, markActivated] = useFlag();
 
   const lang = useLang();
+
+  const handleFailedClick = useLastCallback((e: React.SyntheticEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    retrySendMessage({
+      chatId: message.chatId,
+      messageId: message.id,
+      groupedId: message.groupedId,
+    });
+  });
 
   function handleImportedClick(e: React.MouseEvent) {
     e.stopPropagation();
@@ -226,7 +236,10 @@ const MessageMeta = ({
         {date}
       </span>
       {outgoingStatus && (
-        <MessageOutgoingStatus status={outgoingStatus} />
+        <MessageOutgoingStatus
+          status={outgoingStatus}
+          onFailedClick={outgoingStatus === 'failed' && !message.isScheduled ? handleFailedClick : undefined}
+        />
       )}
       {renderQuickReactionButton && renderQuickReactionButton()}
     </span>

@@ -617,12 +617,12 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		return g.handleUploadMedia(r, me, &req)
 
-	case 0x519bc2b1: // Android legacy messages.uploadMedia#519bc2b1 peer:InputPeer media:InputMedia
+	case legacyMessagesUploadMediaRequestTypeID: // Android legacy messages.uploadMedia#519bc2b1 peer:InputPeer media:InputMedia
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
 		}
-		if err := r.buf.ConsumeID(0x519bc2b1); err != nil {
+		if err := r.buf.ConsumeID(legacyMessagesUploadMediaRequestTypeID); err != nil {
 			return nil, true, err
 		}
 		peer, err := tg.DecodeInputPeer(r.buf)
@@ -676,16 +676,15 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if len(req.MultiMedia) > api.MaxAlbumItems {
 			return nil, true, tgerr.New(400, "MESSAGE_TOO_LONG")
 		}
-		for _, item := range req.MultiMedia {
+		rids := make([]int64, len(req.MultiMedia))
+		for i, item := range req.MultiMedia {
 			if err := validateMTProtoMessageAndEntities(item.Message, true, item.Entities); err != nil {
 				return nil, true, err
 			}
+			rids[i] = item.RandomID
 		}
-		var firstRandID int64
-		if len(req.MultiMedia) > 0 {
-			firstRandID = req.MultiMedia[0].RandomID
-		}
-		res, sendErr := g.doWithRandomID(r.ctx, me.UID, firstRandID, func() (tg.UpdatesClass, error) {
+		batchRandID := batchRandomIDKey(rids)
+		res, sendErr := g.doWithRandomID(r.ctx, me.UID, batchRandID, func() (tg.UpdatesClass, error) {
 			rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 			if err != nil {
 				return nil, err
@@ -708,24 +707,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		var batchRandID int64
-		if len(req.RandomID) == 1 {
-			batchRandID = req.RandomID[0]
-		} else if len(req.RandomID) > 1 {
-			// Combine all random IDs in the forward batch into a deterministic non-zero key.
-			var h uint64 = 14695981039346656037
-			for _, rid := range req.RandomID {
-				u := uint64(rid)
-				for b := 0; b < 8; b++ {
-					h ^= uint64(byte(u >> (8 * b)))
-					h *= 1099511628211
-				}
-			}
-			batchRandID = int64(h)
-			if batchRandID == 0 {
-				batchRandID = 1
-			}
-		}
+		batchRandID := batchRandomIDKey(req.RandomID)
 		res, sendErr := g.doWithRandomID(r.ctx, me.UID, batchRandID, func() (tg.UpdatesClass, error) {
 			u, _, fErr := g.handleForwardMessages(r.ctx, r.session.key(), me, &req)
 			if fErr != nil {
@@ -5887,13 +5869,19 @@ func (g *Gateway) persistAndFanoutMessage(
 		ExpiresAt:       g.resolveAutoDeleteExpiresAt(ctx, me.UID, rp),
 		CreatedAt:       time.Now(),
 	}
-	if err := g.store.SaveAuditMessage(ctx, audit); err != nil {
-		return nil, true, tgerr.New(500, "MESSAGE_SAVE_FAILED")
+
+	// SRV-2b: Hold lockUserPush (DM/Saved) or lockChannelPush (group) strictly across
+	// SaveAuditMessage + PTS allocation + markOriginSession so standalone messages never
+	// interleave TGMsgID/Pts with concurrent albums, and ALWAYS release BEFORE hub/draft fanout!
+	var unlock func()
+	if rp.ChannelType == models.ChannelTypeGroup {
+		unlock = g.lockChannelPush(rp.ChannelKey)
+	} else {
+		unlock = g.lockUserPush(me.UID)
 	}
-	// v4.6.4: Atomically clear sender's cloud draft for this chat so no ghost draft remains.
-	// R17-D2: Never clear sender's draft for service messages (e.g. screenshot_taken).
-	if msgType != models.MsgTypeService {
-		g.clearSenderDraftAfterSend(ctx, originSessionKey, me.UID, rp)
+	if err := g.store.SaveAuditMessage(ctx, audit); err != nil {
+		unlock()
+		return nil, true, tgerr.New(500, "MESSAGE_SAVE_FAILED")
 	}
 	if audit.TGMsgID > 0 {
 		payload["tg_msg_id"] = audit.TGMsgID
@@ -5901,18 +5889,19 @@ func (g *Gateway) persistAndFanoutMessage(
 			rawBytes = updatedBytes
 		}
 	}
-
-	// Assign exact monotonic PTS BEFORE fanout and record origin session + pts so
-	// onHubEvent skips echoing back to this originating session and uses the exact same PTS for receivers.
 	var pts int
 	if rp.ChannelType == models.ChannelTypeGroup {
 		pts = g.logChannelPtsMessage(ctx, rp.ChannelKey, "new_message", audit)
-		g.markOriginSession(msgID, originSessionKey, pts)
 	} else {
-		unlock := g.lockUserPush(me.UID)
 		pts = g.logUserPtsMessage(ctx, me.UID, "new_message", audit)
-		g.markOriginSession(msgID, originSessionKey, pts)
-		unlock()
+	}
+	g.markOriginSession(msgID, originSessionKey, pts)
+	unlock()
+
+	// v4.6.4: Atomically clear sender's cloud draft for this chat so no ghost draft remains.
+	// R17-D2: Never clear sender's draft for service messages (e.g. screenshot_taken).
+	if msgType != models.MsgTypeService {
+		g.clearSenderDraftAfterSend(ctx, originSessionKey, me.UID, rp)
 	}
 
 	// Fan out via shared wshub.Hub (delivers to Web Client + other online Desktop sessions!)
@@ -6155,6 +6144,38 @@ func (g *Gateway) checkPostBuildThumbGroupGuard(ctx context.Context, me *models.
 	return nil
 }
 
+// batchRandomIDKey deterministically combines a slice of client random_ids into a single
+// idempotency key for doWithRandomID: empty -> 0, single -> rids[0], multi-item -> 0 if all
+// items are 0, otherwise FNV-1a 64-bit hash clamped so 0 maps to 1 (SRV-2b).
+func batchRandomIDKey(rids []int64) int64 {
+	if len(rids) == 0 {
+		return 0
+	}
+	if len(rids) == 1 {
+		return rids[0]
+	}
+	hasNonZero := false
+	var h uint64 = 14695981039346656037
+	for _, rid := range rids {
+		if rid != 0 {
+			hasNonZero = true
+		}
+		u := uint64(rid)
+		for b := 0; b < 8; b++ {
+			h ^= uint64(byte(u >> (8 * b)))
+			h *= 1099511628211
+		}
+	}
+	if !hasNonZero {
+		return 0
+	}
+	key := int64(h)
+	if key == 0 {
+		key = 1
+	}
+	return key
+}
+
 func (g *Gateway) buildMediaPayloadFromInput(
 	ctx context.Context,
 	me *models.User,
@@ -6164,6 +6185,22 @@ func (g *Gateway) buildMediaPayloadFromInput(
 	mediaIn tg.InputMediaClass,
 	nowISO string,
 ) (int, map[string]any, error) {
+	return g.buildMediaPayloadFromInputOpts(ctx, me, rp, msgID, caption, mediaIn, nowISO, false)
+}
+
+func (g *Gateway) buildMediaPayloadFromInputOpts(
+	ctx context.Context,
+	me *models.User,
+	rp *resolvedPeer,
+	msgID string,
+	caption string,
+	mediaIn tg.InputMediaClass,
+	nowISO string,
+	deferCleanup bool,
+) (int, map[string]any, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, nil, errRequestCanceled
+	}
 	switch media := mediaIn.(type) {
 	case *tg.InputMediaUploadedPhoto:
 		if err := g.checkMediaAllowed(ctx, me, "image"); err != nil {
@@ -6177,8 +6214,11 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		if isTTL && !g.isFeatureAllowed(ctx, me, "allow_auto_delete") {
 			return 0, nil, tgerr.New(403, "AUTO_DELETE_DISABLED_BY_ADMIN")
 		}
-		mf, w, h, err := g.commitInputFileWithThumbOpts(ctx, me.UID, media.File, nil, "image", "image/jpeg", isTTL)
+		mf, w, h, err := g.commitInputFileWithPreCheckOpts(ctx, me.UID, media.File, nil, "image", "image/jpeg", isTTL, nil, deferCleanup)
 		if err != nil {
+			if errors.Is(err, errRequestCanceled) || (ctx != nil && ctx.Err() != nil) {
+				return 0, nil, errRequestCanceled
+			}
 			var rpcErr *tgerr.Error
 			if errors.As(err, &rpcErr) {
 				return 0, nil, rpcErr
@@ -6393,8 +6433,11 @@ func (g *Gateway) buildMediaPayloadFromInput(
 				}
 			}
 		}
-		mf, w, h, err := g.commitInputFileWithPreCheck(ctx, me.UID, media.File, thumbIn, kind, media.MimeType, isTTL, g.buildFileUploadPreCommitCheck(ctx, me, rp, kind, media))
+		mf, w, h, err := g.commitInputFileWithPreCheckOpts(ctx, me.UID, media.File, thumbIn, kind, media.MimeType, isTTL, g.buildFileUploadPreCommitCheck(ctx, me, rp, kind, media), deferCleanup)
 		if err != nil {
+			if errors.Is(err, errRequestCanceled) || (ctx != nil && ctx.Err() != nil) {
+				return 0, nil, errRequestCanceled
+			}
 			log.Printf("[mtproto] buildMediaPayloadFromInput commitInputFile failed uid=%s kind=%s mime=%s err=%v", me.UID, kind, media.MimeType, err)
 			var rpcErr *tgerr.Error
 			if errors.As(err, &rpcErr) {
@@ -7331,6 +7374,9 @@ func (g *Gateway) handleSendMedia(
 	req *tg.MessagesSendMediaRequest,
 ) (*tg.Updates, bool, error) {
 	ctx := r.ctx
+	if ctx != nil && ctx.Err() != nil {
+		return nil, true, errRequestCanceled
+	}
 	msgID := uuid.NewString()
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 
@@ -7367,20 +7413,26 @@ func (g *Gateway) handleSendMedia(
 				return nil, true, tgerr.New(403, "CHANNEL_COMMENTS_DISABLED_BY_ADMIN")
 			}
 		}
-		if schedDate, ok := req.GetScheduleDate(); ok && schedDate > int(time.Now().Unix()) {
-			return g.scheduleMTProtoMessage(ctx, me, rp, msgID, msgType, payload, schedDate, req.RandomID)
+		// SRV-1b: Verify client connection is still live immediately before entering Phase 2 persistence.
+		if ctx != nil && ctx.Err() != nil {
+			return nil, true, errRequestCanceled
 		}
-		if err := g.checkAndConsumeSlowMode(ctx, me, rp); err != nil {
+		commitCtx, commitCancel := detachedCommitContext(ctx)
+		defer commitCancel()
+		if schedDate, ok := req.GetScheduleDate(); ok && schedDate > int(time.Now().Unix()) {
+			return g.scheduleMTProtoMessage(commitCtx, me, rp, msgID, msgType, payload, schedDate, req.RandomID)
+		}
+		if err := g.checkAndConsumeSlowMode(commitCtx, me, rp); err != nil {
 			return nil, true, err
 		}
-		upd, handled, sendErr := g.persistAndFanoutMessage(ctx, r.session.key(), me, rp, msgID, msgType, payload, req.RandomID)
+		upd, handled, sendErr := g.persistAndFanoutMessage(commitCtx, r.session.key(), me, rp, msgID, msgType, payload, req.RandomID)
 		if sendErr == nil {
-			g.markTTLMediaPayloadFiles(ctx, me.UID, payload)
-			g.maybeSyncChannelCommentFromReply(ctx, me, rp, msgID, payload)
+			g.markTTLMediaPayloadFiles(commitCtx, me.UID, payload)
+			g.maybeSyncChannelCommentFromReply(commitCtx, me, rp, msgID, payload)
 			if anim, _ := payload["is_animated"].(bool); anim && msgType != models.MsgTypeSticker {
-				g.recordSentGIF(ctx, me.UID, payload)
+				g.recordSentGIF(commitCtx, me.UID, payload)
 			} else if msgType == models.MsgTypeSticker {
-				g.recordSentSticker(ctx, me.UID, payload)
+				g.recordSentSticker(commitCtx, me.UID, payload)
 			}
 		}
 		return upd, handled, sendErr
@@ -7395,9 +7447,15 @@ func (g *Gateway) handleSendMedia(
 	if err := g.checkInputMediaPreCommitGroup(ctx, me, rp, req.Media); err != nil {
 		return nil, true, err
 	}
-	if msgType, payload, err := g.buildMediaPayloadFromInput(ctx, me, rp, msgID, req.Message, req.Media, nowISO); err != nil {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, true, errRequestCanceled
+	}
+	if msgType, payload, err := g.buildMediaPayloadFromInputOpts(ctx, me, rp, msgID, req.Message, req.Media, nowISO, true); err != nil {
 		return nil, true, err
 	} else if payload != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, true, errRequestCanceled
+		}
 		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, mediaKindFromMsgType(msgType, payload), baseHasLink); err != nil {
 			return nil, true, err
 		}
@@ -7406,6 +7464,7 @@ func (g *Gateway) handleSendMedia(
 		}
 		upd, handled, sendErr := dispatchOrSchedule(msgType, payload)
 		if sendErr == nil {
+			g.releaseUploadedInputMedia(me.UID, req.Media)
 			g.consumeDirectUploadMediaFromInputMedia(me.UID, req.Media)
 		}
 		return upd, handled, sendErr
@@ -7760,6 +7819,9 @@ func (g *Gateway) handleSendMultiMedia(
 	req *tg.MessagesSendMultiMediaRequest,
 ) (*tg.Updates, bool, error) {
 	ctx := r.ctx
+	if ctx != nil && ctx.Err() != nil {
+		return nil, true, errRequestCanceled
+	}
 	if len(req.MultiMedia) == 0 {
 		return nil, true, tgerr.New(400, "MULTI_MEDIA_EMPTY")
 	}
@@ -7799,12 +7861,19 @@ func (g *Gateway) handleSendMultiMedia(
 
 	// Phase 0: Pre-check group granular & Thumb restrictions across ALL items before committing ANY file (0 orphans).
 	for _, item := range req.MultiMedia {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, true, errRequestCanceled
+		}
 		if err := g.checkInputMediaPreCommitGroup(ctx, me, rp, item.Media); err != nil {
 			return nil, true, err
 		}
 	}
 	// Phase 1: Validate & prepare ALL album items BEFORE persisting or consuming slow-mode.
+	// Keep g.uploads buffers intact via deferCleanup=true until Phase 2 commits (SRV-3).
 	for i, item := range req.MultiMedia {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, true, errRequestCanceled
+		}
 		mediaKind := "file"
 		switch m := item.Media.(type) {
 		case *tg.InputMediaUploadedPhoto, *tg.InputMediaPhoto:
@@ -7845,9 +7914,12 @@ func (g *Gateway) handleSendMultiMedia(
 		}
 
 		msgID := uuid.NewString()
-		msgType, payload, err := g.buildMediaPayloadFromInput(ctx, me, rp, msgID, item.Message, item.Media, nowISO)
+		msgType, payload, err := g.buildMediaPayloadFromInputOpts(ctx, me, rp, msgID, item.Message, item.Media, nowISO, true)
 		if err != nil {
 			return nil, true, err
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, true, errRequestCanceled
 		}
 		if payload == nil {
 			return nil, true, tgerr.New(400, "MEDIA_INVALID")
@@ -7860,8 +7932,11 @@ func (g *Gateway) handleSendMultiMedia(
 		if err := g.checkPostBuildThumbGroupGuard(ctx, me, rp, msgType, payload); err != nil {
 			return nil, true, err
 		}
-		// Store grouped_id as decimal string so encoding/json float64 unmarshaling never loses 64-bit precision
-		payload["grouped_id"] = groupedIDStr
+		// SRV-2b: Omit grouped_id when len(req.MultiMedia) == 1 so 1-item sendMultiMedia degrades cleanly to standalone message.
+		if len(req.MultiMedia) > 1 {
+			// Store grouped_id as decimal string so encoding/json float64 unmarshaling never loses 64-bit precision
+			payload["grouped_id"] = groupedIDStr
+		}
 		if req.Silent {
 			payload["silent"] = true
 		}
@@ -7905,23 +7980,44 @@ func (g *Gateway) handleSendMultiMedia(
 		})
 	}
 
+	// SRV-1b: Verify client connection is still live immediately before Phase 2 DB/PTS commit.
+	// Only after Phase 1 succeeds and connCtx is live do we derive the short 30s detached commitCtx.
+	if ctx != nil && ctx.Err() != nil {
+		return nil, true, errRequestCanceled
+	}
+	commitCtx, commitCancel := detachedCommitContext(ctx)
+	defer commitCancel()
+
 	var allUpdates []tg.UpdateClass
 	userMap := map[int64]*tg.User{}
 	chatMap := map[int64]*tg.Channel{}
 
-	// Round 27 (P0-SRV-4): Schedule every album item sharing grouped_id when schedule_date is in the future!
+	// Round 27 (P0-SRV-4) / SRV-2b: Schedule every album item sharing grouped_id when schedule_date is in the future,
+	// emitting ALL UpdateMessageID before ALL UpdateNewScheduledMessage!
 	if isScheduled {
+		msgIDUpdates := make([]tg.UpdateClass, 0, len(prepared))
+		newMsgUpdates := make([]tg.UpdateClass, 0, len(prepared))
 		for _, it := range prepared {
-			u, _, sErr := g.scheduleMTProtoMessage(ctx, me, rp, it.msgID, it.msgType, it.payload, schedDate, it.randomID)
+			u, _, sErr := g.scheduleMTProtoMessage(commitCtx, me, rp, it.msgID, it.msgType, it.payload, schedDate, it.randomID)
 			if sErr != nil {
 				return nil, true, sErr
 			}
-			g.consumeDirectUploadMediaFromInputMedia(me.UID, it.mediaIn)
 			if u != nil {
-				allUpdates = append(allUpdates, u.Updates...)
+				for _, upd := range u.Updates {
+					if _, isMsgID := upd.(*tg.UpdateMessageID); isMsgID {
+						msgIDUpdates = append(msgIDUpdates, upd)
+					} else {
+						newMsgUpdates = append(newMsgUpdates, upd)
+					}
+				}
 				collectUsersAndChats(userMap, chatMap, u.Users, u.Chats)
 			}
 		}
+		for _, it := range prepared {
+			g.releaseUploadedInputMedia(me.UID, it.mediaIn)
+			g.consumeDirectUploadMediaFromInputMedia(me.UID, it.mediaIn)
+		}
+		allUpdates = append(msgIDUpdates, newMsgUpdates...)
 		return &tg.Updates{
 			Updates: allUpdates,
 			Users:   mapValuesUsers(userMap),
@@ -7932,11 +8028,28 @@ func (g *Gateway) handleSendMultiMedia(
 	}
 
 	// Immediate send: consume slow-mode ONCE only after all items validated!
-	if err := g.checkAndConsumeSlowMode(ctx, me, rp); err != nil {
+	if err := g.checkAndConsumeSlowMode(commitCtx, me, rp); err != nil {
 		return nil, true, err
 	}
 
+	type persistedAlbumItem struct {
+		it       preparedAlbumItem
+		audit    *models.AuditMessage
+		rawBytes []byte
+		pts      int
+	}
+	persisted := make([]persistedAlbumItem, 0, len(prepared))
 	var albumPushMsgID int
+
+	// SRV-2b: Hold album-level serialization lock ONCE strictly across Phase 2 DB persist + PTS + markOriginSession,
+	// guaranteeing contiguous TGMsgID & Pts across albums, and ALWAYS release BEFORE g.hub.SendMessage!
+	var unlock func()
+	if rp.ChannelType == models.ChannelTypeGroup {
+		unlock = g.lockChannelPush(rp.ChannelKey)
+	} else {
+		unlock = g.lockUserPush(me.UID)
+	}
+	var saveErr error
 	for _, it := range prepared {
 		topicIDStr, _ := it.payload["topic_id"].(string)
 		rawBytes, _ := json.Marshal(it.payload)
@@ -7948,14 +8061,14 @@ func (g *Gateway) handleSendMultiMedia(
 			MsgType:     it.msgType,
 			TopicID:     strings.TrimSpace(topicIDStr),
 			PayloadJSON: string(rawBytes),
-			ExpiresAt:   g.resolveAutoDeleteExpiresAt(ctx, me.UID, rp),
+			ExpiresAt:   g.resolveAutoDeleteExpiresAt(commitCtx, me.UID, rp),
 			CreatedAt:   time.Now(),
 		}
-		if err := g.store.SaveAuditMessage(ctx, audit); err != nil {
-			return nil, true, tgerr.New(500, "MESSAGE_SAVE_FAILED")
+		if err := g.store.SaveAuditMessage(commitCtx, audit); err != nil {
+			saveErr = tgerr.New(500, "MESSAGE_SAVE_FAILED")
+			break
 		}
-		g.markTTLMediaPayloadFiles(ctx, me.UID, it.payload)
-		g.consumeDirectUploadMediaFromInputMedia(me.UID, it.mediaIn)
+		g.markTTLMediaPayloadFiles(commitCtx, me.UID, it.payload)
 		if audit.TGMsgID > 0 {
 			it.payload["tg_msg_id"] = audit.TGMsgID
 			if updatedBytes, mErr := json.Marshal(it.payload); mErr == nil {
@@ -7968,33 +8081,48 @@ func (g *Gateway) handleSendMultiMedia(
 
 		var pts int
 		if rp.ChannelType == models.ChannelTypeGroup {
-			pts = g.logChannelPtsMessage(ctx, rp.ChannelKey, "new_message", audit)
-			g.markOriginSession(it.msgID, r.session.key(), pts)
+			pts = g.logChannelPtsMessage(commitCtx, rp.ChannelKey, "new_message", audit)
 		} else {
-			unlock := g.lockUserPush(me.UID)
-			pts = g.logUserPtsMessage(ctx, me.UID, "new_message", audit)
-			g.markOriginSession(it.msgID, r.session.key(), pts)
-			unlock()
+			pts = g.logUserPtsMessage(commitCtx, me.UID, "new_message", audit)
 		}
+		g.markOriginSession(it.msgID, r.session.key(), pts)
+		persisted = append(persisted, persistedAlbumItem{
+			it:       it,
+			audit:    audit,
+			rawBytes: rawBytes,
+			pts:      pts,
+		})
+	}
+	unlock()
+	if saveErr != nil {
+		return nil, true, saveErr
+	}
 
+	msgIDUpdates := make([]tg.UpdateClass, 0, len(persisted))
+	newMsgUpdates := make([]tg.UpdateClass, 0, len(persisted))
+	for _, p := range persisted {
+		g.releaseUploadedInputMedia(me.UID, p.it.mediaIn)
+		g.consumeDirectUploadMediaFromInputMedia(me.UID, p.it.mediaIn)
 		if g.hub != nil {
-			_ = g.hub.SendMessage(ctx, me.UID, rp.TargetID, rp.ChannelType, rawBytes)
+			_ = g.hub.SendMessage(commitCtx, me.UID, rp.TargetID, rp.ChannelType, p.rawBytes)
 		}
-
-		tgMsg, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
+		tgMsg, us, cs := g.mapAuditMessage(commitCtx, p.audit, me.UID)
 		if albumPushMsgID == 0 && tgMsg != nil && tgMsg.ID > 0 {
 			albumPushMsgID = tgMsg.ID
 		}
 		collectUsersAndChats(userMap, chatMap, us, cs)
-		if it.randomID != 0 {
-			allUpdates = append(allUpdates, &tg.UpdateMessageID{ID: tgMsg.ID, RandomID: it.randomID})
+		if p.it.randomID != 0 {
+			msgIDUpdates = append(msgIDUpdates, &tg.UpdateMessageID{ID: tgMsg.ID, RandomID: p.it.randomID})
 		}
 		if rp.ChannelType == models.ChannelTypeGroup {
-			allUpdates = append(allUpdates, &tg.UpdateNewChannelMessage{Message: tgMsg, Pts: pts, PtsCount: 1})
+			newMsgUpdates = append(newMsgUpdates, &tg.UpdateNewChannelMessage{Message: tgMsg, Pts: p.pts, PtsCount: 1})
 		} else {
-			allUpdates = append(allUpdates, &tg.UpdateNewMessage{Message: tgMsg, Pts: pts, PtsCount: 1})
+			newMsgUpdates = append(newMsgUpdates, &tg.UpdateNewMessage{Message: tgMsg, Pts: p.pts, PtsCount: 1})
 		}
 	}
+	// SRV-2b: Emit ALL UpdateMessageID before ALL UpdateNewMessage / UpdateNewChannelMessage (official Telegram ordering).
+	allUpdates = append(msgIDUpdates, newMsgUpdates...)
+
 	// R19-M2: Trigger ONE consolidated push notification for the whole album (never N pushes for N items).
 	if g.apiSrv != nil && len(allUpdates) > 0 {
 		preview := albumPushPreview
@@ -8008,13 +8136,13 @@ func (g *Gateway) handleSendMultiMedia(
 				preview = "[图片]"
 			}
 		}
-		if albumHasSpoiler || g.apiSrv.ShouldRedactPushPreview(ctx, me.UID, rp.TargetID, rp.ChannelType, nil) {
+		if albumHasSpoiler || g.apiSrv.ShouldRedactPushPreview(commitCtx, me.UID, rp.TargetID, rp.ChannelType, nil) {
 			preview = "您有一条新消息"
 		}
-		g.apiSrv.NotifyWebPushMessageWithOptions(ctx, me.UID, rp.TargetID, rp.ChannelType, me.Nickname, preview, req.Silent)
-		g.apiSrv.NotifyMessageAPNsWithOptions(ctx, me.UID, rp.TargetID, rp.ChannelType, albumPushMsgID, me.Nickname, preview, api.APNSNotifyOptions{Silent: req.Silent})
+		g.apiSrv.NotifyWebPushMessageWithOptions(commitCtx, me.UID, rp.TargetID, rp.ChannelType, me.Nickname, preview, req.Silent)
+		g.apiSrv.NotifyMessageAPNsWithOptions(commitCtx, me.UID, rp.TargetID, rp.ChannelType, albumPushMsgID, me.Nickname, preview, api.APNSNotifyOptions{Silent: req.Silent})
 	}
-	g.clearSenderDraftAfterSend(ctx, r.session.key(), me.UID, rp)
+	g.clearSenderDraftAfterSend(commitCtx, r.session.key(), me.UID, rp)
 
 	return &tg.Updates{
 		Updates: allUpdates,

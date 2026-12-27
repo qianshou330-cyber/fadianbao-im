@@ -68,7 +68,7 @@ function makeDeferred<T>() {
   return { promise, resolve, reject };
 }
 
-describe('Round 28 Web A v4.6.19 Deep Audit & Parity Suite (WEB-01..WEB-17)', () => {
+describe('Round 28 Web A v4.6.20 Deep Audit & Parity Suite (WEB-01..WEB-17)', () => {
   beforeEach(() => {
     resetFlagsToDefaults();
     fdbClient.currentUser = { uid: 'u_me', username: 'me', nickname: 'Me', role: 'member' };
@@ -89,12 +89,12 @@ describe('Round 28 Web A v4.6.19 Deep Audit & Parity Suite (WEB-01..WEB-17)', ()
     resetFlagsToDefaults();
   });
 
-  describe('Version 4.6.19 & 282 Builtin .tgs Asset Integrity', () => {
-    it('reports version 4.6.19 and keeps all 282 builtin .tgs files intact', () => {
-      expect(FDB_CLIENT_VERSION).toBe('4.6.19');
+  describe('Version 4.6.20 & 282 Builtin .tgs Asset Integrity', () => {
+    it('reports version 4.6.20 and keeps all 282 builtin .tgs files intact', () => {
+      expect(FDB_CLIENT_VERSION).toBe('4.6.20');
       const manifest = JSON.parse(readFileSync(VERSION_MANIFEST_PATH, 'utf8'));
-      expect(manifest.version).toBe('4.6.19');
-      expect(String(manifest.changelog)).toContain('v4.6.19');
+      expect(manifest.version).toBe('4.6.20');
+      expect(String(manifest.changelog)).toContain('v4.6.20');
       const tgsFiles = readdirSync(BUILTIN_STICKERS_DIR).filter((f) => f.endsWith('.tgs'));
       expect(tgsFiles).toHaveLength(282);
     });

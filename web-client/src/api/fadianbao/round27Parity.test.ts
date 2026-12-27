@@ -48,7 +48,7 @@ function resetFlagsToDefaults() {
   });
 }
 
-describe('Round 27 Web A v4.6.19 Parity Suite', () => {
+describe('Round 27 Web A v4.6.20 Parity Suite', () => {
   beforeEach(() => {
     resetFlagsToDefaults();
   });
@@ -62,11 +62,11 @@ describe('Round 27 Web A v4.6.19 Parity Suite', () => {
   });
 
   describe('1. Version bump & 64 boolean feature flags', () => {
-    it('bumps version to 4.6.19 in appUpdater and public/fdb-version.json', () => {
-      expect(FDB_CLIENT_VERSION).toBe('4.6.19');
+    it('bumps version to 4.6.20 in appUpdater and public/fdb-version.json', () => {
+      expect(FDB_CLIENT_VERSION).toBe('4.6.20');
       const manifest = JSON.parse(readFileSync(VERSION_MANIFEST_PATH, 'utf8'));
-      expect(manifest.version).toBe('4.6.19');
-      expect(String(manifest.changelog)).toContain('v4.6.19');
+      expect(manifest.version).toBe('4.6.20');
+      expect(String(manifest.changelog)).toContain('v4.6.20');
     });
 
     it('defines exactly 64 boolean flags with locked defaults and global non-bypass on allow_custom_proxy', () => {

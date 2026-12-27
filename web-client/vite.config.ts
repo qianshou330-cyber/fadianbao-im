@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.19';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.20';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.19：Round 28 深度缺陷清零（修复回应列表与自定义表情回应、收藏夹标签与快捷回复全员解锁、全局防转发防复制全链路加固、深链域名白名单与动态链接校验、云草稿防自回声、群通话与小程序开关实时热撤、SFU 重协商与音视频防泄漏、阅后即焚跨端实时销毁）',
+          changelog: 'v4.6.20：收藏夹与会话超 10 项图+视频混发专项热修（保持多文件并发上传的同时串行有序提交消息防止相册撕裂、补齐发送失败红叹号点击重发与整组相册失败态展示、支持幂等重发与缓存失效友好提示）',
         }, null, 2),
       });
     },

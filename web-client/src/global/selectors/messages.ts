@@ -12,6 +12,8 @@ import type {
 import type { ChatType } from '../../lib/widget-sandbox';
 import type {
   ChatTranslatedMessages,
+  IAlbum,
+  IDocumentGroup,
   MessageListType,
   TextSummary,
   ThreadId,
@@ -408,6 +410,55 @@ export function selectEphemeralOutgoingStatus<T extends GlobalState>(
   }
 
   return getSendingState(message);
+}
+
+export function selectAlbumOutgoingStatus<T extends GlobalState>(
+  global: T,
+  chatId: string,
+  threadId: ThreadId,
+  message: ApiMessage,
+  messageListType: MessageListType,
+  album?: IAlbum,
+  documentGroup?: IDocumentGroup,
+): ApiMessageOutgoingStatus | undefined {
+  if (!message.isOutgoing) {
+    return undefined;
+  }
+
+  if (message.isEphemeral) {
+    return selectEphemeralOutgoingStatus(global, chatId, message.id);
+  }
+
+  const groupMessages = album?.messages || documentGroup?.messages;
+  if (groupMessages?.length) {
+    const chatMessages = messageListType === 'scheduled'
+      ? selectChatScheduledMessages(global, chatId)
+      : selectChatMessages(global, chatId);
+    let hasPending = false;
+    for (const m of groupMessages) {
+      const liveSendingState = chatMessages ? chatMessages[m.id]?.sendingState : m.sendingState;
+      if (liveSendingState === 'messageSendingStateFailed') {
+        return 'failed';
+      }
+      if (liveSendingState === 'messageSendingStatePending') {
+        hasPending = true;
+      }
+    }
+    if (hasPending) {
+      return 'pending';
+    }
+  }
+
+  if (messageListType === 'scheduled') {
+    const scheduledMessages = selectChatScheduledMessages(global, chatId);
+    const liveScheduled = scheduledMessages?.[message.id];
+    if (liveScheduled) {
+      return getSendingState(liveScheduled);
+    }
+    return scheduledMessages && isMessageLocal(message) ? 'succeeded' : getSendingState(message);
+  }
+
+  return selectOutgoingStatus(global, chatId, threadId, message.id, messageListType);
 }
 
 export function selectSender<T extends GlobalState>(global: T, message: ApiMessage): ApiPeer | undefined {

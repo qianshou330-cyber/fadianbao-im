@@ -1,8 +1,11 @@
 package mtproto
 
 import (
+	"bytes"
+	"compress/gzip"
 	"container/list"
 	"context"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 )
 
@@ -179,15 +183,40 @@ func isIdempotentMediaPayload(raw []byte) bool {
 	return false
 }
 
+const (
+	legacyMessagesUploadMediaRequestTypeID = uint32(0x519bc2b1)
+	maxPeekGunzipBytes                     = 8192
+)
+
+// gunzipPrefix safely decompresses at most limit bytes of a gzip stream without zip-bomb exposure.
+// Always closes the gzip reader and returns (nil, false) on corrupt/truncated streams without panicking.
+func gunzipPrefix(compressed []byte, limit int) ([]byte, bool) {
+	if len(compressed) == 0 || limit <= 0 {
+		return nil, false
+	}
+	gzr, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, false
+	}
+	defer gzr.Close()
+	prefix, err := io.ReadAll(io.LimitReader(gzr, int64(limit)))
+	if err != nil || len(prefix) < 4 {
+		return nil, false
+	}
+	return prefix, true
+}
+
 // isAsyncMediaSendPayload reports whether a raw TL payload is a potentially I/O-heavy media send/upload
-// RPC (messages.sendMedia, messages.uploadMedia, messages.sendMultiMedia) that must run off the
-// handleRawConn read loop so ping_delay_disconnect never blocks during large video commits.
+// RPC (messages.sendMedia, messages.uploadMedia, legacy Android messages.uploadMedia#519bc2b1,
+// messages.sendMultiMedia) that must run off the handleRawConn read loop so ping_delay_disconnect
+// never blocks during large video commits. Safely unwraps proto.GZIPTypeID (8 KiB bounded prefix)
+// and standard MTProto invocation wrappers up to exact maxEnvelopeRecursionDepth (6) parity with dispatchEnvelope.
 func isAsyncMediaSendPayload(raw []byte) bool {
 	if len(raw) < 4 {
 		return false
 	}
 	b := &bin.Buffer{Buf: raw}
-	for depth := 0; depth < 6; depth++ {
+	for depth := 0; depth <= maxEnvelopeRecursionDepth; depth++ {
 		id, err := b.PeekID()
 		if err != nil {
 			return false
@@ -195,13 +224,36 @@ func isAsyncMediaSendPayload(raw []byte) bool {
 		switch id {
 		case tg.MessagesSendMediaRequestTypeID,
 			tg.MessagesUploadMediaRequestTypeID,
+			legacyMessagesUploadMediaRequestTypeID,
 			tg.MessagesSendMultiMediaRequestTypeID:
 			return true
+		case proto.GZIPTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			packed, err := b.Bytes()
+			if err != nil {
+				return false
+			}
+			prefix, ok := gunzipPrefix(packed, maxPeekGunzipBytes)
+			if !ok {
+				return false
+			}
+			b = &bin.Buffer{Buf: prefix}
 		case tg.InvokeWithoutUpdatesRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
 			if _, err := b.ID(); err != nil {
 				return false
 			}
 		case tg.InvokeWithLayerRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
 			if _, err := b.ID(); err != nil {
 				return false
 			}
@@ -209,11 +261,17 @@ func isAsyncMediaSendPayload(raw []byte) bool {
 				return false
 			}
 		case tg.InitConnectionRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
 			var h initConnectionHeader
 			if err := h.decodeHeader(b); err != nil {
 				return false
 			}
 		case tg.InvokeAfterMsgRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
 			if _, err := b.ID(); err != nil {
 				return false
 			}
@@ -221,11 +279,14 @@ func isAsyncMediaSendPayload(raw []byte) bool {
 				return false
 			}
 		case tg.InvokeAfterMsgsRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
 			if _, err := b.ID(); err != nil {
 				return false
 			}
 			n, err := b.VectorHeader()
-			if err != nil {
+			if err != nil || n < 0 || n > maxInvokeAfterMsgs {
 				return false
 			}
 			for i := 0; i < n; i++ {
@@ -233,8 +294,152 @@ func isAsyncMediaSendPayload(raw []byte) bool {
 					return false
 				}
 			}
+		case tg.InvokeWithMessagesRangeRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			var mr tg.MessageRange
+			if err := mr.Decode(b); err != nil {
+				return false
+			}
+		case tg.InvokeWithTakeoutRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			if _, err := b.Long(); err != nil {
+				return false
+			}
 		default:
 			return false
+		}
+	}
+	return false
+}
+
+// hasInFlightInvokeAfterDep reports whether raw wraps an RPC in InvokeAfterMsg/InvokeAfterMsgs
+// referencing at least one dependency msg_id currently in-flight on tracker. Used to route dependent
+// non-media RPCs (e.g., messages.sendMessage after an async album) onto sendMediaPool so rpcTracker.wait
+// never stalls handleRawConn's TCP read loop or starves ping_delay_disconnect. Returns false on any
+// invalid/oversized InvokeAfterMsgs (n < 0 || n > maxInvokeAfterMsgs) or wrapper depth > maxEnvelopeRecursionDepth
+// so anti-DDoS envelope checks still fire synchronously on handleRawConn.
+func hasInFlightInvokeAfterDep(raw []byte, selfMsgID int64, tracker *connRPCTracker) bool {
+	if tracker == nil || len(raw) < 4 || !tracker.hasAnyActive() {
+		return false
+	}
+	b := &bin.Buffer{Buf: raw}
+	var depIDs []int64
+	for depth := 0; depth <= maxEnvelopeRecursionDepth; depth++ {
+		id, err := b.PeekID()
+		if err != nil {
+			return false
+		}
+		switch id {
+		case proto.GZIPTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			packed, err := b.Bytes()
+			if err != nil {
+				return false
+			}
+			prefix, ok := gunzipPrefix(packed, maxPeekGunzipBytes)
+			if !ok {
+				return false
+			}
+			b = &bin.Buffer{Buf: prefix}
+		case tg.InvokeWithoutUpdatesRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+		case tg.InvokeWithLayerRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			if _, err := b.Int(); err != nil {
+				return false
+			}
+		case tg.InitConnectionRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
+			var h initConnectionHeader
+			if err := h.decodeHeader(b); err != nil {
+				return false
+			}
+		case tg.InvokeAfterMsgRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			depID, err := b.Long()
+			if err != nil {
+				return false
+			}
+			if depID != 0 && depID != selfMsgID {
+				depIDs = append(depIDs, depID)
+			}
+		case tg.InvokeAfterMsgsRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			n, err := b.VectorHeader()
+			if err != nil || n < 0 || n > maxInvokeAfterMsgs {
+				return false
+			}
+			for i := 0; i < n; i++ {
+				depID, err := b.Long()
+				if err != nil {
+					return false
+				}
+				if depID != 0 && depID != selfMsgID {
+					depIDs = append(depIDs, depID)
+				}
+			}
+		case tg.InvokeWithMessagesRangeRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			var mr tg.MessageRange
+			if err := mr.Decode(b); err != nil {
+				return false
+			}
+		case tg.InvokeWithTakeoutRequestTypeID:
+			if depth >= maxEnvelopeRecursionDepth {
+				return false
+			}
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			if _, err := b.Long(); err != nil {
+				return false
+			}
+		case proto.MessageContainerTypeID:
+			return false
+		default:
+			return tracker.hasAnyInFlight(selfMsgID, depIDs...)
 		}
 	}
 	return false
