@@ -3479,6 +3479,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := g.store.SetUserBirthday(r.ctx, me.UID, bdayStr); err != nil {
 			return nil, true, tgerr.New(500, "BIRTHDAY_UPDATE_FAILED")
 		}
+		g.InvalidateAuthCacheForUser(me.UID)
 		return &tg.BoolTrue{}, true, nil
 
 	// ==================== 5. Group Admin Audit Log (channels.getAdminLog) ====================

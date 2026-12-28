@@ -238,10 +238,18 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			req.ID = req.ID[:200]
 		}
 		out := make([]tg.UserClass, 0, len(req.ID))
+		var freshSelf *models.User
 		for _, in := range req.ID {
 			switch v := in.(type) {
 			case *tg.InputUserSelf:
-				out = append(out, g.mapUser(r.ctx, me, me.UID, true))
+				if freshSelf == nil {
+					if u, err := g.store.GetUserByUID(r.ctx, me.UID); err == nil && u != nil {
+						freshSelf = u
+					} else {
+						freshSelf = me
+					}
+				}
+				out = append(out, g.mapUser(r.ctx, freshSelf, me.UID, true))
 			case *tg.InputUser:
 				if app, ok := g.resolveMiniAppByBotID(r.ctx, me, v.UserID); ok {
 					out = append(out, g.buildMiniAppBotUser(r.ctx, *app))
@@ -287,10 +295,10 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
 		}
 		var target *models.User
-		if targetUID == me.UID {
-			target = me
-		} else if u, err := g.store.GetUserByUID(r.ctx, targetUID); err == nil && u != nil {
+		if u, err := g.store.GetUserByUID(r.ctx, targetUID); err == nil && u != nil {
 			target = u
+		} else if targetUID == me.UID {
+			target = me
 		}
 		if target == nil {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")

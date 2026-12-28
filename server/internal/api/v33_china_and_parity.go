@@ -1136,6 +1136,7 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isPrimary {
+		s.notifyAuthCacheInvalidateUser(uid)
 		if freshUser, err := s.store.GetUserByUID(r.Context(), uid); err == nil && freshUser != nil {
 			s.hydrateUserMedia(r.Context(), freshUser)
 			s.broadcastUserUpdated(r.Context(), freshUser)
@@ -1165,6 +1166,7 @@ func (s *Server) handleSetPrimaryProfilePhoto(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusNotFound, "头像不存在")
 		return
 	}
+	s.notifyAuthCacheInvalidateUser(uid)
 	var freshUser *models.User
 	if u, err := s.store.GetUserByUID(r.Context(), uid); err == nil && u != nil {
 		s.hydrateUserMedia(r.Context(), u)
@@ -1202,6 +1204,7 @@ func (s *Server) handleDeleteProfilePhoto(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.notifyAuthCacheInvalidateUser(uid)
 	var freshUser *models.User
 	if u, err := s.store.GetUserByUID(r.Context(), uid); err == nil && u != nil {
 		s.hydrateUserMedia(r.Context(), u)

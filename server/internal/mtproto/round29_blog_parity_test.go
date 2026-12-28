@@ -3715,6 +3715,190 @@ func TestRound29_R9_ScheduledPollPreviewAndGroupAdminClosePoll(t *testing.T) {
 	}
 }
 
+// deepCloneUserStore wraps a Store and returns a fresh deep-copied *models.User on every
+// GetUserByUID call, faithfully reproducing real Postgres non-aliasing row materialization.
+type deepCloneUserStore struct {
+	store.Store
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
+func (d *deepCloneUserStore) GetUserByUID(ctx context.Context, uid string) (*models.User, error) {
+	u, err := d.Store.GetUserByUID(ctx, uid)
+	if err != nil || u == nil {
+		return u, err
+	}
+	cp := *u
+	cp.LastSeenAt = cloneTimePtr(u.LastSeenAt)
+	cp.UsernameChangedAt = cloneTimePtr(u.UsernameChangedAt)
+	cp.MutedUntil = cloneTimePtr(u.MutedUntil)
+	return &cp, nil
+}
+
+// TestRound29_RC1_BirthdayAuthCacheInvalidationAndFreshFullUser verifies RC-1 under a
+// non-aliasing Postgres-faithful store wrapper:
+//  1. Initial requireAuth caches me with empty Birthday inside the 5s positive authCache.
+//  2. AccountUpdateBirthday immediately invalidates authCache for me.UID, and immediate
+//     UsersGetFullUser(&tg.InputUserSelf{}) returns the exact updated Birthday.
+//  3. Direct store.SetUserBirthday mutation (simulating cross-surface/external Postgres update
+//     while authCache still holds a stale cached *models.User) is ALSO immediately reflected
+//     by UsersGetFullUser(&tg.InputUserSelf{}) because self lookup reads fresh DB state.
+//  4. REST PUT /api/v1/account/birthday invalidates MTProto authCache via SetAuthCacheInvalidator
+//     and immediately reflects in UsersGetFullUser(&tg.InputUserSelf{}).
+//  5. UsersGetUsers(&tg.InputUserSelf{}) also reloads fresh self profile fields even while
+//     authCache still holds a stale cached entry, and clearing birthday reflects immediately.
+func TestRound29_RC1_BirthdayAuthCacheInvalidationAndFreshFullUser(t *testing.T) {
+	gw, memStore, apiSrv, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	cloneSt := &deepCloneUserStore{Store: memStore}
+	gw.store = cloneSt
+
+	s2, u2 := signInTestSession(t, gw, 92995, "test02", "Test123456!")
+	authCacheBirthday := func(uid string) (bday string, found bool) {
+		gw.authCacheMu.RLock()
+		defer gw.authCacheMu.RUnlock()
+		for _, entry := range gw.authCache {
+			if entry.uid == uid {
+				return entry.user.Birthday, true
+			}
+		}
+		return "", false
+	}
+
+	// 1. Prime 5s authCache via UsersGetFullUser(&tg.InputUserSelf{}) -> empty Birthday cached.
+	fullBeforeEnc, err := callRPC(t, gw, s2, &tg.UsersGetFullUserRequest{ID: &tg.InputUserSelf{}})
+	if err != nil {
+		t.Fatalf("UsersGetFullUser(before) failed: %v", err)
+	}
+	if b, hasB := fullBeforeEnc.(*tg.UsersUserFull).FullUser.GetBirthday(); hasB {
+		t.Fatalf("expected empty initial birthday, got %+v", b)
+	}
+	if cachedBday, found := authCacheBirthday(u2.UID); !found || cachedBday != "" {
+		t.Fatalf("expected primed authCache entry with empty birthday, found=%v birthday=%q", found, cachedBday)
+	}
+
+	// 2. Immediately call AccountUpdateBirthday (within 5s cache TTL) -> MUST invalidate authCache
+	// and immediately return the exact updated Birthday from UsersGetFullUser(&tg.InputUserSelf{}).
+	bday1 := tg.Birthday{Day: 15, Month: 8}
+	bday1.SetYear(1996)
+	updReq := &tg.AccountUpdateBirthdayRequest{}
+	updReq.SetBirthday(bday1)
+	if _, err := callRPC(t, gw, s2, updReq); err != nil {
+		t.Fatalf("AccountUpdateBirthday failed: %v", err)
+	}
+	if _, stillCached := authCacheBirthday(u2.UID); stillCached {
+		t.Fatalf("RC-1 REGRESSION: AccountUpdateBirthday failed to invalidate authCache for %s", u2.UID)
+	}
+
+	fullAfterEnc, err := callRPC(t, gw, s2, &tg.UsersGetFullUserRequest{ID: &tg.InputUserSelf{}})
+	if err != nil {
+		t.Fatalf("UsersGetFullUser(after AccountUpdateBirthday) failed: %v", err)
+	}
+	gotBday1, hasBday1 := fullAfterEnc.(*tg.UsersUserFull).FullUser.GetBirthday()
+	yr1, hasYr1 := gotBday1.GetYear()
+	if !hasBday1 || gotBday1.Day != 15 || gotBday1.Month != 8 || !hasYr1 || yr1 != 1996 {
+		t.Fatalf("RC-1 REGRESSION: expected Birthday 1996-08-15, got has=%v %+v (hasYear=%v year=%d)", hasBday1, gotBday1, hasYr1, yr1)
+	}
+	// authCache is now re-populated with 1996-08-15.
+	if cachedBday, found := authCacheBirthday(u2.UID); !found || cachedBday != "1996-08-15" {
+		t.Fatalf("expected re-populated authCache birthday=1996-08-15, found=%v birthday=%q", found, cachedBday)
+	}
+
+	// 3. Mutate birthday directly in store (simulating REST/external DB write while authCache STILL
+	// holds stale 1996-08-15) -> UsersGetFullUser(&tg.InputUserSelf{}) MUST still return 1995-10-20!
+	if err := memStore.SetUserBirthday(ctx, u2.UID, "1995-10-20"); err != nil {
+		t.Fatalf("direct store.SetUserBirthday failed: %v", err)
+	}
+	if cachedBday, found := authCacheBirthday(u2.UID); !found || cachedBday != "1996-08-15" {
+		t.Fatalf("test precondition failed: expected stale authCache birthday=1996-08-15, found=%v birthday=%q", found, cachedBday)
+	}
+	fullDirectEnc, err := callRPC(t, gw, s2, &tg.UsersGetFullUserRequest{ID: &tg.InputUserSelf{}})
+	if err != nil {
+		t.Fatalf("UsersGetFullUser(after direct store mutation) failed: %v", err)
+	}
+	gotBday2, hasBday2 := fullDirectEnc.(*tg.UsersUserFull).FullUser.GetBirthday()
+	yr2, hasYr2 := gotBday2.GetYear()
+	if !hasBday2 || gotBday2.Day != 20 || gotBday2.Month != 10 || !hasYr2 || yr2 != 1995 {
+		t.Fatalf("RC-1 REGRESSION: UsersGetFullUser(InputUserSelf) served stale authCache birthday instead of fresh DB value; got has=%v %+v (hasYear=%v year=%d)", hasBday2, gotBday2, hasYr2, yr2)
+	}
+
+	// 4. Real REST PUT /api/v1/account/birthday -> MUST invalidate MTProto authCache and immediately
+	// reflect in UsersGetFullUser(&tg.InputUserSelf{}).
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"test02","password":"Test123456!"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	apiSrv.Handler().ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("REST login test02 failed: %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	var lr struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &lr); err != nil || lr.Token == "" {
+		t.Fatalf("REST login decode failed: %v %s", err, loginRec.Body.String())
+	}
+	bdayPutReq := httptest.NewRequest(http.MethodPut, "/api/v1/account/birthday", strings.NewReader(`{"birthday":"1998-03-07"}`))
+	bdayPutReq.Header.Set("Content-Type", "application/json")
+	bdayPutReq.Header.Set("Authorization", "Bearer "+lr.Token)
+	bdayPutRec := httptest.NewRecorder()
+	apiSrv.Handler().ServeHTTP(bdayPutRec, bdayPutReq)
+	if bdayPutRec.Code != http.StatusOK {
+		t.Fatalf("REST PUT /api/v1/account/birthday failed: %d %s", bdayPutRec.Code, bdayPutRec.Body.String())
+	}
+	if _, stillCached := authCacheBirthday(u2.UID); stillCached {
+		t.Fatalf("RC-1 REGRESSION: REST PUT /api/v1/account/birthday failed to invalidate MTProto authCache for %s", u2.UID)
+	}
+	fullRestEnc, err := callRPC(t, gw, s2, &tg.UsersGetFullUserRequest{ID: &tg.InputUserSelf{}})
+	if err != nil {
+		t.Fatalf("UsersGetFullUser(after REST PUT birthday) failed: %v", err)
+	}
+	gotBday3, hasBday3 := fullRestEnc.(*tg.UsersUserFull).FullUser.GetBirthday()
+	yr3, hasYr3 := gotBday3.GetYear()
+	if !hasBday3 || gotBday3.Day != 7 || gotBday3.Month != 3 || !hasYr3 || yr3 != 1998 {
+		t.Fatalf("RC-1 REGRESSION: expected Birthday 1998-03-07 after REST PUT, got has=%v %+v (hasYear=%v year=%d)", hasBday3, gotBday3, hasYr3, yr3)
+	}
+
+	// 5. UsersGetUsers(&tg.InputUserSelf{}) MUST also serve fresh profile fields even when store
+	// is mutated directly while authCache holds the previous cached *models.User.
+	freshNick := "FreshSelfNickR29"
+	if _, err := memStore.UpdateUserProfile(ctx, u2.UID, &freshNick, nil, nil, nil); err != nil {
+		t.Fatalf("direct store.UpdateUserProfile failed: %v", err)
+	}
+	usersEnc, err := callRPC(t, gw, s2, &tg.UsersGetUsersRequest{ID: []tg.InputUserClass{&tg.InputUserSelf{}}})
+	if err != nil {
+		t.Fatalf("UsersGetUsers(InputUserSelf) failed: %v", err)
+	}
+	vec := usersEnc.(*tg.UserClassVector).Elems
+	if len(vec) != 1 {
+		t.Fatalf("expected 1 user from UsersGetUsers, got %d", len(vec))
+	}
+	selfTG, ok := vec[0].(*tg.User)
+	if !ok || selfTG.FirstName != freshNick {
+		t.Fatalf("RC-1 REGRESSION: UsersGetUsers(InputUserSelf) served stale nickname %q, want %q", selfTG.FirstName, freshNick)
+	}
+
+	// 6. Clearing birthday via AccountUpdateBirthday immediately reflects as absent in UsersGetFullUser.
+	if _, err := callRPC(t, gw, s2, &tg.AccountUpdateBirthdayRequest{}); err != nil {
+		t.Fatalf("AccountUpdateBirthday(clear) failed: %v", err)
+	}
+	fullClearedEnc, err := callRPC(t, gw, s2, &tg.UsersGetFullUserRequest{ID: &tg.InputUserSelf{}})
+	if err != nil {
+		t.Fatalf("UsersGetFullUser(cleared) failed: %v", err)
+	}
+	if b, hasB := fullClearedEnc.(*tg.UsersUserFull).FullUser.GetBirthday(); hasB {
+		t.Fatalf("RC-1 REGRESSION: expected cleared birthday to be absent, got %+v", b)
+	}
+}
+
+
 
 
 

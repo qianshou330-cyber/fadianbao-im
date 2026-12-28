@@ -429,6 +429,7 @@ func (s *Server) handleSetBirthday(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.notifyAuthCacheInvalidateUser(claims.UID)
 	writeJSON(w, http.StatusOK, map[string]any{"birthday": strings.TrimSpace(req.Birthday)})
 }
 

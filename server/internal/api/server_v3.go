@@ -998,6 +998,7 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 				u = freshU
 			}
 		}
+		s.notifyAuthCacheInvalidateUser(claims.UID)
 	}
 	s.hydrateUserMedia(r.Context(), u)
 	s.broadcastUserUpdated(r.Context(), u)
