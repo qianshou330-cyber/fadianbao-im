@@ -2000,6 +2000,7 @@ addActionHandler('sendPollVote', (global, actions, payload): ActionReturnType =>
 });
 
 addActionHandler('appendPollAnswer', async (global, actions, payload): Promise<void> => {
+  if (!fdbFeatureFlags.isAllowed('allow_poll_extensions')) return;
   const {
     chatId, messageId, text,
   } = payload;
@@ -4871,6 +4872,10 @@ addActionHandler('translateMessages', (global, actions, payload): ActionReturnTy
 });
 
 addActionHandler('summarizeMessage', async (global, actions, payload): Promise<void> => {
+  if (!fdbFeatureFlags.isAiComposeEnabled()) {
+    payload.onError?.();
+    return;
+  }
   const {
     chatId, id, toLanguageCode, onError,
   } = payload;

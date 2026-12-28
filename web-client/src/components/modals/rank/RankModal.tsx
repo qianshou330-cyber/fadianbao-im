@@ -1,9 +1,10 @@
-import { memo, useMemo } from '@teact';
+import { memo, useEffect, useMemo } from '@teact';
 import { getActions, withGlobal } from '../../../global';
 
 import type { ApiChat, ApiChatMember, ApiUser } from '../../../api/types';
 import type { TabState } from '../../../global/types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { getPeerTitle } from '../../../global/helpers/peers';
 import {
   selectCanEditOwnRank, selectCanEditRank, selectChat, selectChatFullInfo, selectUser,
@@ -42,10 +43,18 @@ const RankModal = ({
   const { closeRankModal, openEditRankModal } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowMemberTags = fdbFlags.isAllowed('allow_member_tags');
 
-  const isOpen = Boolean(modal);
+  const isOpen = Boolean(modal) && allowMemberTags;
   const renderingModal = useCurrentOrPrev(modal);
   const isOwn = renderingModal?.userId === currentUserMember?.userId;
+
+  useEffect(() => {
+    if (modal && !allowMemberTags) {
+      closeRankModal();
+    }
+  }, [modal, allowMemberTags, closeRankModal]);
 
   const handleClose = useLastCallback(() => {
     closeRankModal();

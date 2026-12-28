@@ -160,9 +160,25 @@ const FLAG_CATALOG: FlagMeta[] = [
   },
   { key: 'allow_message_effects', label: '消息全屏动画特效', desc: '控制 6 种全屏发送动画特效（❤️🔥🎉👍👎💩），关闭后隐藏特效面板并拦截发送', category: 'media' },
   { key: 'allow_scheduled_messages', label: '定时发送消息', desc: '控制创建与定时投递消息，关闭后隐藏定时发送入口并拦截服务端定时排期', category: 'media' },
+  {
+    key: 'allow_repeat_scheduled',
+    aliases: ['schedule', 'repeat', '定时', '周期', '静默'],
+    label: '周期重复定时消息',
+    desc: '默认开启；支持按每日/每周/每两周/每月/每年周期自动续发定时消息及静默定时投递（单人活跃上限 20 个），关闭后仅保留普通单次定时',
+    category: 'media',
+  },
   { key: 'allow_stickers_and_gif', label: '动态贴纸与表情包', desc: '关闭后隐藏贴纸/表情面板入口并拦截贴纸发送', category: 'media' },
   { key: 'allow_gif_search', label: '内置零墙 GIF 动图搜索', desc: '关闭后禁止搜索与收藏动图，后端拒绝 GIF 搜索与保存', category: 'media' },
   { key: 'allow_message_translate', label: '单条消息一键翻译', desc: '关闭后禁止右键翻译消息，后端返回 403 拒绝翻译请求', category: 'media' },
+  {
+    key: 'allow_ai_tools',
+    aliases: ['ai', 'summarize', 'compose', '摘要', '写作', '润色'],
+    label: '私服 AI 摘要与写作工具',
+    desc: '默认关闭，全局生效不豁免（含管理员）；需在安全策略页配置私服 OpenAI 兼容模型（或启用留空复用翻译模型）后手动开启，支持长文 AI 摘要与输入框 AI 写作润色',
+    category: 'media',
+    defaultBadge: '默认全局关闭',
+    globalNonBypass: true,
+  },
   { key: 'allow_link_preview', label: '网页链接富卡片预览', desc: '关闭后不再抓取并展示外部网页标题/封面预览', category: 'media' },
   { key: 'allow_todo_lists', label: '群内协作待办清单 (TodoList)', desc: '关闭后隐藏附件菜单待办清单入口，后端禁止创建与勾选', category: 'media' },
   { key: 'allow_quick_replies', label: '客服/个人快捷回复短语库', desc: '关闭后禁止新建或调用 /快捷短语模板，后端 403 拦截', category: 'media' },
@@ -192,6 +208,13 @@ const FLAG_CATALOG: FlagMeta[] = [
     category: 'calls',
     defaultBadge: '默认全局隐藏',
     globalNonBypass: true,
+  },
+  {
+    key: 'allow_group_call_comments',
+    aliases: ['group call', 'comment', '弹幕', '群呼评论'],
+    label: '群通话实时弹幕评论',
+    desc: '默认开启；允许在多人音视频群通话中发送实时飘屏弹幕与表情互动（支持频控防刷与管理员删除），关闭后全端隐藏弹幕入口并拦截发送',
+    category: 'calls',
   },
   {
     key: 'allow_screen_share',
@@ -230,8 +253,29 @@ const FLAG_CATALOG: FlagMeta[] = [
     category: 'social',
   },
   { key: 'allow_create_poll', label: '群内发起投票', desc: '关闭后隐藏附件菜单中的发起投票入口并拦截投票创建', category: 'social' },
+  {
+    key: 'allow_poll_extensions',
+    aliases: ['poll', '投票', '选项', '时间戳'],
+    label: '超级投票增强',
+    desc: '默认开启；支持最高 12 个选项、允许成员新增选项、禁改投、打乱顺序、截止前隐藏结果及真实投票时间戳，关闭后回退为基础投票模式',
+    category: 'social',
+  },
   { key: 'allow_forum_topics', label: '论坛模式与多话题分区', desc: '关闭后禁止新建论坛群或新增讨论话题', category: 'social' },
   { key: 'allow_group_join_requests', label: '入群审核申请队列', desc: '关闭后禁止群主开启加群需审批功能与待审入群申请', category: 'social' },
+  {
+    key: 'allow_welcome_messages',
+    aliases: ['welcome', '欢迎', '新成员', 'ephemeral'],
+    label: '入群欢迎消息',
+    desc: '默认开启；允许群主/管理员配置最多 5 条新成员专属欢迎消息（仅入群本人可见），关闭后全端隐藏配置入口并停止自动投递',
+    category: 'social',
+  },
+  {
+    key: 'allow_member_tags',
+    aliases: ['tag', 'rank', '标签', '头衔'],
+    label: '群成员自定义标签',
+    desc: '默认开启；允许群管理员及群内普通成员设置最长 16 字的专属群标签并在消息气泡展示（受群内自设标签权限与敏感词校验约束），关闭后全端隐藏编辑入口并拦截修改',
+    category: 'social',
+  },
   { key: 'allow_multi_invites', label: '多链接限时限次群邀请', desc: '关闭后禁止群管理创建额外的限次/限时分渠道邀请链接', category: 'social' },
   { key: 'allow_stories', label: '24 小时动态 (Stories 朋友圈)', desc: '关闭后隐藏顶部动态栏并禁止发布/浏览 24 小时动态', category: 'social' },
   { key: 'allow_shared_folders', label: '共享文件夹一键进多群', desc: '关闭后禁止创建或通过共享文件夹链接批量加入多群', category: 'social' },
@@ -297,9 +341,9 @@ const CATEGORIES: {
   subtitle: string;
   icon: React.ReactNode;
 }[] = [
-  { id: 'media', title: '媒体、协作与输入控制', subtitle: '图片、原图、文件、位置/名片、云草稿、AI 语音转文字、圆形短视频、动画特效、定时消息、贴纸、GIF、待办、快捷回复与翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400 shrink-0" /> },
-  { id: 'calls', title: '音视频通话、互动与实时状态', subtitle: '1v1 语音三档策略、视频/SFU 群通话、屏幕共享、趣味骰子游戏、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400 shrink-0" /> },
-  { id: 'social', title: '小程序生态、社交与群防挖人', subtitle: '小程序总开关、加好友、陌生人私聊、群成员可见性、群邀请链接、建群/频道、频道评论区与动态', icon: <Users className="w-4 h-4 text-emerald-400 shrink-0" /> },
+  { id: 'media', title: '媒体、协作与输入控制', subtitle: '图片、原图、文件、位置/名片、云草稿、AI 语音转文字、私服 AI 摘要写作、圆形短视频、动画特效、周期定时消息、贴纸、GIF、待办、快捷回复与翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400 shrink-0" /> },
+  { id: 'calls', title: '音视频通话、互动与实时状态', subtitle: '1v1 语音三档策略、视频/SFU 群通话、群呼实时弹幕评论、屏幕共享、趣味骰子游戏、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400 shrink-0" /> },
+  { id: 'social', title: '小程序生态、社交与群防挖人', subtitle: '小程序总开关、加好友、陌生人私聊、群成员可见性与标签、入群欢迎消息、超级投票、群邀请链接、建群/频道、频道评论区与动态', icon: <Users className="w-4 h-4 text-emerald-400 shrink-0" /> },
   { id: 'profile', title: '个人资料、个性化与留痕审计', subtitle: '改昵称、动态视频头像、聊天分组、自定义主题壁纸、置顶消息、清空历史、收藏夹与全局搜索', icon: <UserCog className="w-4 h-4 text-cyan-400 shrink-0" /> },
   { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、防撤回、转发、媒体下载、截屏提醒、扫码登录、自定义代理、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400 shrink-0" /> },
 ];
@@ -694,8 +738,8 @@ export default function FeatureFlagsPage({
 
   const applyPresetAllOn = () => {
     if (isBusy) return;
-    // Defaults (64 boolean + 2 policies = 66 keys): global non-bypass calls/transcription/custom-proxy=false,
-    // location/contact=false, cloud_drafts/channel_comments=true, allow_message_recall=true, global_protect_content=false.
+    // Defaults (70 boolean + 2 policies = 72 keys): global non-bypass calls/transcription/custom-proxy/ai_tools=false,
+    // location/contact=false, cloud_drafts/channel_comments + 5 R29 IM flags=true, allow_message_recall=true, global_protect_content=false.
     const allOn: FeatureFlags = {
       ...DEFAULT_FEATURE_FLAGS,
       allow_add_contact: true,
@@ -718,6 +762,12 @@ export default function FeatureFlagsPage({
       allow_custom_proxy: false,
       allow_cloud_drafts: true,
       allow_channel_comments: true,
+      allow_welcome_messages: true,
+      allow_member_tags: true,
+      allow_poll_extensions: true,
+      allow_repeat_scheduled: true,
+      allow_group_call_comments: true,
+      allow_ai_tools: false,
       allow_message_recall: true,
       global_protect_content: false,
       enable_screenshot_notify: true,
@@ -725,7 +775,7 @@ export default function FeatureFlagsPage({
     const changes = buildDiffItems(allOn, 'admin_to_member', 'hide_member_revoke', true);
     setPendingConfirm({
       title: '确认应用「恢复标准默认」预设',
-      description: `将全站 ${FLAG_CATALOG.length} 项功能开关恢复为标准运营默认配置（保留管理员呼叫与默认防撤回保护；AI 语音转文字、视频/群通话、位置/名片分享与自定义代理保持默认关闭，云端草稿与频道评论保持默认开启），变更立即生效。`,
+      description: `将全站 ${FLAG_CATALOG.length} 项功能开关恢复为标准运营默认配置（保留管理员呼叫与默认防撤回保护；AI 语音转文字、私服 AI 工具、视频/群通话、位置/名片分享与自定义代理保持默认关闭，入群欢迎消息、成员标签、超级投票、周期定时与群呼弹幕保持默认开启），变更立即生效。`,
       confirmText: '确认恢复标准默认',
       danger: false,
       keyTag: 'preset_all',
@@ -762,6 +812,12 @@ export default function FeatureFlagsPage({
       allow_custom_proxy: false,
       allow_cloud_drafts: true,
       allow_channel_comments: true,
+      allow_welcome_messages: true,
+      allow_member_tags: true,
+      allow_poll_extensions: true,
+      allow_repeat_scheduled: true,
+      allow_group_call_comments: true,
+      allow_ai_tools: false,
       allow_message_recall: true,
       global_protect_content: false,
       enable_screenshot_notify: true,
@@ -769,7 +825,7 @@ export default function FeatureFlagsPage({
     const changes = buildDiffItems(antiPoach, 'admin_to_member', 'hide_member_revoke', true);
     setPendingConfirm({
       title: '确认切换「商业防挖人运营模式」',
-      description: '将统一关闭普通成员加好友、陌生人私聊、查看群成员、分享群邀请链接、发送位置/联系人名片、建群/频道、改资料/动态视频头像、自定义代理及全局搜索等防挖人相关开关（保留云端草稿与频道评论区）。',
+      description: '将统一关闭普通成员加好友、陌生人私聊、查看群成员、分享群邀请链接、发送位置/联系人名片、建群/频道、改资料/动态视频头像、自定义代理、私服 AI 工具及全局搜索等防挖人相关开关（保留云端草稿、频道评论区、欢迎消息与社群协作功能）。',
       confirmText: '确认应用防挖人模式',
       danger: false,
       keyTag: 'preset_antipoach',
@@ -800,6 +856,12 @@ export default function FeatureFlagsPage({
       allow_custom_proxy: false,
       allow_cloud_drafts: false,
       allow_channel_comments: false,
+      allow_welcome_messages: false,
+      allow_member_tags: false,
+      allow_poll_extensions: false,
+      allow_repeat_scheduled: false,
+      allow_group_call_comments: false,
+      allow_ai_tools: false,
       allow_add_contact: false,
       allow_stranger_dm: false,
       allow_view_group_members: false,
@@ -823,7 +885,7 @@ export default function FeatureFlagsPage({
     const changes = buildDiffItems(strict, 'disabled', 'hide_member_revoke', true);
     setPendingConfirm({
       title: '确认切换「一键高安全防泄密模式」',
-      description: '高危全局管控 preset：将立即开启全站防转发/防截屏/零本地缓存，并关闭转发、下载、通话、位置/名片、云端草稿、频道评论、自定义代理、小程序、扫码登录、AI 转文字、注册、多账号与防挖人相关能力！',
+      description: '高危全局管控 preset：将立即开启全站防转发/防截屏/零本地缓存，并关闭转发、下载、通话、位置/名片、云端草稿、频道评论、欢迎消息、成员标签、超级投票、周期定时、群呼弹幕、私服 AI 工具、自定义代理、小程序、扫码登录、AI 转文字、注册、多账号与防挖人相关能力！',
       confirmText: '确认开启高安全防泄密',
       danger: true,
       keyTag: 'preset_strict',
@@ -959,7 +1021,7 @@ export default function FeatureFlagsPage({
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                开启时，关闭下方任意功能仅限制普通用户，管理员与超级管理员仍可正常使用（语音/视频/群通话、AI 转文字与自定义代理等全局开关除外）；关闭后管理员客户端也同步受限。
+                开启时，关闭下方任意功能仅限制普通用户，管理员与超级管理员仍可正常使用（语音/视频/群通话、AI 转文字、私服 AI 工具与自定义代理等全局开关除外）；关闭后管理员客户端也同步受限。
               </p>
             </div>
           </div>
@@ -1004,7 +1066,7 @@ export default function FeatureFlagsPage({
         </div>
       </div>
 
-      {/* Categorized 64 Toggle Cards across 5 Groups */}
+      {/* Categorized 70 Toggle Cards across 5 Groups */}
       <div className="space-y-6">
         {filteredByCategory.map((group) => (
           <section key={group.id} className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">

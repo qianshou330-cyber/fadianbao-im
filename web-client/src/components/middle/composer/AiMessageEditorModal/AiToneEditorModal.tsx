@@ -97,14 +97,14 @@ const AiToneEditorModal = ({
         title: title.trim(),
         emojiId: emojiId!,
         prompt: prompt.trim(),
-        shouldDisplayAuthor: shouldDisplayAuthor || undefined,
+        shouldDisplayAuthor: Boolean(shouldDisplayAuthor),
       });
     } else {
       createAiTone({
         title: title.trim(),
         emojiId: emojiId!,
         prompt: prompt.trim(),
-        shouldDisplayAuthor: shouldDisplayAuthor || undefined,
+        shouldDisplayAuthor: Boolean(shouldDisplayAuthor),
       });
     }
     handleClose();

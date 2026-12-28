@@ -83,3 +83,6 @@ var V4616Round25AuxiliarySessionsSQL string
 //go:embed 027_round27_parity.sql
 var V4618Round27ParitySQL string
 
+//go:embed 028_round29_blog_parity_and_ai.sql
+var V4621Round29BlogParityAndAISQL string
+

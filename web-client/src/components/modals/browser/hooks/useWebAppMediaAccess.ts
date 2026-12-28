@@ -116,6 +116,21 @@ function useWebAppMediaAccess(
   const handleAccessUpdate = useLastCallback((
     prevCamera?: boolean, prevMicrophone?: boolean, prevIsModalOpen?: boolean,
   ) => {
+    const prevPermissions: BotAppPermissions = { camera: prevCamera, microphone: prevMicrophone };
+    const revokedKinds = WEB_APP_MEDIA_KINDS.filter(
+      (kind) => (prevPermissions[kind] || appliedPermissionsRef.current?.[kind]) && !permissions?.[kind],
+    );
+    if (webApp && revokedKinds.length) {
+      if (isRequestPendingRef.current && prevIsModalOpen && !isModalOpen) {
+        isRequestPendingRef.current = false;
+      }
+      // The browser cannot stop a capture the frame already has, and a forced reload does not rely on the Mini App
+      forceReloadFrame(webApp.url);
+      markPermissionsApplied();
+      showNotification({ message: { key: getRevokedNotificationKey(revokedKinds) } });
+      return;
+    }
+
     if (isRequestPendingRef.current) {
       if (prevIsModalOpen && !isModalOpen) {
         isRequestPendingRef.current = false;
@@ -125,17 +140,6 @@ function useWebAppMediaAccess(
     }
 
     if (!webApp || (prevCamera === permissions?.camera && prevMicrophone === permissions?.microphone)) return;
-
-    const revokedKinds = WEB_APP_MEDIA_KINDS.filter(
-      (kind) => appliedPermissionsRef.current?.[kind] && !permissions?.[kind],
-    );
-    if (revokedKinds.length) {
-      // The browser cannot stop a capture the frame already has, and a forced reload does not rely on the Mini App
-      forceReloadFrame(webApp.url);
-      markPermissionsApplied();
-      showNotification({ message: { key: getRevokedNotificationKey(revokedKinds) } });
-      return;
-    }
 
     sendEvent({ eventType: 'media_access_changed', eventData: buildAccessState() });
   });

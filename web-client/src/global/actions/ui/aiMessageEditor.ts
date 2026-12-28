@@ -1,6 +1,7 @@
 import type { RequiredGlobalActions } from '../../index';
 import type { ActionReturnType, GlobalState, TabState } from '../../types';
 
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
 import {
   buildAiChatStyleFromEditor,
@@ -38,6 +39,7 @@ function updateAiMessageEditorModal<T extends GlobalState>(
 }
 
 addActionHandler('openAiMessageEditorModal', (global, actions, payload): ActionReturnType => {
+  if (!fdbFeatureFlags.isAiComposeEnabled()) return undefined;
   const {
     chatId, threadId, content, initialTab = 'style', isFromAttachment, isEditing,
     tabId = getCurrentTabId(),
@@ -256,6 +258,7 @@ addActionHandler('cancelAiRewriteOnSend', (global, actions, payload): ActionRetu
 });
 
 addActionHandler('openAiToneEditorModal', (global, actions, payload): ActionReturnType => {
+  if (!fdbFeatureFlags.isAiComposeEnabled()) return undefined;
   const { toneToEdit, tabId = getCurrentTabId() } = payload || {};
 
   if (!toneToEdit && showToneLimitNotification(global, actions, tabId)) {

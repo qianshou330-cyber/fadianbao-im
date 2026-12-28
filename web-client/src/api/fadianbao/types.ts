@@ -110,6 +110,9 @@ export interface GoGroup {
   member_count?: number;
   member_uids?: string[];
   member_titles?: Record<string, string>;
+  allow_member_edit_rank?: boolean;
+  pending_creator_uid?: string;
+  pending_creator_at?: string;
   created_at?: string;
 }
 
@@ -124,6 +127,7 @@ export interface GoGroupMemberInfo {
   admin_rights?: Record<string, boolean>;
   title?: string;
   custom_title?: string;
+  custom_rank?: string;
   is_muted?: boolean;
   banned_rights_json?: string;
   banned_until?: string;
@@ -279,6 +283,13 @@ export interface GoPollOption {
   text: string;
   voter_uids?: string[];
   vote_count: number;
+  added_by?: string;
+  added_at?: string | number;
+  date?: number;
+  link_url?: string;
+  media_json?: string;
+  is_chosen?: boolean;
+  meta?: Record<string, any>;
 }
 
 export interface GoPoll {
@@ -288,19 +299,53 @@ export interface GoPoll {
   channel_type: number;
   creator_uid: string;
   question: string;
+  description?: string;
   options: GoPollOption[];
   multi_select?: boolean;
   anonymous?: boolean;
   closed?: boolean;
   is_quiz?: boolean;
   quiz?: boolean;
+  open_answers?: boolean;
+  shuffle_answers?: boolean;
+  revoting_disabled?: boolean;
+  hide_results_until_close?: boolean;
+  option_meta_json?: string;
+  option_meta?: Record<string, any>;
   correct_option?: number;
   correct_answers?: Array<number | string>;
   solution?: string;
   close_period?: number;
-  close_date?: number;
+  close_date?: number | string;
   close_at?: string;
+  my_votes?: number[];
+  total_voters?: number;
   created_at?: string;
+}
+
+export interface GoWelcomeMessage {
+  group_id?: string;
+  msg_seq: number;
+  text?: string;
+  payload_json?: string;
+  payload?: Record<string, any>;
+  created_by?: string;
+  updated_at?: string;
+}
+
+export interface GoGroupCallComment {
+  id: number | string;
+  call_id: string;
+  group_id?: string;
+  from_uid: string;
+  from_name?: string;
+  from_admin?: boolean;
+  message_text?: string;
+  text?: string;
+  entities_json?: string;
+  entities?: any[];
+  created_at?: string;
+  date?: number;
 }
 
 export interface GoChannelComment {

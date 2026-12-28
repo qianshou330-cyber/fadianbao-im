@@ -138,6 +138,18 @@ type MemoryStore struct {
 	miniAppCloudStorage map[string]map[string]string    // "userUID:appID" -> key -> value
 	savedDialogPins     map[string]map[string]time.Time // userUID -> peerKey -> pinnedAt
 	burnedTTLMedia      map[string]string               // fileID -> messageID
+
+	// v4.6.21 (Round 29): Welcome messages, poll vote timestamps, 2FA SRP passwords, AI tones/usage, group call messages
+	groupWelcomeMessages map[string]map[int]models.GroupWelcomeMessage    // groupID -> seq -> msg
+	pollVoteRecords      map[string][]models.PollVoteRecord               // pollID -> vote records
+	user2FAPasswords     map[string]*models.User2FAPassword               // userUID -> 2FA password
+	aiComposeTones       map[int64]*models.AIComposeTone                  // id -> tone
+	aiComposeToneBySlug  map[string]int64                                 // slug -> id
+	nextAIComposeToneID  int64
+	aiUsageDaily         map[string]int                                   // "uid|dayKey" -> count
+	aiChatStyles         map[string]map[string]string                     // userUID -> peerKey -> styleJSON
+	groupCallMessages    map[string][]models.GroupCallMessage             // callID -> msgs
+	nextGroupCallMsgID   int
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -235,6 +247,16 @@ func NewMemoryStore() *MemoryStore {
 		miniAppCloudStorage:        make(map[string]map[string]string),
 		savedDialogPins:            make(map[string]map[string]time.Time),
 		burnedTTLMedia:             make(map[string]string),
+		groupWelcomeMessages:       make(map[string]map[int]models.GroupWelcomeMessage),
+		pollVoteRecords:            make(map[string][]models.PollVoteRecord),
+		user2FAPasswords:           make(map[string]*models.User2FAPassword),
+		aiComposeTones:             make(map[int64]*models.AIComposeTone),
+		aiComposeToneBySlug:        make(map[string]int64),
+		nextAIComposeToneID:        1,
+		aiUsageDaily:               make(map[string]int),
+		aiChatStyles:               make(map[string]map[string]string),
+		groupCallMessages:          make(map[string][]models.GroupCallMessage),
+		nextGroupCallMsgID:         1,
 	}
 	return m
 }
@@ -498,6 +520,11 @@ func (m *MemoryStore) GetSettings(_ context.Context) (models.SystemSettings, err
 	out.StoryDailyLimit = models.EffectiveStoryDailyLimit(out)
 	out.StoryMaxVideoSec = models.EffectiveStoryMaxVideoSec(out)
 	out.StoryArchiveRetentionDays = models.EffectiveStoryArchiveRetentionDays(out)
+	effAIFallback := models.EffectiveAIFallbackToTranslate(out)
+	out.AIFallbackToTranslate = &effAIFallback
+	out.AIDailyLimit = models.EffectiveAIDailyLimit(out)
+	out.AIRPMLimit = models.EffectiveAIRPMLimit(out)
+	out.AIAPIKeyConfigured = strings.TrimSpace(out.AIAPIKey) != ""
 	return out, nil
 }
 
@@ -574,6 +601,23 @@ func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings)
 		m.settings.DirectOSSUploadEnabled = &v
 	}
 	m.settings.OSSUploadEndpoint = strings.TrimSpace(s.OSSUploadEndpoint)
+	m.settings.AIAPIURL = strings.TrimSpace(s.AIAPIURL)
+	m.settings.AIAPIKey = strings.TrimSpace(s.AIAPIKey)
+	m.settings.AIAPIKeyConfigured = m.settings.AIAPIKey != ""
+	m.settings.AIModel = strings.TrimSpace(s.AIModel)
+	if s.AIFallbackToTranslate != nil {
+		v := *s.AIFallbackToTranslate
+		m.settings.AIFallbackToTranslate = &v
+	} else {
+		v := models.EffectiveAIFallbackToTranslate(m.settings)
+		m.settings.AIFallbackToTranslate = &v
+	}
+	if s.AIDailyLimit > 0 {
+		m.settings.AIDailyLimit = models.ClampAIDailyLimit(s.AIDailyLimit)
+	}
+	if s.AIRPMLimit > 0 {
+		m.settings.AIRPMLimit = models.ClampAIRPMLimit(s.AIRPMLimit)
+	}
 	return nil
 }
 
@@ -626,6 +670,16 @@ func (m *MemoryStore) CreateGroup(_ context.Context, g *models.Group) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	g.CreatedAt = time.Now()
+	allowRank := true
+	if strings.TrimSpace(g.DefaultBannedRightsJSON) != "" {
+		var br map[string]any
+		if json.Unmarshal([]byte(g.DefaultBannedRightsJSON), &br) == nil {
+			if er, ok := br["edit_rank"].(bool); ok && er {
+				allowRank = false
+			}
+		}
+	}
+	g.AllowMemberEditRank = allowRank
 	cp := *g
 	cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
 	cp.MemberCount = len(cp.MemberUIDs)
@@ -1399,6 +1453,19 @@ func (m *MemoryStore) DeleteUser(_ context.Context, uid string) error {
 			}
 		}
 		delete(m.userGroups, uid)
+	}
+	delete(m.user2FAPasswords, uid)
+	delete(m.aiChatStyles, uid)
+	for id, tone := range m.aiComposeTones {
+		if tone != nil && tone.OwnerUID == uid {
+			delete(m.aiComposeToneBySlug, tone.Slug)
+			delete(m.aiComposeTones, id)
+		}
+	}
+	for k := range m.aiUsageDaily {
+		if strings.HasPrefix(k, uid+"|") {
+			delete(m.aiUsageDaily, k)
+		}
 	}
 	for sid, sess := range m.sessions {
 		if sess.UID == uid {

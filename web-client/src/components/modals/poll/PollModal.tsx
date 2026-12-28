@@ -14,6 +14,7 @@ import type { MessageList } from '../../../types';
 import type { IconName } from '../../../types/icons';
 import { MAIN_THREAD_ID } from '../../../api/types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { requestMeasure } from '../../../lib/fasterdom/fasterdom';
 import { isChatChannel } from '../../../global/helpers';
 import { getChatNotifySettings } from '../../../global/helpers/notifications';
@@ -168,6 +169,10 @@ const PollModal = ({
   } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowPollExtensions = fdbFlags.isAllowed('allow_poll_extensions');
+  const maxAllowedAnswers = allowPollExtensions ? 12 : 10;
+  const effectivePollMaxAnswers = Math.min(maxAllowedAnswers, Math.max(2, pollMaxAnswers || maxAllowedAnswers));
 
   const mainButtonRef = useRef<HTMLButtonElement>();
   const optionListRef = useRef<HTMLDivElement>();
@@ -181,7 +186,7 @@ const PollModal = ({
   const [isQuizMode, setIsQuizMode] = useState(Boolean(modal.isQuiz));
   const [correctAnswerIds, setCorrectAnswerIds] = useState<string[]>([]);
   const [solution, setSolution] = useState('');
-  const [canAddAnswers, setCanAddAnswers] = useState(true);
+  const [canAddAnswers, setCanAddAnswers] = useState(allowPollExtensions);
   const [canRevote, setCanRevote] = useState(true);
   const [shouldShuffleAnswers, setShouldShuffleAnswers] = useState(false);
   const [isRestrictedToSubscribers, setIsRestrictedToSubscribers] = useState(false);
@@ -192,6 +197,17 @@ const PollModal = ({
   const [shouldHideResultsUntilClose, setShouldHideResultsUntilClose] = useState(false);
   const [hasSubmitted, setHasSubmitted] = useState(false);
   const [isCloseDatePickerOpen, setIsCloseDatePickerOpen] = useState(false);
+
+  useEffect(() => {
+    if (!allowPollExtensions) {
+      setCanAddAnswers(false);
+      setCanRevote(true);
+      setShouldShuffleAnswers(false);
+      setShouldHideResultsUntilClose(false);
+      setDescription('');
+      setOptions((current) => normalizeOptions(current, 10));
+    }
+  }, [allowPollExtensions]);
 
   const [requestCalendar, calendar] = useSchedule();
   const [isCountryPickerModalOpen, openCountryPickerModal, closeCountryPickerModal] = useFlag();
@@ -286,7 +302,7 @@ const PollModal = ({
   const isCorrectAnswerInvalid = hasSubmitted && isQuizMode && !correctAnswerPositions.length;
   const isAddAnswersDisabled = isQuizMode || !isPublic;
   const minOptionsCount = isQuizMode ? MIN_QUIZ_OPTIONS_COUNT : MIN_OPTIONS_COUNT;
-  const remainingOptionsCount = Math.max(pollMaxAnswers - filledOptions.length, 0);
+  const remainingOptionsCount = Math.max(effectivePollMaxAnswers - filledOptions.length, 0);
   const hasCountryLimit = selectedCountryIds !== undefined;
   const selectedCountriesCount = selectedCountryIds?.length || 0;
   const isSendDisabled = !trimmedQuestion
@@ -342,7 +358,7 @@ const PollModal = ({
         return result;
       }, []);
 
-      return normalizeOptions(nextOptions, pollMaxAnswers);
+      return normalizeOptions(nextOptions, effectivePollMaxAnswers);
     });
   });
 
@@ -364,11 +380,11 @@ const PollModal = ({
       option.id === id ? { ...option, text: value } : option
     ));
 
-    setOptions(normalizeOptions(nextOptions, pollMaxAnswers));
+    setOptions(normalizeOptions(nextOptions, effectivePollMaxAnswers));
   });
 
   const handleRemoveOption = useLastCallback((id: string) => {
-    const nextOptions = normalizeOptions(options.filter((option) => option.id !== id), pollMaxAnswers);
+    const nextOptions = normalizeOptions(options.filter((option) => option.id !== id), effectivePollMaxAnswers);
     setOptions(nextOptions);
     setCorrectAnswerIds(correctAnswerIds.filter((correctAnswerId) => correctAnswerId !== id));
   });
@@ -497,7 +513,7 @@ const PollModal = ({
         ...option,
         text: option.text.trim().substring(0, MAX_OPTION_LENGTH),
       })),
-      pollMaxAnswers,
+      effectivePollMaxAnswers,
     );
 
     setQuestion(trimmedQuestion);
@@ -532,12 +548,12 @@ const PollModal = ({
         isPublic: !isChannel && isPublic ? true : undefined,
         isMultipleChoice: isMultipleAnswers ? true : undefined,
         isQuiz: isQuizMode ? true : undefined,
-        canAddAnswers: !isChannel && isPublic && canAddAnswers ? true : undefined,
-        isRevoteDisabled: !canRevote ? true : undefined,
-        shouldShuffleAnswers: shouldShuffleAnswers ? true : undefined,
+        canAddAnswers: allowPollExtensions && !isChannel && isPublic && canAddAnswers ? true : undefined,
+        isRevoteDisabled: allowPollExtensions && !canRevote ? true : undefined,
+        shouldShuffleAnswers: allowPollExtensions && shouldShuffleAnswers ? true : undefined,
         isRestrictedToSubscribers: isChannel && isRestrictedToSubscribers ? true : undefined,
         allowedCountryCodes: isChannel && selectedCountryIds?.length ? selectedCountryIds : undefined,
-        shouldHideResultsUntilClose: shouldHideResultsUntilClose ? true : undefined,
+        shouldHideResultsUntilClose: allowPollExtensions && shouldHideResultsUntilClose ? true : undefined,
         closePeriod,
         closeDate,
         isCreator: true,
@@ -557,7 +573,7 @@ const PollModal = ({
   ) => {
     sendMessage({
       messageList,
-      text: description,
+      text: allowPollExtensions ? description : '',
       poll,
       confirmedStars: paidMessagesStars || 0,
       isSilent: scheduledAt ? undefined : (isSilent || isSilentPosting),
@@ -656,12 +672,14 @@ const PollModal = ({
             error={hasSubmitted && !trimmedQuestion ? lang('PollsChooseQuestion') : undefined}
             onChange={handleQuestionChange}
           />
-          <InputText
-            className={styles.input}
-            label={lang('DescriptionOptionalPlaceholder')}
-            value={description}
-            onChange={handleDescriptionChange}
-          />
+          {allowPollExtensions && (
+            <InputText
+              className={styles.input}
+              label={lang('DescriptionOptionalPlaceholder')}
+              value={description}
+              onChange={handleDescriptionChange}
+            />
+          )}
         </Island>
 
         <IslandTitle>{lang('PollModalOptionsTitle')}</IslandTitle>
@@ -795,7 +813,7 @@ const PollModal = ({
             checked={isMultipleAnswers}
             onChange={handleMultipleAnswersChange}
           />
-          {!isChannel && (
+          {allowPollExtensions && !isChannel && (
             <SettingRow
               iconName="add-filled"
               iconBackgroundColor={ICON_COLORS.addAnswers}
@@ -807,22 +825,26 @@ const PollModal = ({
               onChange={setCanAddAnswers}
             />
           )}
-          <SettingRow
-            iconName="reload"
-            iconBackgroundColor={ICON_COLORS.revote}
-            label={lang('PollAllowVoteChanges')}
-            description={lang('PollAllowVoteChangesDescription')}
-            checked={canRevote}
-            onChange={setCanRevote}
-          />
-          <SettingRow
-            iconName="replace-round"
-            iconBackgroundColor={ICON_COLORS.shuffle}
-            label={lang('PollRandomOrder')}
-            description={lang('PollRandomOrderDescription')}
-            checked={shouldShuffleAnswers}
-            onChange={setShouldShuffleAnswers}
-          />
+          {allowPollExtensions && (
+            <SettingRow
+              iconName="reload"
+              iconBackgroundColor={ICON_COLORS.revote}
+              label={lang('PollAllowVoteChanges')}
+              description={lang('PollAllowVoteChangesDescription')}
+              checked={canRevote}
+              onChange={setCanRevote}
+            />
+          )}
+          {allowPollExtensions && (
+            <SettingRow
+              iconName="replace-round"
+              iconBackgroundColor={ICON_COLORS.shuffle}
+              label={lang('PollRandomOrder')}
+              description={lang('PollRandomOrderDescription')}
+              checked={shouldShuffleAnswers}
+              onChange={setShouldShuffleAnswers}
+            />
+          )}
           <SettingRow
             iconName="check-filled"
             iconBackgroundColor={ICON_COLORS.quiz}
@@ -870,11 +892,13 @@ const PollModal = ({
                   </MenuItem>
                 </Menu>
               </div>
-              <SettingRow
-                label={lang('PollHideResultsUntilClose')}
-                checked={shouldHideResultsUntilClose}
-                onChange={setShouldHideResultsUntilClose}
-              />
+              {allowPollExtensions && (
+                <SettingRow
+                  label={lang('PollHideResultsUntilClose')}
+                  checked={shouldHideResultsUntilClose}
+                  onChange={setShouldHideResultsUntilClose}
+                />
+              )}
             </>
           ) : undefined}
           {isChannel && (
@@ -1011,7 +1035,7 @@ function createPollOption(text = ''): PollOption {
 }
 
 function normalizeOptions(options: PollOption[], maxOptionsCount: number) {
-  const nextOptions = [...options];
+  const nextOptions = options.slice(0, maxOptionsCount);
 
   while (
     nextOptions.length > 1

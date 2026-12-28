@@ -5,6 +5,7 @@ import { getActions, withGlobal } from '../../global';
 
 import type { ApiChat, ApiChatBannedRights } from '../../api/types';
 
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { isChatPublic } from '../../global/helpers';
 import { selectChat, selectChatFullInfo } from '../../global/selectors';
 import stopEvent from '../../util/stopEvent';
@@ -61,6 +62,8 @@ const PermissionCheckboxList = ({
   const { isForum } = chat || {};
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowMemberTags = fdbFlags.isAllowed('allow_member_tags');
 
   const isPublic = useMemo(() => chat && isChatPublic(chat), [chat]);
   const shouldDisablePermissionForPublicGroup = hasLinkedChat || isPublic;
@@ -262,17 +265,19 @@ const PermissionCheckboxList = ({
             onChange={handlePermissionChange}
           />
         </CheckboxRow>
-        <CheckboxRow dividerInset={RowDividerInset.WideRegular}>
-          <Checkbox
-            name="editRank"
-            checked={!permissions.editRank}
-            label={lang('UserRestrictionsEditRank')}
-            blocking
-            permissionGroup={permissionGroup}
-            onChange={handlePermissionChange}
-            disabled={getControlIsDisabled && getControlIsDisabled('editRank')}
-          />
-        </CheckboxRow>
+        {allowMemberTags && (
+          <CheckboxRow dividerInset={RowDividerInset.WideRegular}>
+            <Checkbox
+              name="editRank"
+              checked={!permissions.editRank}
+              label={lang('UserRestrictionsEditRank')}
+              blocking
+              permissionGroup={permissionGroup}
+              onChange={handlePermissionChange}
+              disabled={getControlIsDisabled && getControlIsDisabled('editRank')}
+            />
+          </CheckboxRow>
+        )}
         <CheckboxRow
           dividerInset={RowDividerInset.WideRegular}
           onClick={shouldDisablePermissionForPublicGroup ? handleDisabledClick : undefined}

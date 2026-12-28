@@ -90,6 +90,19 @@ func encodeMessageEntities(entities []tg.MessageEntityClass) []map[string]any {
 			out = append(out, map[string]any{"t": "email", "o": v.Offset, "l": v.Length})
 		case *tg.MessageEntityCustomEmoji:
 			out = append(out, map[string]any{"t": "custom_emoji", "o": v.Offset, "l": v.Length, "doc_id": v.DocumentID})
+		case *tg.MessageEntityFormattedDate:
+			out = append(out, map[string]any{
+				"t":           "formatted_date",
+				"o":           v.Offset,
+				"l":           v.Length,
+				"date":        v.Date,
+				"relative":    v.Relative,
+				"short_time":  v.ShortTime,
+				"long_time":   v.LongTime,
+				"short_date":  v.ShortDate,
+				"long_date":   v.LongDate,
+				"day_of_week": v.DayOfWeek,
+			})
 		}
 	}
 	if len(out) == 0 {
@@ -188,6 +201,43 @@ func decodeMessageEntities(raw any) []tg.MessageEntityClass {
 			if docID > 0 {
 				out = append(out, &tg.MessageEntityCustomEmoji{Offset: off, Length: length, DocumentID: docID})
 			}
+		case "formatted_date", "formatteddate", "messageentityformatteddate":
+			dateVal := int(asFloat(m["date"]))
+			if dateVal <= 0 {
+				dateVal = int(asFloat(m["formattedDate"]))
+			}
+			rel, _ := m["relative"].(bool)
+			st, _ := m["short_time"].(bool)
+			if !st {
+				st, _ = m["shortTime"].(bool)
+			}
+			lt, _ := m["long_time"].(bool)
+			if !lt {
+				lt, _ = m["longTime"].(bool)
+			}
+			sd, _ := m["short_date"].(bool)
+			if !sd {
+				sd, _ = m["shortDate"].(bool)
+			}
+			ld, _ := m["long_date"].(bool)
+			if !ld {
+				ld, _ = m["longDate"].(bool)
+			}
+			dow, _ := m["day_of_week"].(bool)
+			if !dow {
+				dow, _ = m["dayOfWeek"].(bool)
+			}
+			out = append(out, &tg.MessageEntityFormattedDate{
+				Relative:  rel,
+				ShortTime: st,
+				LongTime:  lt,
+				ShortDate: sd,
+				LongDate:  ld,
+				DayOfWeek: dow,
+				Offset:    off,
+				Length:    length,
+				Date:      dateVal,
+			})
 		}
 	}
 	return out

@@ -221,10 +221,10 @@ func TestRound13AntiBombLimitsOnMTProto(t *testing.T) {
 	})
 	assertMsgTooLong("caption>1024", err)
 
-	// 6. Poll > 10 options
-	pollAns := make([]tg.PollAnswerClass, 11)
+	// 6. Poll > 12 options (Round 29 GAP-04 raised MaxPollOptions to 12)
+	pollAns := make([]tg.PollAnswerClass, 13)
 	for i := range pollAns {
-		pollAns[i] = &tg.PollAnswer{Text: tg.TextWithEntities{Text: fmt.Sprintf("opt %d", i)}, Option: []byte{byte('0' + i)}}
+		pollAns[i] = &tg.PollAnswer{Text: tg.TextWithEntities{Text: fmt.Sprintf("opt %d", i)}, Option: []byte(fmt.Sprintf("%d", i))}
 	}
 	_, err = callRPC(t, gw, s1, &tg.MessagesSendMediaRequest{
 		Peer: peerU2,
@@ -233,7 +233,7 @@ func TestRound13AntiBombLimitsOnMTProto(t *testing.T) {
 		},
 		RandomID: 1031,
 	})
-	assertMsgTooLong("poll>10", err)
+	assertMsgTooLong("poll>12", err)
 
 	// 7. Todo > 30 items
 	todoItems := make([]tg.TodoItem, 31)
@@ -601,8 +601,8 @@ func TestRound13SingleflightPingDelayMigrationPresenceAndKillSwitches(t *testing
 	for _, entry := range appCfgObj.(*tg.HelpAppConfig).Config.(*tg.JSONObject).Value {
 		kv[entry.Key] = entry.Value
 	}
-	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.20" {
-		t.Fatalf("expected fdb_version=4.6.20, got %+v", kv["fdb_version"])
+	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.21" {
+		t.Fatalf("expected fdb_version=4.6.21, got %+v", kv["fdb_version"])
 	}
 	if v, ok := kv["stargifts_blocked"].(*tg.JSONBool); !ok || !v.Value {
 		t.Fatalf("expected stargifts_blocked=true")

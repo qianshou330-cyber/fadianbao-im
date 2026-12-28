@@ -2232,7 +2232,7 @@ const Composer = ({
   ), [isAiRewriteActive, cancelOwnAiRewrite]);
 
   const handleOpenAiEditor = useLastCallback(() => {
-    if (!isInMessageList || hasRichMediaBlocking || isAiRewriteActive) return;
+    if (!fdbFlags.isAiComposeEnabled() || !isInMessageList || hasRichMediaBlocking || isAiRewriteActive) return;
 
     const value = richEditor.isEmpty() ? { blocks: [] } : richEditor.getValue();
     const formattedText = getRichInputAsFormatted(value);
@@ -3264,7 +3264,10 @@ const Composer = ({
     && !isComposerBlocked && !isEditingMedia;
   const canCloseRichInput = Boolean(isRichInputExpansionActive && !isComposerBlocked);
   const canToggleRichInput = canOpenRichInput || canCloseRichInput;
-  const shouldShowAiButton = false;
+  const isAiComposeAvailable = fdbFlags.isAiComposeEnabled();
+  const shouldShowAiButton = isAiComposeAvailable
+    && (isRichInputExpansionActive || (shouldShowRichInputButton && hasInputContent))
+    && !isInStoryViewer && !hasAttachments && !isComposerBlocked && !activeRecording && !hasRichMediaBlocking;
   const {
     ref: voiceRecordBarRef, shouldRender: shouldRenderVoiceRecordBar,
   } = useShowTransition<HTMLDivElement>({
@@ -3557,6 +3560,22 @@ const Composer = ({
             disabled={isRichInputExpansionActive && hasRichMediaBlocking}
             onClick={isRichInputExpansionActive ? collapseRichInput : handleOpenRichInput}
           />
+          {isAiComposeAvailable && (
+            <Button
+              round
+              faded
+              size="smaller"
+              className={buildClassName(
+                'ai-composer-button',
+                (!shouldShowAiButton || isRichInputExpansionActive) && 'ai-composer-button-hidden',
+              )}
+              color="translucent"
+              ariaLabel={lang('AiMessageEditor')}
+              iconName="ai"
+              tabIndex={shouldShowAiButton && !isRichInputExpansionActive ? 0 : -1}
+              onClick={handleOpenAiEditor}
+            />
+          )}
           <MessageInput
             ref={inputRef}
             id={inputId}

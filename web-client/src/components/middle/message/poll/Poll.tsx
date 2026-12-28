@@ -20,6 +20,7 @@ import type {
 import type { ObserveFn } from '../../../../hooks/useIntersectionObserver';
 import { type MediaViewerMedia, MediaViewerOrigin, type ThemeKey } from '../../../../types';
 
+import { useFdbFeatureFlags } from '../../../../api/fadianbao/featureFlags';
 import { getMessageHtmlId } from '../../../../global/helpers';
 import { getPeerTitle } from '../../../../global/helpers/peers';
 import { selectChat, selectPeer } from '../../../../global/selectors';
@@ -104,6 +105,8 @@ const Poll = ({
   } = getActions();
   const { appendPollAnswer } = getPromiseActions();
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowPollExtensions = fdbFlags.isAllowed('allow_poll_extensions');
   const serverTime = getServerTime();
 
   const { summary, results, attachedMedia } = poll;
@@ -164,7 +167,8 @@ const Poll = ({
   ) && summary.isPublic && hasResultData && !areResultsHiddenForCurrentUser;
   const canShowExplanation = hasExplanation && hasChosenAnswer;
   const canAppendAnswer = Boolean(
-    summary.canAddAnswers && !summary.isClosed && !isInScheduled && answers.length < pollMaxAnswers,
+    allowPollExtensions && summary.canAddAnswers && !summary.isClosed && !isInScheduled
+    && answers.length < Math.min(12, Math.max(pollMaxAnswers || 12, 12)),
   );
   const trimmedNewAnswerText = newAnswerText.trim().substring(0, MAX_OPTION_LENGTH);
 

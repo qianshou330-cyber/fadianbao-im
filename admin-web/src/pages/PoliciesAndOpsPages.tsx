@@ -40,6 +40,7 @@ import {
   AdminApiClient,
   AdminAuditLog,
   AdminUser,
+  AITestResponse,
   AntiRecallMode,
   AppRelease,
   copyTextToClipboard,
@@ -128,6 +129,33 @@ function isPresetTranslateModel(model: string): boolean {
   return TRANSLATE_MODEL_OPTIONS.some((opt) => opt.value === model);
 }
 
+const DEFAULT_AI_DAILY_LIMIT = 30;
+const DEFAULT_AI_RPM_LIMIT = 5;
+
+const AI_MODEL_OPTIONS = [
+  { value: '', label: '留空（启用复用时自动继承翻译模型）' },
+  { value: 'deepseek-chat', label: 'deepseek-chat（DeepSeek OpenAI 兼容默认）' },
+  { value: 'qwen-plus', label: 'qwen-plus（通义千问均衡推荐）' },
+  { value: 'gpt-4o-mini', label: 'gpt-4o-mini（OpenAI 兼容轻量）' },
+  { value: 'gpt-4o', label: 'gpt-4o（OpenAI 兼容高精）' },
+  { value: 'gemini-2.5-flash', label: 'gemini-2.5-flash（Gemini 兼容接口）' },
+];
+
+function isPresetAIModel(model: string): boolean {
+  return AI_MODEL_OPTIONS.some((opt) => opt.value === model);
+}
+
+function isMaskedSecretInput(val: string): boolean {
+  const trimmed = val.trim();
+  return trimmed === '********' || trimmed.includes('***');
+}
+
+function scrubSecretText(text: string, secret: string): string {
+  const s = secret.trim();
+  if (!text || !s) return text;
+  return text.split(s).join('[REDACTED]');
+}
+
 function normalizeRetentionDays(val: unknown, fallback: number): number {
   const num = Number(val);
   if (!Number.isFinite(num) || num < 0) return fallback;
@@ -145,6 +173,8 @@ function clampPolicyInt(val: unknown, fallback: number, min: number, max: number
 function normalizeSettings(raw: SystemSettings): SystemSettings {
   const rawKey = (raw.translate_api_key || '').trim();
   const translateKeyConfigured = Boolean(raw.translate_api_key_configured || rawKey.length > 0);
+  const rawAiKey = (raw.ai_api_key || '').trim();
+  const aiKeyConfigured = Boolean(raw.ai_api_key_configured || rawAiKey.length > 0);
   const resolvedAntiRecallMode = resolveAntiRecallMode(raw);
   return {
     ...raw,
@@ -159,6 +189,14 @@ function normalizeSettings(raw: SystemSettings): SystemSettings {
     translate_api_key: '',
     translate_api_key_configured: translateKeyConfigured,
     translate_model: (raw.translate_model || '').trim() || DEFAULT_TRANSLATE_MODEL,
+    ai_api_url: (raw.ai_api_url || '').trim(),
+    ai_api_key: '',
+    ai_api_key_configured: aiKeyConfigured,
+    ai_api_key_clear: false,
+    ai_model: (raw.ai_model || '').trim(),
+    ai_fallback_to_translate: raw.ai_fallback_to_translate !== false,
+    ai_daily_limit: clampPolicyInt(raw.ai_daily_limit, DEFAULT_AI_DAILY_LIMIT, 1, 10000),
+    ai_rpm_limit: clampPolicyInt(raw.ai_rpm_limit, DEFAULT_AI_RPM_LIMIT, 1, 120),
     group_message_retention_days:
       typeof raw.group_message_retention_days === 'number'
         ? normalizeRetentionDays(raw.group_message_retention_days, 3)
@@ -236,6 +274,14 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     translate_api_key: '',
     translate_api_key_configured: false,
     translate_model: DEFAULT_TRANSLATE_MODEL,
+    ai_api_url: '',
+    ai_api_key: '',
+    ai_api_key_configured: false,
+    ai_api_key_clear: false,
+    ai_model: '',
+    ai_fallback_to_translate: true,
+    ai_daily_limit: DEFAULT_AI_DAILY_LIMIT,
+    ai_rpm_limit: DEFAULT_AI_RPM_LIMIT,
     group_message_retention_days: 3,
     private_message_retention_days: 30,
     story_daily_limit: 5,
@@ -264,6 +310,12 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   const [translateApiKeyInput, setTranslateApiKeyInput] = useState('');
   const [showTranslateKey, setShowTranslateKey] = useState(false);
   const [useCustomTranslateModel, setUseCustomTranslateModel] = useState(false);
+  const [aiApiKeyInput, setAiApiKeyInput] = useState('');
+  const [showAiKey, setShowAiKey] = useState(false);
+  const [aiApiKeyClearPending, setAiApiKeyClearPending] = useState(false);
+  const [useCustomAiModel, setUseCustomAiModel] = useState(false);
+  const [aiDailyLimitInput, setAiDailyLimitInput] = useState(String(DEFAULT_AI_DAILY_LIMIT));
+  const [aiRpmLimitInput, setAiRpmLimitInput] = useState(String(DEFAULT_AI_RPM_LIMIT));
   const [invites, setInvites] = useState<InviteCode[]>([]);
   const [admins, setAdmins] = useState<AdminUser[]>([]);
   const [ownerUid, setOwnerUid] = useState('');
@@ -271,12 +323,13 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   const [maxUses, setMaxUses] = useState(999999);
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
-  const [savingSection, setSavingSection] = useState<'policy' | 'retention' | 'stories' | 'sms' | 'translate' | 'media_cdn' | null>(null);
+  const [savingSection, setSavingSection] = useState<'policy' | 'retention' | 'stories' | 'sms' | 'translate' | 'ai' | 'media_cdn' | null>(null);
   const [savedMsg, setSavedMsg] = useState('');
   const [retentionSavedMsg, setRetentionSavedMsg] = useState('');
   const [storiesSavedMsg, setStoriesSavedMsg] = useState('');
   const [smsSavedMsg, setSmsSavedMsg] = useState('');
   const [translateSavedMsg, setTranslateSavedMsg] = useState('');
+  const [aiSavedMsg, setAiSavedMsg] = useState('');
   const [mediaCdnSavedMsg, setMediaCdnSavedMsg] = useState('');
   const [saveErr, setSaveErr] = useState('');
   const [copiedCode, setCopiedCode] = useState('');
@@ -309,6 +362,11 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   const [translateTesting, setTranslateTesting] = useState(false);
   const [translateTestResult, setTranslateTestResult] = useState<TranslateTestResponse | null>(null);
   const [translateTestError, setTranslateTestError] = useState('');
+
+  // Private AI LLM live connectivity test state
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<AITestResponse | null>(null);
+  const [aiTestError, setAiTestError] = useState('');
 
   // SMS live balance, test send, and recent logs state
   const [overageLoading, setOverageLoading] = useState(false);
@@ -516,6 +574,11 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       setUseCustomTranslateModel(
         Boolean(normalized.translate_model && !isPresetTranslateModel(normalized.translate_model)),
       );
+      setAiApiKeyInput('');
+      setAiApiKeyClearPending(false);
+      setAiDailyLimitInput(String(normalized.ai_daily_limit ?? DEFAULT_AI_DAILY_LIMIT));
+      setAiRpmLimitInput(String(normalized.ai_rpm_limit ?? DEFAULT_AI_RPM_LIMIT));
+      setUseCustomAiModel(Boolean(normalized.ai_model && !isPresetAIModel(normalized.ai_model)));
       setInvites(inv.invites || []);
       setSmsLogs(logsRes.logs || []);
       const adminList = (uRes.users || []).filter(
@@ -544,7 +607,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   }, [client]);
 
   const persistSettings = async (
-    section: 'policy' | 'retention' | 'stories' | 'sms' | 'translate' | 'media_cdn',
+    section: 'policy' | 'retention' | 'stories' | 'sms' | 'translate' | 'ai' | 'media_cdn',
     successText: string,
   ) => {
     if (!settingsLoaded) {
@@ -621,6 +684,23 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
           translate_model: (settings.translate_model || '').trim() || DEFAULT_TRANSLATE_MODEL,
           ...(trimmedTranslateKey ? { translate_api_key: trimmedTranslateKey } : {}),
         };
+      } else if (section === 'ai') {
+        const trimmedAiKey = aiApiKeyInput.trim();
+        const hasNewAiKey = trimmedAiKey.length > 0 && !isMaskedSecretInput(trimmedAiKey);
+        const nextDailyLimit = clampPolicyInt(aiDailyLimitInput, DEFAULT_AI_DAILY_LIMIT, 1, 10000);
+        const nextRpmLimit = clampPolicyInt(aiRpmLimitInput, DEFAULT_AI_RPM_LIMIT, 1, 120);
+        payload = {
+          ai_api_url: (settings.ai_api_url || '').trim(),
+          ai_model: (settings.ai_model || '').trim(),
+          ai_fallback_to_translate: settings.ai_fallback_to_translate !== false,
+          ai_daily_limit: nextDailyLimit,
+          ai_rpm_limit: nextRpmLimit,
+          ...(hasNewAiKey
+            ? { ai_api_key: trimmedAiKey }
+            : aiApiKeyClearPending
+              ? { ai_api_key_clear: true }
+              : {}),
+        };
       } else {
         payload = {
           media_cdn_urls: parsedCdnUrls,
@@ -636,6 +716,8 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       setStoryDailyLimitInput(String(normalized.story_daily_limit ?? 5));
       setStoryMaxVideoSecInput(String(normalized.story_max_video_sec ?? 30));
       setStoryArchiveRetentionDaysInput(String(normalized.story_archive_retention_days ?? 30));
+      setAiDailyLimitInput(String(normalized.ai_daily_limit ?? DEFAULT_AI_DAILY_LIMIT));
+      setAiRpmLimitInput(String(normalized.ai_rpm_limit ?? DEFAULT_AI_RPM_LIMIT));
       if (section === 'media_cdn') {
         setMediaCdnUrlsText((normalized.media_cdn_urls || parsedCdnUrls).join('\n'));
       }
@@ -648,6 +730,11 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
           Boolean(normalized.translate_model && !isPresetTranslateModel(normalized.translate_model)),
         );
       }
+      if (section === 'ai') {
+        setAiApiKeyInput('');
+        setAiApiKeyClearPending(false);
+        setUseCustomAiModel(Boolean(normalized.ai_model && !isPresetAIModel(normalized.ai_model)));
+      }
 
       if (section === 'policy') {
         scheduleFeedbackClear('policy', setSavedMsg, successText, 3000);
@@ -657,6 +744,8 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         scheduleFeedbackClear('stories', setStoriesSavedMsg, successText, 3500);
       } else if (section === 'translate') {
         scheduleFeedbackClear('translate', setTranslateSavedMsg, successText, 3500);
+      } else if (section === 'ai') {
+        scheduleFeedbackClear('ai', setAiSavedMsg, successText, 3500);
       } else if (section === 'media_cdn') {
         scheduleFeedbackClear('media_cdn', setMediaCdnSavedMsg, successText, 4000);
         void loadOssStatus();
@@ -701,6 +790,53 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       setTranslateTestError(err instanceof Error ? err.message : '翻译引擎测试请求失败');
     } finally {
       setTranslateTesting(false);
+    }
+  };
+
+  const handleTestAIEngine = async () => {
+    const trimmedKey = aiApiKeyInput.trim();
+    const hasNewAiKey = trimmedKey.length > 0 && !isMaskedSecretInput(trimmedKey);
+    setAiTesting(true);
+    setAiTestError('');
+    setAiTestResult(null);
+    const startedAt = performance.now();
+    try {
+      const payload: {
+        ai_api_url?: string;
+        ai_api_key?: string;
+        ai_model?: string;
+        ai_fallback_to_translate?: boolean;
+      } = {
+        ai_api_url: (settings.ai_api_url || '').trim(),
+        ai_model: (settings.ai_model || '').trim(),
+        ai_fallback_to_translate: settings.ai_fallback_to_translate !== false,
+      };
+      if (hasNewAiKey) {
+        payload.ai_api_key = trimmedKey;
+      }
+      const res = await client.testAIEngine(payload);
+      const measuredLatency =
+        typeof res.latency_ms === 'number' ? res.latency_ms : Math.round(performance.now() - startedAt);
+      const sanitized: AITestResponse = {
+        ...res,
+        latency_ms: measuredLatency,
+        reply: res.reply ? scrubSecretText(res.reply, trimmedKey) : res.reply,
+        output: res.output ? scrubSecretText(res.output, trimmedKey) : res.output,
+        text: res.text ? scrubSecretText(res.text, trimmedKey) : res.text,
+        detail: res.detail ? scrubSecretText(res.detail, trimmedKey) : res.detail,
+        warning: res.warning ? scrubSecretText(res.warning, trimmedKey) : res.warning,
+        message: res.message ? scrubSecretText(res.message, trimmedKey) : res.message,
+        error: res.error ? scrubSecretText(res.error, trimmedKey) : res.error,
+      };
+      setAiTestResult(sanitized);
+      if (sanitized.ok === false || sanitized.error) {
+        setAiTestError(sanitized.error || sanitized.detail || sanitized.message || '私服 AI 连通性测试未通过');
+      }
+    } catch (err) {
+      const rawErr = err instanceof Error ? err.message : '私服 AI 连通性测试请求失败';
+      setAiTestError(scrubSecretText(rawErr, trimmedKey));
+    } finally {
+      setAiTesting(false);
     }
   };
 
@@ -812,6 +948,19 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     translateTestResult?.detail ||
     translateTestResult?.warning ||
     translateTestResult?.message ||
+    '';
+
+  const activeAiUrl = (settings.ai_api_url || '').trim();
+  const activeAiModel = (settings.ai_model || '').trim();
+  const aiFallbackEnabled = settings.ai_fallback_to_translate !== false;
+  const aiEngineLabel = aiTestResult?.provider || aiTestResult?.engine || '';
+  const aiOutputText = aiTestResult?.reply || aiTestResult?.output || aiTestResult?.text || '';
+  const isAiTestWarnOrErr = Boolean(aiTestError || aiTestResult?.ok === false || aiTestResult?.error);
+  const aiDetailText =
+    aiTestError ||
+    aiTestResult?.detail ||
+    aiTestResult?.warning ||
+    aiTestResult?.message ||
     '';
 
   return (
@@ -1943,6 +2092,405 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
             </div>
           )}
         </div>
+      </div>
+
+      {/* Private Self-Hosted OpenAI-Compatible AI LLM Configuration Card (Round 29 GAP-17 / D7) */}
+      <div
+        data-testid="policies-private-ai-card"
+        className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3.5">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-white flex-wrap">
+              <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
+              <span>私服 AI 大模型配置</span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                  activeAiUrl || settings.ai_api_key_configured
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                    : aiFallbackEnabled
+                      ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                      : 'bg-slate-800 text-slate-400'
+                }`}
+              >
+                {activeAiUrl || settings.ai_api_key_configured
+                  ? '独立 AI 模型已配置'
+                  : aiFallbackEnabled
+                    ? '留空复用翻译模型'
+                    : '未配置模型'}
+              </span>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 whitespace-nowrap shrink-0">
+                限额 {settings.ai_daily_limit ?? DEFAULT_AI_DAILY_LIMIT} 次/天 · {settings.ai_rpm_limit ?? DEFAULT_AI_RPM_LIMIT} 次/分
+              </span>
+            </div>
+            <div className="text-xs text-slate-400 mt-1 leading-relaxed">
+              支持私有部署（vLLM / One-API）或标准 OpenAI 兼容接口（<code className="text-cyan-300">/v1/chat/completions</code> 或 <code className="text-cyan-300">/v1</code> 基础地址），用于全端频道长文 AI 摘要与输入框 AI 写作润色；严格遵循单条文本隐私原则，仅在用户主动点击时发送当条目标文本，绝不上传历史聊天记录。需在「功能总控开关」开启 <code className="text-cyan-300">allow_ai_tools</code> 后生效。
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div>
+            <label htmlFor="ai-api-url" className="block text-xs text-slate-400 mb-1.5">
+              接口地址 Base URL（<code className="text-cyan-300">ai_api_url</code>）
+            </label>
+            <input
+              id="ai-api-url"
+              name="ai_api_url"
+              data-testid="ai-api-url-input"
+              type="text"
+              value={settings.ai_api_url || ''}
+              onChange={(e) => setSettings({ ...settings, ai_api_url: e.target.value })}
+              placeholder="https://api.deepseek.com/v1 或 /v1/chat/completions"
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white font-mono focus:outline-none focus:border-cyan-500"
+            />
+            <div className="mt-1 text-[11px] text-slate-500 leading-relaxed">
+              严格 SSRF 校验：仅允许公网 http(s) 地址，服务端自动阻断内网（10.x / 172.16-31.x / 192.168.x）、环回（127.0.0.1 / localhost / ::1）及云元数据地址。
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="ai-model-select" className="block text-xs text-slate-400 mb-1.5">
+              AI 模型名称（<code className="text-cyan-300">ai_model</code>）
+            </label>
+            <select
+              id="ai-model-select"
+              name="ai_model"
+              data-testid="ai-model-select"
+              value={
+                useCustomAiModel || !isPresetAIModel(activeAiModel)
+                  ? '__custom__'
+                  : activeAiModel
+              }
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val === '__custom__') {
+                  setUseCustomAiModel(true);
+                } else {
+                  setUseCustomAiModel(false);
+                  setSettings({ ...settings, ai_model: val });
+                }
+              }}
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-cyan-500"
+            >
+              {AI_MODEL_OPTIONS.map((opt) => (
+                <option key={opt.value || '__empty__'} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+              <option value="__custom__">自定义模型名称…</option>
+            </select>
+            {(useCustomAiModel || !isPresetAIModel(activeAiModel)) && (
+              <input
+                id="ai-model-custom"
+                data-testid="ai-model-custom-input"
+                type="text"
+                value={settings.ai_model || ''}
+                onChange={(e) => setSettings({ ...settings, ai_model: e.target.value })}
+                placeholder="例如 deepseek-chat、qwen-plus、gpt-4o-mini"
+                className="mt-2 w-full px-3 py-1.5 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white font-mono focus:outline-none focus:border-cyan-500"
+              />
+            )}
+            <div className="mt-1 text-[11px] text-slate-500">
+              常用预设：deepseek-chat / qwen-plus / gpt-4o-mini，或选择自定义填写私有模型 ID。
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="ai-api-key"
+              className="flex items-center justify-between gap-2 text-xs text-slate-400 mb-1.5"
+            >
+              <span>API Key（<code className="text-cyan-300">ai_api_key</code> · 服务端保密）</span>
+              {aiApiKeyClearPending ? (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/35 whitespace-nowrap shrink-0">
+                  待保存清除
+                </span>
+              ) : (
+                settings.ai_api_key_configured && (
+                  <span
+                    data-testid="ai-api-key-configured-badge"
+                    className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 whitespace-nowrap shrink-0"
+                  >
+                    已安全配置
+                  </span>
+                )
+              )}
+            </label>
+            <div className="relative">
+              <input
+                id="ai-api-key"
+                name="ai_api_key"
+                data-testid="ai-api-key-input"
+                type={showAiKey ? 'text' : 'password'}
+                autoComplete="new-password"
+                value={aiApiKeyInput}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setAiApiKeyInput(val);
+                  if (val.trim().length > 0 && aiApiKeyClearPending) {
+                    setAiApiKeyClearPending(false);
+                  }
+                }}
+                placeholder={
+                  aiApiKeyClearPending
+                    ? '已标记清除（点击保存后生效，输入新密钥可取消）'
+                    : settings.ai_api_key_configured
+                      ? '已配置（留空保持原密钥不变，绝不回传明文）'
+                      : '请输入私服 AI 模型 API Key'
+                }
+                className="w-full pl-3 pr-9 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white font-mono focus:outline-none focus:border-cyan-500"
+              />
+              <button
+                type="button"
+                data-testid="ai-api-key-toggle-btn"
+                onClick={() => setShowAiKey((prev) => !prev)}
+                title={showAiKey ? '隐藏 AI 密钥' : '显示 AI 密钥'}
+                aria-label={showAiKey ? '隐藏 AI 密钥' : '显示 AI 密钥'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
+              >
+                {showAiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+            <div className="mt-1.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-500">
+                服务端脱敏保存，绝不回显或暴露至公开接口。
+              </span>
+              <button
+                type="button"
+                data-testid="ai-api-key-clear-btn"
+                disabled={!settings.ai_api_key_configured && !aiApiKeyClearPending}
+                onClick={() => {
+                  setAiApiKeyInput('');
+                  setAiApiKeyClearPending((prev) => !prev);
+                }}
+                className={`px-2 py-0.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                  aiApiKeyClearPending
+                    ? 'bg-amber-500/20 border border-amber-500/40 text-amber-200'
+                    : 'bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300'
+                }`}
+              >
+                <Trash2 className="w-3 h-3" />
+                {aiApiKeyClearPending ? '取消清除密钥' : '清除已保存密钥'}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Fallback to Translate Config + Anti-Abuse Quotas */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <label
+            htmlFor="ai-fallback-to-translate"
+            className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 flex items-start justify-between gap-3 cursor-pointer"
+          >
+            <div className="space-y-1 min-w-0">
+              <div className="text-xs font-semibold text-white flex items-center gap-2 flex-wrap">
+                <span>留空时自动复用翻译模型配置</span>
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30 whitespace-nowrap shrink-0">
+                  {aiFallbackEnabled ? '默认开启' : '独立配置'}
+                </span>
+              </div>
+              <code className="text-[10px] text-slate-500 block">ai_fallback_to_translate</code>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                当上方接口地址或密钥留空时，自动复用翻译模型配置；关闭后仅使用本卡片独立配置。
+              </p>
+            </div>
+            <input
+              id="ai-fallback-to-translate"
+              name="ai_fallback_to_translate"
+              data-testid="ai-fallback-to-translate-toggle"
+              type="checkbox"
+              checked={aiFallbackEnabled}
+              onChange={(e) =>
+                setSettings({ ...settings, ai_fallback_to_translate: e.target.checked })
+              }
+              className="mt-1 h-4 w-4 accent-cyan-500 rounded shrink-0 cursor-pointer"
+            />
+          </label>
+
+          <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="ai-daily-limit" className="text-xs font-semibold text-slate-200">
+                单用户每日调用上限（<code className="text-cyan-300">ai_daily_limit</code>）
+              </label>
+              <span className="text-[11px] text-slate-500 whitespace-nowrap shrink-0">默认 30 次/天</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                id="ai-daily-limit"
+                name="ai_daily_limit"
+                data-testid="ai-daily-limit-input"
+                type="number"
+                min={1}
+                max={10000}
+                value={aiDailyLimitInput}
+                onChange={(e) => setAiDailyLimitInput(e.target.value)}
+                onBlur={() => {
+                  const clamped = clampPolicyInt(aiDailyLimitInput, DEFAULT_AI_DAILY_LIMIT, 1, 10000);
+                  setAiDailyLimitInput(String(clamped));
+                  setSettings((prev) => ({ ...prev, ai_daily_limit: clamped }));
+                }}
+                className="w-24 px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white"
+              />
+              <span className="text-xs text-slate-400">次 / 人 / 天（防刷配额）</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[10, 30, 50, 100].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => {
+                    setAiDailyLimitInput(String(v));
+                    setSettings({ ...settings, ai_daily_limit: v });
+                  }}
+                  className={`px-2 py-0.5 rounded-lg text-[11px] border cursor-pointer ${
+                    clampPolicyInt(aiDailyLimitInput, DEFAULT_AI_DAILY_LIMIT, 1, 10000) === v
+                      ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300 font-semibold'
+                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  {v}次{v === DEFAULT_AI_DAILY_LIMIT ? '(默认)' : ''}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="ai-rpm-limit" className="text-xs font-semibold text-slate-200">
+                单用户每分钟频控上限（<code className="text-cyan-300">ai_rpm_limit</code>）
+              </label>
+              <span className="text-[11px] text-slate-500 whitespace-nowrap shrink-0">默认 5 次/分</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                id="ai-rpm-limit"
+                name="ai_rpm_limit"
+                data-testid="ai-rpm-limit-input"
+                type="number"
+                min={1}
+                max={120}
+                value={aiRpmLimitInput}
+                onChange={(e) => setAiRpmLimitInput(e.target.value)}
+                onBlur={() => {
+                  const clamped = clampPolicyInt(aiRpmLimitInput, DEFAULT_AI_RPM_LIMIT, 1, 120);
+                  setAiRpmLimitInput(String(clamped));
+                  setSettings((prev) => ({ ...prev, ai_rpm_limit: clamped }));
+                }}
+                className="w-24 px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white"
+              />
+              <span className="text-xs text-slate-400">次 / 人 / 分（突发限流）</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[3, 5, 10, 20].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => {
+                    setAiRpmLimitInput(String(v));
+                    setSettings({ ...settings, ai_rpm_limit: v });
+                  }}
+                  className={`px-2 py-0.5 rounded-lg text-[11px] border cursor-pointer ${
+                    clampPolicyInt(aiRpmLimitInput, DEFAULT_AI_RPM_LIMIT, 1, 120) === v
+                      ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300 font-semibold'
+                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  {v}次/分{v === DEFAULT_AI_RPM_LIMIT ? '(默认)' : ''}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Save Private AI Config & One-Click Connectivity Test */}
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            data-testid="policies-save-ai-btn"
+            disabled={!settingsLoaded || savingSection !== null}
+            onClick={() =>
+              void persistSettings(
+                'ai',
+                '私服 AI 大模型配置与防刷配额已保存并实时生效！',
+              )
+            }
+            className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Save className="w-4 h-4" />
+            {savingSection === 'ai' ? '保存中…' : '保存私服 AI 配置'}
+          </button>
+
+          <button
+            type="button"
+            data-testid="policies-test-ai-btn"
+            disabled={aiTesting}
+            onClick={() => void handleTestAIEngine()}
+            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Sparkles className={`w-4 h-4 ${aiTesting ? 'animate-spin' : ''}`} />
+            {aiTesting ? '检测中…' : '一键连通性测试'}
+          </button>
+
+          <span className="text-[11px] text-slate-500">
+            调用 <code className="text-slate-400">POST /api/v1/admin/ai/test</code>（同源密钥保护 · 绝不回显密钥）
+          </span>
+
+          {aiSavedMsg && <span className="text-xs text-emerald-400">{aiSavedMsg}</span>}
+        </div>
+
+        {(aiTestResult || aiTestError) && (
+          <div
+            data-testid="policies-ai-test-result"
+            className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
+              isAiTestWarnOrErr
+                ? 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+                : 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-semibold">
+              {isAiTestWarnOrErr ? (
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              )}
+              <span>{isAiTestWarnOrErr ? '私服 AI 连通性测试未通过' : '私服 AI 连通性测试通过'}</span>
+              {aiEngineLabel && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] bg-black/25 font-mono whitespace-nowrap shrink-0">
+                  引擎: {aiEngineLabel}
+                </span>
+              )}
+              {aiTestResult?.model && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] bg-black/25 font-mono whitespace-nowrap shrink-0">
+                  模型: {aiTestResult.model}
+                </span>
+              )}
+              {(aiTestResult?.fallback_used || aiTestResult?.fallback_to_translate || aiTestResult?.fallback) && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] bg-sky-500/20 text-sky-200 whitespace-nowrap shrink-0">
+                  复用翻译配置
+                </span>
+              )}
+              {typeof aiTestResult?.latency_ms === 'number' && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] bg-black/25 font-mono whitespace-nowrap shrink-0">
+                  耗时: {aiTestResult.latency_ms}ms
+                </span>
+              )}
+            </div>
+
+            {aiOutputText && (
+              <div className="pt-1 text-slate-100">
+                <span className="text-slate-400">模型响应：</span>
+                <span className="font-medium">{aiOutputText}</span>
+              </div>
+            )}
+
+            {aiDetailText && (
+              <div className={isAiTestWarnOrErr ? 'text-amber-300' : 'text-emerald-300/90'}>
+                {aiDetailText}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Admin-only Invite Codes */}

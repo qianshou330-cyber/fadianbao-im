@@ -581,7 +581,8 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				}
 			}
 			if schedDate, ok := req.GetScheduleDate(); ok && schedDate > int(time.Now().Unix()) {
-				u, _, sErr := g.scheduleMTProtoMessage(r.ctx, me, rp, msgID, models.MsgTypeText, payload, schedDate, req.RandomID)
+				repeatPeriod, _ := req.GetScheduleRepeatPeriod()
+				u, _, sErr := g.scheduleMTProtoMessageWithOptions(r.ctx, me, rp, msgID, models.MsgTypeText, payload, schedDate, req.RandomID, repeatPeriod, req.Silent)
 				return u, sErr
 			}
 			if err := g.checkAndConsumeSlowMode(r.ctx, me, rp); err != nil {
@@ -794,7 +795,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil {
 			return nil, true, err
 		}
-		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+		if !models.IsAdminRole(me.Role) && (!g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) || (rp.ChannelType == models.ChannelTypeGroup && g.store.IsGroupBanned(r.ctx, rp.ChannelKey, me.UID))) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
 		goMsgID := g.idMap.ResolveGoMsgID(req.ID)
@@ -812,11 +813,17 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if orig.ChannelID != rp.ChannelKey || orig.ChannelType != rp.ChannelType {
 			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
 		}
+		mediaIn, hasMediaReq := req.GetMedia()
+		isClosePollReq := hasMediaReq && isInputMediaPollClosed(mediaIn)
+		isGroupAdminClosePoll := isClosePollReq && rp.ChannelType == models.ChannelTypeGroup && g.store.IsGroupAdminOrOwner(r.ctx, rp.ChannelKey, me.UID)
+		if orig.FromUID != me.UID && !models.IsAdminRole(me.Role) && !isGroupAdminClosePoll {
+			if orig.IsRecalled || g.isAuditHiddenForViewer(r.ctx, me.UID, orig, map[string]map[string]struct{}{}, map[string]*time.Time{}) {
+				return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+			}
+			return nil, true, tgerr.New(403, "MESSAGE_AUTHOR_REQUIRED")
+		}
 		if models.IsScreenshotTakenServiceMessage(orig) {
 			return nil, true, tgerr.New(400, "MESSAGE_EDIT_TIME_EXPIRED")
-		}
-		if orig.FromUID != me.UID && !models.IsAdminRole(me.Role) {
-			return nil, true, tgerr.New(403, "MESSAGE_AUTHOR_REQUIRED")
 		}
 		if me.IsMuted(time.Now()) {
 			return nil, true, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
@@ -831,40 +838,59 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 
 		// S9: Close Poll via messages.editMessage(media=InputMediaPoll{Poll.Closed: true});
 		// Round 27 (P0-SRV-4): Support photo/document/geolive replacement with full feature-flag & granular rights enforcement.
-		mediaIn, hasMediaReq := req.GetMedia()
-		if hasMediaReq {
-			if imp, ok := mediaIn.(*tg.InputMediaPoll); ok && imp.Poll.Closed {
-				if pollMap, ok := payload["poll"].(map[string]any); ok {
-					if pid, _ := pollMap["poll_id"].(string); pid != "" {
-						closedPoll, err := g.store.ClosePoll(r.ctx, pid, me.UID)
-						if err != nil || closedPoll == nil {
-							return nil, true, tgerr.New(400, "POLL_CLOSE_FAILED")
-						}
-						g.markOriginSession("poll:"+pid, r.session.key(), 0)
-						if g.hub != nil {
-							cmd, _ := json.Marshal(map[string]any{
-								"type":    models.MsgTypePollVote,
-								"poll_id": pid,
-								"poll":    closedPoll,
-							})
-							_ = g.hub.SendMessage(r.ctx, me.UID, rp.TargetID, rp.ChannelType, cmd)
-						}
-						tgPoll, tgResults := g.mapPoll(r.ctx, closedPoll, me.UID)
-						return &tg.Updates{
-							Updates: []tg.UpdateClass{
-								&tg.UpdateMessagePoll{
-									PollID:  tgPoll.ID,
-									Poll:    *tgPoll,
-									Results: *tgResults,
-								},
-							},
-							Date: int(time.Now().Unix()),
-							Seq:  0,
-						}, true, nil
-					}
-				}
-				return nil, true, tgerr.New(400, "MEDIA_EDIT_INVALID")
+		if isClosePollReq {
+			if !models.IsAdminRole(me.Role) && (orig.IsRecalled || g.isAuditHiddenForViewer(r.ctx, me.UID, orig, map[string]map[string]struct{}{}, map[string]*time.Time{})) {
+				return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
 			}
+			if orig.MsgType != models.MsgTypePoll {
+				return nil, true, tgerr.New(400, "MESSAGE_POLL_INVALID")
+			}
+			p, pErr := g.resolveBoundAuditPoll(r.ctx, orig, payload)
+			if pErr != nil || p == nil {
+				return nil, true, tgerr.New(400, "MESSAGE_POLL_INVALID")
+			}
+			pollCanonCh := mtprotoPollCanonicalChannelID(p)
+			if !models.IsAdminRole(me.Role) {
+				if pollCanonCh == "" || !g.canAccessChannel(r.ctx, me.UID, pollCanonCh, p.ChannelType) {
+					return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+				}
+				if p.ChannelType == models.ChannelTypeGroup &&
+					(!g.store.IsGroupMember(r.ctx, pollCanonCh, me.UID) || g.store.IsGroupBanned(r.ctx, pollCanonCh, me.UID)) {
+					return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+				}
+			}
+			canClose := p.CreatorUID == me.UID || models.IsAdminRole(me.Role) ||
+				(p.ChannelType == models.ChannelTypeGroup && pollCanonCh != "" && g.store.IsGroupAdminOrOwner(r.ctx, pollCanonCh, me.UID))
+			if !canClose {
+				return nil, true, tgerr.New(403, "MESSAGE_AUTHOR_REQUIRED")
+			}
+			closedPoll, err := g.store.ClosePoll(r.ctx, p.PollID, me.UID)
+			if err != nil || closedPoll == nil {
+				return nil, true, tgerr.New(400, "POLL_CLOSE_FAILED")
+			}
+			g.markOriginSession("poll:"+p.PollID, r.session.key(), 0)
+			if g.hub != nil {
+				cmd, _ := json.Marshal(map[string]any{
+					"type":    models.MsgTypePollVote,
+					"poll_id": p.PollID,
+					"poll":    models.SanitizePollForViewer(closedPoll, "", ""),
+				})
+				_ = g.hub.SendMessage(r.ctx, me.UID, rp.TargetID, rp.ChannelType, cmd)
+			} else {
+				g.broadcastMTProtoPollUpdated(r.ctx, closedPoll)
+			}
+			tgPoll, tgResults := g.mapPoll(r.ctx, closedPoll, me.UID)
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateMessagePoll{
+						PollID:  tgPoll.ID,
+						Poll:    *tgPoll,
+						Results: *tgResults,
+					},
+				},
+				Date: int(time.Now().Unix()),
+				Seq:  0,
+			}, true, nil
 		}
 
 		if sys, err := g.store.GetSettings(r.ctx); err == nil {
@@ -873,7 +899,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				return nil, true, tgerr.New(403, "MESSAGE_EDIT_TIME_EXPIRED")
 			}
 		}
-		if orig.IsRecalled {
+		if orig.IsRecalled || (!models.IsAdminRole(me.Role) && g.isAuditHiddenForViewer(r.ctx, me.UID, orig, map[string]map[string]struct{}{}, map[string]*time.Time{})) {
 			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
 		}
 
@@ -3643,6 +3669,12 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 					return nil, true, tErr
 				}
 			}
+			if msgType == models.MsgTypePoll {
+				if pErr := g.clonePollForNewMessage(r.ctx, me, rp.ChannelKey, rp.ChannelType, msgID, pm, true, nil); pErr != nil {
+					_ = g.store.MarkScheduledMessageResult(r.ctx, claimed.ID, "failed", pErr.Error())
+					return nil, true, pErr
+				}
+			}
 			resUpds, _, sendErr := g.persistAndFanoutMessage(r.ctx, r.session.key(), me, rp, msgID, msgType, pm, 0)
 			if sendErr == nil && resUpds != nil {
 				g.markTTLMediaPayloadFiles(r.ctx, me.UID, pm)
@@ -4440,6 +4472,20 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		var rp *resolvedPeer
+		if req.Peer != nil {
+			var pErr error
+			rp, pErr = g.resolveInputPeer(r.ctx, me, req.Peer)
+			if pErr != nil {
+				return nil, true, pErr
+			}
+			if !models.IsAdminRole(me.Role) {
+				if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) ||
+					(rp.ChannelType == models.ChannelTypeGroup && g.store.IsGroupBanned(r.ctx, rp.ChannelKey, me.UID)) {
+					return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+				}
+			}
+		}
 		goMsgID := g.idMap.ResolveGoMsgID(req.MsgID)
 		if goMsgID == "" {
 			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
@@ -4448,16 +4494,33 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil || audit == nil {
 			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
 		}
-		if !g.canAccessChannel(r.ctx, me.UID, audit.ChannelID, audit.ChannelType) {
-			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		if rp != nil {
+			if audit.ChannelType != rp.ChannelType {
+				return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+			}
+			if audit.ChannelType == models.ChannelTypeGroup && audit.ChannelID != rp.ChannelKey {
+				return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+			}
 		}
-		var payload map[string]any
-		_ = json.Unmarshal([]byte(audit.PayloadJSON), &payload)
-		pollMap, _ := payload["poll"].(map[string]any)
-		pollID, _ := pollMap["poll_id"].(string)
-		if pollID == "" {
-			return nil, true, tgerr.New(400, "MESSAGE_POLL_INVALID")
+		if !models.IsAdminRole(me.Role) {
+			if !g.canAccessChannel(r.ctx, me.UID, audit.ChannelID, audit.ChannelType) {
+				if rp != nil {
+					return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+				}
+				return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+			}
+			if audit.ChannelType == models.ChannelTypeGroup && g.store.IsGroupBanned(r.ctx, audit.ChannelID, me.UID) {
+				return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+			}
+			if audit.IsRecalled || g.isAuditHiddenForViewer(r.ctx, me.UID, audit, map[string]map[string]struct{}{}, map[string]*time.Time{}) {
+				return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+			}
 		}
+		boundPoll, pErr := g.resolveBoundAuditPoll(r.ctx, audit, nil)
+		if pErr != nil {
+			return nil, true, pErr
+		}
+		pollID := boundPoll.PollID
 		var indices []int
 		for _, opt := range req.Options {
 			if idx, err := strconv.Atoi(string(opt)); err == nil {
@@ -4484,9 +4547,25 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				cmd, _ := json.Marshal(map[string]any{
 					"type":    models.MsgTypePollVote,
 					"poll_id": pollID,
-					"poll":    updatedPoll,
+					"poll":    models.SanitizePollForViewer(updatedPoll, "", ""),
 				})
 				_ = g.hub.SendMessage(r.ctx, me.UID, targetID, audit.ChannelType, cmd)
+				isClosed := updatedPoll.IsClosed || (updatedPoll.CloseDate != nil && !updatedPoll.CloseDate.IsZero() && !time.Now().Before(*updatedPoll.CloseDate))
+				if updatedPoll.HideResultsUntilClose && !isClosed && updatedPoll.CreatorUID != "" {
+					creatorCmd, _ := json.Marshal(map[string]any{
+						"type":    models.MsgTypePollVote,
+						"poll_id": pollID,
+						"poll":    models.SanitizePollForViewer(updatedPoll, updatedPoll.CreatorUID, ""),
+					})
+					g.hub.PushToUIDs([]string{updatedPoll.CreatorUID}, wshub.Event{
+						Type:        "message.event",
+						ChannelID:   targetID,
+						ChannelType: audit.ChannelType,
+						FromUID:     me.UID,
+						Payload:     creatorCmd,
+						Timestamp:   time.Now().UnixMilli(),
+					})
+				}
 			}
 		} else {
 			// Standalone MTProto gateway (hub == nil): push UpdateMessagePoll directly to other online sessions!
@@ -4522,6 +4601,24 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			}
 		}
 		tgPoll, tgResults := g.mapPoll(r.ctx, updatedPoll, me.UID)
+		// Round 29 (GAP-04): Notify poll creator of non-anonymous vote via UpdateMessagePollVote.
+		if !updatedPoll.IsAnonymous && updatedPoll.CreatorUID != "" && updatedPoll.CreatorUID != me.UID {
+			voterTGID := g.idMap.UserID(r.ctx, g.store, me.UID)
+			nowSec := int(time.Now().Unix())
+			g.pushUpdatesToUsers([]string{updatedPoll.CreatorUID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{
+						&tg.UpdateMessagePollVote{
+							PollID:  tgPoll.ID,
+							Peer:    &tg.PeerUser{UserID: voterTGID},
+							Options: req.Options,
+							Qts:     int(g.qtsCounter.Add(1)),
+						},
+					},
+					Date: nowSec,
+				}
+			})
+		}
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{
 				&tg.UpdateMessagePoll{
@@ -4543,29 +4640,39 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		goMsgID := g.idMap.ResolveGoMsgID(req.MsgID)
-		if audit, err := g.store.GetAuditMessage(r.ctx, goMsgID); err == nil && audit != nil {
-			if !g.canAccessChannel(r.ctx, me.UID, audit.ChannelID, audit.ChannelType) {
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if !models.IsAdminRole(me.Role) {
+			if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) ||
+				(rp.ChannelType == models.ChannelTypeGroup && g.store.IsGroupBanned(r.ctx, rp.ChannelKey, me.UID)) {
 				return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 			}
-			var payload map[string]any
-			_ = json.Unmarshal([]byte(audit.PayloadJSON), &payload)
-			if pollMap, ok := payload["poll"].(map[string]any); ok {
-				if pid, _ := pollMap["poll_id"].(string); pid != "" {
-					if p, err := g.store.GetPoll(r.ctx, pid); err == nil && p != nil {
-						tgPoll, tgResults := g.mapPoll(r.ctx, p, me.UID)
-						return &tg.Updates{
-							Updates: []tg.UpdateClass{
-								&tg.UpdateMessagePoll{PollID: tgPoll.ID, Poll: *tgPoll, Results: *tgResults},
-							},
-							Date: int(time.Now().Unix()),
-							Seq:  0,
-						}, true, nil
-					}
-				}
-			}
 		}
-		return &tg.Updates{Date: int(time.Now().Unix()), Seq: 0}, true, nil
+		goMsgID := g.idMap.ResolveGoMsgID(req.MsgID)
+		if goMsgID == "" {
+			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+		}
+		audit, err := g.store.GetAuditMessage(r.ctx, goMsgID)
+		if err != nil || audit == nil || audit.ChannelID != rp.ChannelKey || audit.ChannelType != rp.ChannelType {
+			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+		}
+		if !models.IsAdminRole(me.Role) && (audit.IsRecalled || g.isAuditHiddenForViewer(r.ctx, me.UID, audit, map[string]map[string]struct{}{}, map[string]*time.Time{})) {
+			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+		}
+		p, pErr := g.resolveBoundAuditPoll(r.ctx, audit, nil)
+		if pErr != nil {
+			return nil, true, pErr
+		}
+		tgPoll, tgResults := g.mapPoll(r.ctx, p, me.UID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{
+				&tg.UpdateMessagePoll{PollID: tgPoll.ID, Poll: *tgPoll, Results: *tgResults},
+			},
+			Date: int(time.Now().Unix()),
+			Seq:  0,
+		}, true, nil
 
 	case tg.MessagesGetPollVotesRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -4580,8 +4687,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil {
 			return nil, true, err
 		}
-		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
-			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		if !models.IsAdminRole(me.Role) {
+			if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) ||
+				(rp.ChannelType == models.ChannelTypeGroup && g.store.IsGroupBanned(r.ctx, rp.ChannelKey, me.UID)) {
+				return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+			}
 		}
 		goMsgID := g.idMap.ResolveGoMsgID(req.ID)
 		if goMsgID == "" {
@@ -4591,38 +4701,51 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil || audit == nil || audit.ChannelID != rp.ChannelKey || audit.ChannelType != rp.ChannelType {
 			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
 		}
-		var payload map[string]any
-		_ = json.Unmarshal([]byte(audit.PayloadJSON), &payload)
-		pollMap, _ := payload["poll"].(map[string]any)
-		pollID, _ := pollMap["poll_id"].(string)
-		if pollID == "" {
+		if !models.IsAdminRole(me.Role) && (audit.IsRecalled || g.isAuditHiddenForViewer(r.ctx, me.UID, audit, map[string]map[string]struct{}{}, map[string]*time.Time{})) {
+			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+		}
+		p, pErr := g.resolveBoundAuditPoll(r.ctx, audit, nil)
+		if pErr != nil {
+			return nil, true, pErr
+		}
+		pollID := p.PollID
+		if p.IsAnonymous {
 			return &tg.MessagesVotesList{}, true, nil
 		}
-		p, err := g.store.GetPoll(r.ctx, pollID)
-		if err != nil || p == nil || p.IsAnonymous {
+		isClosed := p.IsClosed || (p.CloseDate != nil && !time.Now().Before(*p.CloseDate))
+		if p.HideResultsUntilClose && !isClosed && p.CreatorUID != me.UID && !models.IsAdminRole(me.Role) {
 			return &tg.MessagesVotesList{}, true, nil
 		}
 		optFilter, hasOpt := req.GetOption()
-		var votes []tg.MessagePeerVoteClass
+		var optIdxPtr *int
+		if hasOpt && len(optFilter) > 0 {
+			idx, cErr := strconv.Atoi(string(optFilter))
+			if cErr != nil || idx < 0 {
+				return &tg.MessagesVotesList{
+					Count: 0,
+					Votes: []tg.MessagePeerVoteClass{},
+					Chats: []tg.ChatClass{},
+					Users: []tg.UserClass{},
+				}, true, nil
+			}
+			optIdxPtr = &idx
+		}
+		voteRecs, _ := g.store.ListPollVotes(r.ctx, pollID, optIdxPtr)
+		votes := make([]tg.MessagePeerVoteClass, 0, len(voteRecs))
 		userMap := map[int64]*tg.User{}
-		for _, opt := range p.Options {
-			optBytes := []byte(strconv.Itoa(opt.Index))
-			if hasOpt && len(optFilter) > 0 && string(optFilter) != string(optBytes) {
-				continue
+		for _, rec := range voteRecs {
+			optBytes := []byte(strconv.Itoa(rec.OptionIndex))
+			tgUID := g.idMap.UserID(r.ctx, g.store, rec.UserUID)
+			if u, uErr := g.store.GetUserByUID(r.ctx, rec.UserUID); uErr == nil && u != nil {
+				tu := g.mapUser(r.ctx, u, me.UID, false)
+				userMap[tu.ID] = tu
+				tgUID = tu.ID
 			}
-			for _, uid := range opt.VoterUIDs {
-				tgUID := g.idMap.UserID(r.ctx, g.store, uid)
-				if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
-					tu := g.mapUser(r.ctx, u, me.UID, false)
-					userMap[tu.ID] = tu
-					tgUID = tu.ID
-				}
-				votes = append(votes, &tg.MessagePeerVote{
-					Peer:   &tg.PeerUser{UserID: tgUID},
-					Option: optBytes,
-					Date:   int(p.CreatedAt.Unix()),
-				})
-			}
+			votes = append(votes, &tg.MessagePeerVote{
+				Peer:   &tg.PeerUser{UserID: tgUID},
+				Option: optBytes,
+				Date:   int(rec.VotedAt.Unix()),
+			})
 		}
 		return &tg.MessagesVotesList{
 			Count: len(votes),
@@ -5010,7 +5133,7 @@ func (g *Gateway) checkGroupEditAllowed(ctx context.Context, me *models.User, gr
 	if err != nil || grp == nil {
 		return tgerr.New(400, "CHANNEL_INVALID")
 	}
-	if !g.store.IsGroupMember(ctx, groupID, me.UID) {
+	if !models.IsAdminRole(me.Role) && (!g.store.IsGroupMember(ctx, groupID, me.UID) || g.store.IsGroupBanned(ctx, groupID, me.UID)) {
 		return tgerr.New(403, "CHANNEL_PRIVATE")
 	}
 	if grp.OwnerUID == me.UID || adminBypass || g.store.IsGroupAdminOrOwner(ctx, groupID, me.UID) {
@@ -5289,20 +5412,53 @@ func (g *Gateway) scheduleMTProtoMessage(
 	schedDate int,
 	randomID int64,
 ) (*tg.Updates, bool, error) {
+	silent, _ := payload["silent"].(bool)
+	return g.scheduleMTProtoMessageWithOptions(ctx, me, rp, msgID, msgType, payload, schedDate, randomID, 0, silent)
+}
+
+func (g *Gateway) scheduleMTProtoMessageWithOptions(
+	ctx context.Context,
+	me *models.User,
+	rp *resolvedPeer,
+	msgID string,
+	msgType int,
+	payload map[string]any,
+	schedDate int,
+	randomID int64,
+	repeatPeriodSec int,
+	silent bool,
+) (*tg.Updates, bool, error) {
 	if !g.isFeatureAllowed(ctx, me, "allow_scheduled_messages") {
 		return nil, true, tgerr.New(403, "SCHEDULE_DISABLED_BY_ADMIN")
+	}
+	if repeatPeriodSec != 0 {
+		if !g.isFeatureAllowed(ctx, me, "allow_repeat_scheduled") {
+			return nil, true, tgerr.New(403, "REPEAT_SCHEDULE_DISABLED_BY_ADMIN")
+		}
+		if !models.IsAllowedRepeatPeriod(repeatPeriodSec) {
+			return nil, true, tgerr.New(400, "SCHEDULE_REPEAT_PERIOD_INVALID")
+		}
+		if cnt, err := g.store.CountActiveRepeatingScheduledMessages(ctx, me.UID); err == nil && cnt >= models.MaxActiveRepeatSchedulesPerUser {
+			return nil, true, tgerr.New(400, "SCHEDULE_TOO_MUCH")
+		}
+	}
+	if silent {
+		payload["silent"] = true
+		payload["is_silent"] = true
 	}
 	payload["type"] = msgType
 	rawBytes, _ := json.Marshal(payload)
 	sm := &models.ScheduledMessage{
-		ID:          "sched_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
-		OwnerUID:    me.UID,
-		ChannelID:   rp.TargetID,
-		ChannelType: rp.ChannelType,
-		PayloadJSON: string(rawBytes),
-		SendAt:      time.Unix(int64(schedDate), 0),
-		Status:      "pending",
-		CreatedAt:   time.Now(),
+		ID:              "sched_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+		OwnerUID:        me.UID,
+		ChannelID:       rp.TargetID,
+		ChannelType:     rp.ChannelType,
+		PayloadJSON:     string(rawBytes),
+		SendAt:          time.Unix(int64(schedDate), 0),
+		RepeatPeriodSec: repeatPeriodSec,
+		Silent:          silent,
+		Status:          "pending",
+		CreatedAt:       time.Now(),
 	}
 	if err := g.store.CreateScheduledMessage(ctx, sm); err != nil {
 		return nil, true, tgerr.New(500, "SCHEDULE_CREATE_FAILED")
@@ -5348,8 +5504,27 @@ func (g *Gateway) mapScheduledMessage(ctx context.Context, sm *models.ScheduledM
 		CreatedAt:   sm.SendAt,
 	}
 	tgMsg, users, chats := g.mapAuditMessage(ctx, fakeAudit, me.UID)
+	if msgType == models.MsgTypePoll && tgMsg.Media == nil && me != nil && pm != nil {
+		if p, pErr := g.resolveAndAuthorizeScheduledPollForPreview(ctx, me, sm, channelKey, sm.ChannelType, pm); pErr == nil && p != nil {
+			tgPoll, tgResults := g.mapPoll(ctx, p, me.UID)
+			if tgPoll.ID == 0 {
+				tgPoll.ID = fnvPositive64("sched_poll", sm.ID, 3_000_000_000, 900_000_000_000)
+			}
+			if p.PollID == "" && sm.OwnerUID == me.UID {
+				tgPoll.Creator = true
+			}
+			tgMsg.Media = &tg.MessageMediaPoll{Poll: *tgPoll, Results: *tgResults}
+			tgMsg.Message = p.Description
+		}
+	}
 	tgMsg.FromScheduled = true
 	tgMsg.Date = int(sm.SendAt.Unix())
+	if sm.RepeatPeriodSec > 0 {
+		tgMsg.SetScheduleRepeatPeriod(sm.RepeatPeriodSec)
+	}
+	if sm.Silent {
+		tgMsg.SetSilent(true)
+	}
 	return tgMsg, users, chats
 }
 
@@ -7420,7 +7595,8 @@ func (g *Gateway) handleSendMedia(
 		commitCtx, commitCancel := detachedCommitContext(ctx)
 		defer commitCancel()
 		if schedDate, ok := req.GetScheduleDate(); ok && schedDate > int(time.Now().Unix()) {
-			return g.scheduleMTProtoMessage(commitCtx, me, rp, msgID, msgType, payload, schedDate, req.RandomID)
+			repeatPeriod, _ := req.GetScheduleRepeatPeriod()
+			return g.scheduleMTProtoMessageWithOptions(commitCtx, me, rp, msgID, msgType, payload, schedDate, req.RandomID, repeatPeriod, req.Silent)
 		}
 		if err := g.checkAndConsumeSlowMode(commitCtx, me, rp); err != nil {
 			return nil, true, err
@@ -7497,15 +7673,44 @@ func (g *Gateway) handleSendMedia(
 		if !g.isFeatureAllowed(ctx, me, "allow_create_poll") {
 			return nil, true, tgerr.New(403, "CHAT_SEND_POLL_FORBIDDEN")
 		}
+		opts := make([]models.PollOption, 0, len(media.Poll.Answers))
+		for i, ans := range media.Poll.Answers {
+			switch pa := ans.(type) {
+			case *tg.PollAnswer:
+				opts = append(opts, models.PollOption{Index: i, Text: pa.Text.Text})
+			case *tg.InputPollAnswer:
+				opts = append(opts, models.PollOption{Index: i, Text: pa.Text.Text})
+			}
+		}
+		if len(opts) > api.MaxPollOptions {
+			return nil, true, tgerr.New(400, "MESSAGE_TOO_LONG")
+		}
+		pollDesc := strings.TrimSpace(req.Message)
+		hasSuperPollExt := media.Poll.OpenAnswers || media.Poll.ShuffleAnswers || media.Poll.RevotingDisabled || media.Poll.HideResultsUntilClose || pollDesc != "" || len(opts) > api.MaxPollOptionsLegacy
+		if hasSuperPollExt && !g.isFeatureAllowed(ctx, me, "allow_poll_extensions") {
+			return nil, true, tgerr.New(403, "POLL_EXTENSIONS_DISABLED_BY_ADMIN")
+		}
 		sol, _ := media.GetSolution()
 		solEnts, _ := media.GetSolutionEntities()
 		pollHasLink := baseHasLink ||
+			api.TextOrEntitiesContainURL(pollDesc, nil) ||
 			messageHasLinkOrTextURL(media.Poll.Question.Text, media.Poll.Question.Entities) ||
-			messageHasLinkOrTextURL(sol, solEnts)
+			api.TextOrEntitiesContainURL(media.Poll.Question.Text, nil) ||
+			messageHasLinkOrTextURL(sol, solEnts) ||
+			api.TextOrEntitiesContainURL(sol, nil)
 		if !pollHasLink {
 			for _, ans := range media.Poll.Answers {
-				if pa, ok := ans.(*tg.PollAnswer); ok && messageHasLinkOrTextURL(pa.Text.Text, pa.Text.Entities) {
-					pollHasLink = true
+				switch pa := ans.(type) {
+				case *tg.PollAnswer:
+					if messageHasLinkOrTextURL(pa.Text.Text, pa.Text.Entities) || api.TextOrEntitiesContainURL(pa.Text.Text, nil) {
+						pollHasLink = true
+					}
+				case *tg.InputPollAnswer:
+					if messageHasLinkOrTextURL(pa.Text.Text, pa.Text.Entities) || api.TextOrEntitiesContainURL(pa.Text.Text, nil) {
+						pollHasLink = true
+					}
+				}
+				if pollHasLink {
 					break
 				}
 			}
@@ -7513,20 +7718,16 @@ func (g *Gateway) handleSendMedia(
 		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "poll", pollHasLink); err != nil {
 			return nil, true, err
 		}
-		opts := make([]models.PollOption, 0, len(media.Poll.Answers))
-		for i, ans := range media.Poll.Answers {
-			if pa, ok := ans.(*tg.PollAnswer); ok {
-				opts = append(opts, models.PollOption{Index: i, Text: pa.Text.Text})
-			}
-		}
-		if len(opts) > api.MaxPollOptions {
-			return nil, true, tgerr.New(400, "MESSAGE_TOO_LONG")
-		}
 		correctOpt := 0
 		if corr, ok := media.GetCorrectAnswers(); ok && len(corr) > 0 {
 			correctOpt = corr[0]
 		}
 		closePeriod, _ := media.Poll.GetClosePeriod()
+		if closePeriod < 0 {
+			closePeriod = 0
+		} else if closePeriod > 31536000 {
+			closePeriod = 31536000
+		}
 		var closeDate *time.Time
 		if cd, ok := media.Poll.GetCloseDate(); ok && cd > 0 {
 			t := time.Unix(int64(cd), 0)
@@ -7536,21 +7737,26 @@ func (g *Gateway) handleSendMedia(
 			closeDate = &t
 		}
 		poll := &models.Poll{
-			PollID:        "poll_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8],
-			MessageID:     msgID,
-			ChannelID:     rp.ChannelKey,
-			ChannelType:   rp.ChannelType,
-			CreatorUID:    me.UID,
-			Question:      media.Poll.Question.Text,
-			AllowMultiple: media.Poll.MultipleChoice && !media.Poll.Quiz,
-			IsAnonymous:   !media.Poll.PublicVoters,
-			IsQuiz:        media.Poll.Quiz,
-			CorrectOption: correctOpt,
-			Solution:      sol,
-			ClosePeriod:   closePeriod,
-			CloseDate:     closeDate,
-			Options:       opts,
-			CreatedAt:     time.Now(),
+			PollID:                "poll_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8],
+			MessageID:             msgID,
+			ChannelID:             rp.ChannelKey,
+			ChannelType:           rp.ChannelType,
+			CreatorUID:            me.UID,
+			Question:              media.Poll.Question.Text,
+			Description:           pollDesc,
+			AllowMultiple:         media.Poll.MultipleChoice && !media.Poll.Quiz,
+			IsAnonymous:           !media.Poll.PublicVoters,
+			IsQuiz:                media.Poll.Quiz,
+			OpenAnswers:           media.Poll.OpenAnswers,
+			ShuffleAnswers:        media.Poll.ShuffleAnswers,
+			RevotingDisabled:      media.Poll.RevotingDisabled,
+			HideResultsUntilClose: media.Poll.HideResultsUntilClose,
+			CorrectOption:         correctOpt,
+			Solution:              sol,
+			ClosePeriod:           closePeriod,
+			CloseDate:             closeDate,
+			Options:               opts,
+			CreatedAt:             time.Now(),
 		}
 		if err := g.store.CreatePoll(ctx, poll); err != nil {
 			return nil, true, tgerr.New(500, "POLL_CREATE_FAILED")
@@ -7560,8 +7766,12 @@ func (g *Gateway) handleSendMedia(
 			"message_id": msgID,
 			"from_uid":   me.UID,
 			"text":       "[投票] " + poll.Question,
+			"poll_id":    poll.PollID,
 			"poll":       poll,
 			"sent_at":    nowISO,
+		}
+		if pollDesc != "" {
+			payload["description"] = pollDesc
 		}
 		return dispatchOrSchedule(models.MsgTypePoll, payload)
 
@@ -8172,11 +8382,16 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 	}
 	var fromGrp *models.Group
 	if fromRP.ChannelType == models.ChannelTypeGroup {
-		if grp, gErr := g.store.GetGroup(ctx, fromRP.TargetID); gErr == nil && grp != nil {
-			fromGrp = grp
-			if !adminBypass && grp.ProtectContent {
+		grp, gErr := g.store.GetGroup(ctx, fromRP.TargetID)
+		if gErr != nil || grp == nil {
+			if gErr != nil && !errors.Is(gErr, store.ErrNotFound) {
 				return nil, true, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
 			}
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		fromGrp = grp
+		if !adminBypass && grp.ProtectContent {
+			return nil, true, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
 		}
 	}
 	if fromRP.ChannelType == models.ChannelTypePerson && fromRP.TargetID != "" && fromRP.TargetID != me.UID {
@@ -8365,8 +8580,19 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 		if err := g.checkSecondaryPayloadMediaMIMEsMT(ctx, me, toRP, effSrcType, srcIsRound, srcPayload, srcMF); err != nil {
 			return nil, true, err
 		}
-		if effSrcType == models.MsgTypePoll && !g.isFeatureAllowed(ctx, me, "allow_create_poll") {
-			return nil, true, tgerr.New(403, "POLLS_DISABLED_BY_ADMIN")
+		var srcBoundPoll *models.Poll
+		if effSrcType == models.MsgTypePoll {
+			if !g.isFeatureAllowed(ctx, me, "allow_create_poll") {
+				return nil, true, tgerr.New(403, "POLLS_DISABLED_BY_ADMIN")
+			}
+			var pErr error
+			srcBoundPoll, pErr = g.resolveBoundAuditPoll(ctx, srcAudit, srcPayload)
+			if pErr != nil || srcBoundPoll == nil {
+				return nil, true, tgerr.New(400, "MESSAGE_POLL_INVALID")
+			}
+			if !g.isFeatureAllowed(ctx, me, "allow_poll_extensions") && api.PollHasExtensions(srcBoundPoll) {
+				return nil, true, tgerr.New(403, "POLL_EXTENSIONS_DISABLED_BY_ADMIN")
+			}
 		}
 		if effSrcType == models.MsgTypeDice {
 			if !g.isFeatureAllowed(ctx, me, "allow_dice_games") {
@@ -8411,18 +8637,9 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 				hasLink = messageHasLinkOrTextURL(firstNonEmptyString(cm["first_name"])+" "+firstNonEmptyString(cm["last_name"])+" "+firstNonEmptyString(cm["vcard"]), nil)
 			}
 		}
-		if !hasLink && effSrcType == models.MsgTypePoll {
-			if pm, ok := srcPayload["poll"].(map[string]any); ok {
-				if messageHasLinkOrTextURL(firstNonEmptyString(pm["question"])+" "+firstNonEmptyString(pm["solution"]), nil) {
-					hasLink = true
-				} else if opts, ok2 := pm["options"].([]any); ok2 {
-					for _, o := range opts {
-						if om, ok3 := o.(map[string]any); ok3 && messageHasLinkOrTextURL(firstNonEmptyString(om["text"]), nil) {
-							hasLink = true
-							break
-						}
-					}
-				}
+		if !hasLink && effSrcType == models.MsgTypePoll && srcBoundPoll != nil {
+			if api.PollContainsLink(srcBoundPoll) {
+				hasLink = true
 			}
 		}
 		if !hasLink && effSrcType == models.MsgTypeTodoList {
@@ -8502,45 +8719,8 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 
 		// P1-MTP-4: Clone forwarded polls with an independent poll_id so destination votes never mutate source poll!
 		if effSrcType == models.MsgTypePoll {
-			var srcPollID string
-			if pid, _ := srcPayload["poll_id"].(string); strings.TrimSpace(pid) != "" {
-				srcPollID = strings.TrimSpace(pid)
-			} else if pm, ok := srcPayload["poll"].(map[string]any); ok {
-				if pid, _ := pm["poll_id"].(string); strings.TrimSpace(pid) != "" {
-					srcPollID = strings.TrimSpace(pid)
-				}
-			}
-			var srcPoll *models.Poll
-			if srcPollID != "" {
-				srcPoll, _ = g.store.GetPoll(ctx, srcPollID)
-			}
-			if srcPoll != nil {
-				clonedOpts := make([]models.PollOption, len(srcPoll.Options))
-				for idx, o := range srcPoll.Options {
-					clonedOpts[idx] = models.PollOption{Index: o.Index, Text: o.Text}
-				}
-				clonedPoll := &models.Poll{
-					PollID:        "poll_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8],
-					MessageID:     newMsgID,
-					ChannelID:     toRP.ChannelKey,
-					ChannelType:   toRP.ChannelType,
-					CreatorUID:    me.UID,
-					Question:      srcPoll.Question,
-					AllowMultiple: srcPoll.AllowMultiple,
-					IsAnonymous:   srcPoll.IsAnonymous,
-					IsQuiz:        srcPoll.IsQuiz,
-					CorrectOption: srcPoll.CorrectOption,
-					Solution:      srcPoll.Solution,
-					ClosePeriod:   srcPoll.ClosePeriod,
-					CloseDate:     srcPoll.CloseDate,
-					Options:       clonedOpts,
-					CreatedAt:     time.Now(),
-				}
-				if err := g.store.CreatePoll(ctx, clonedPoll); err != nil {
-					return nil, true, tgerr.New(500, "POLL_CREATE_FAILED")
-				}
-				fwdPayload["poll_id"] = clonedPoll.PollID
-				fwdPayload["poll"] = clonedPoll
+			if pErr := g.clonePollForNewMessage(ctx, me, toRP.ChannelKey, toRP.ChannelType, newMsgID, fwdPayload, false, srcAudit); pErr != nil {
+				return nil, true, pErr
 			}
 		}
 		if effSrcType == models.MsgTypeTodoList {
@@ -9894,6 +10074,28 @@ func (g *Gateway) mapAuditMessageWithBatch(ctx context.Context, audit *models.Au
 	if effID := asInt64(payload["effect_id"]); effID != 0 {
 		msg.SetEffect(effID)
 	}
+	// Round 29 (GAP-02): Stamp sender custom rank on group messages when allow_member_tags is active.
+	if audit.ChannelType == models.ChannelTypeGroup && !isBroadcastPost && audit.FromUID != "" && g.store != nil {
+		if g.isFeatureAllowed(ctx, nil, "allow_member_tags") {
+			if mi, mErr := g.store.GetGroupMemberInfo(ctx, audit.ChannelID, audit.FromUID); mErr == nil && mi != nil {
+				rank := strings.TrimSpace(mi.CustomRank)
+				if rank == "" {
+					rank = strings.TrimSpace(mi.CustomTitle)
+				}
+				if rank != "" {
+					msg.SetFromRank(rank)
+				}
+			}
+		}
+	}
+	// Round 29 (GAP-17): Stamp SummaryFromLanguage on long messages ONLY when allow_ai_tools=true AND private LLM configured.
+	if !recalledHidden && len([]rune(text)) >= 120 && g.store != nil {
+		if stSet, sErr := g.store.GetSettings(ctx); sErr == nil {
+			if stSet.Features.AllowAITools && models.HasEffectiveAIConfig(stSet) {
+				msg.SetSummaryFromLanguage("zh")
+			}
+		}
+	}
 	ttlSec := int(asFloat(payload["ttl_seconds"]))
 	if globalProtect || groupProtectContent || dmProtectContent || ttlSec > 0 {
 		msg.SetNoforwards(true)
@@ -10405,14 +10607,10 @@ func (g *Gateway) mapAuditMessageWithBatch(ctx context.Context, audit *models.Au
 			msg.Message = strings.TrimSpace(sb.String())
 		}
 	case models.MsgTypePoll:
-		if pollMap, ok := payload["poll"].(map[string]any); ok {
-			if pid, _ := pollMap["poll_id"].(string); pid != "" {
-				if p, err := g.store.GetPoll(ctx, pid); err == nil && p != nil {
-					tgPoll, tgResults := g.mapPoll(ctx, p, viewerUID)
-					msg.Media = &tg.MessageMediaPoll{Poll: *tgPoll, Results: *tgResults}
-					msg.Message = ""
-				}
-			}
+		if p, pErr := g.resolveBoundAuditPoll(ctx, audit, payload); pErr == nil && p != nil {
+			tgPoll, tgResults := g.mapPoll(ctx, p, viewerUID)
+			msg.Media = &tg.MessageMediaPoll{Poll: *tgPoll, Results: *tgResults}
+			msg.Message = p.Description
 		}
 	case models.MsgTypeTodoList:
 		if todo, err := g.store.GetTodoList(ctx, audit.MessageID); err == nil && todo != nil {
@@ -10496,30 +10694,49 @@ func (g *Gateway) mapPoll(ctx context.Context, p *models.Poll, viewerUID string)
 	}
 	isClosed := p.IsClosed || (p.CloseDate != nil && !time.Now().Before(*p.CloseDate))
 	revealQuiz := p.IsQuiz && (viewerVoted || isClosed)
+	hideResults := p.HideResultsUntilClose && !isClosed && p.CreatorUID != viewerUID
 	for _, opt := range p.Options {
 		optBytes := []byte(strconv.Itoa(opt.Index))
-		answers = append(answers, &tg.PollAnswer{
+		pa := &tg.PollAnswer{
 			Text:   tg.TextWithEntities{Text: opt.Text},
 			Option: optBytes,
-		})
-		chosen := viewerChosen[opt.Index]
-		voters := opt.VoteCount
-		if len(opt.VoterUIDs) > voters {
-			voters = len(opt.VoterUIDs)
 		}
-		results = append(results, tg.PollAnswerVoters{
-			Chosen:  chosen,
-			Correct: revealQuiz && opt.Index == p.CorrectOption,
-			Option:  optBytes,
-			Voters:  voters,
-		})
+		if opt.AddedBy != "" {
+			pa.SetAddedBy(&tg.PeerUser{UserID: g.idMap.UserID(ctx, g.store, opt.AddedBy)})
+		}
+		if opt.AddedAt != nil && !opt.AddedAt.IsZero() {
+			pa.SetDate(int(opt.AddedAt.Unix()))
+		}
+		answers = append(answers, pa)
+		if hideResults {
+			if viewerChosen[opt.Index] {
+				// Preserve viewer's own chosen marker while withholding vote counts (Flags.Has(2) == false).
+				results = append(results, tg.PollAnswerVoters{
+					Chosen: true,
+					Option: optBytes,
+				})
+			}
+		} else {
+			chosen := viewerChosen[opt.Index]
+			voters := opt.VoteCount
+			if len(opt.VoterUIDs) > voters {
+				voters = len(opt.VoterUIDs)
+			}
+			pav := tg.PollAnswerVoters{
+				Chosen:  chosen,
+				Correct: revealQuiz && opt.Index == p.CorrectOption,
+				Option:  optBytes,
+			}
+			pav.SetVoters(voters)
+			results = append(results, pav)
+		}
 	}
 	totalVoters := len(uniqueVoters)
 	if totalVoters == 0 {
 		totalVoters = p.TotalVoters
 	}
 	var recent []tg.PeerClass
-	if !p.IsAnonymous {
+	if !p.IsAnonymous && !hideResults {
 		for uid := range uniqueVoters {
 			recent = append(recent, &tg.PeerUser{UserID: g.idMap.UserID(ctx, g.store, uid)})
 			if len(recent) >= 3 {
@@ -10528,13 +10745,18 @@ func (g *Gateway) mapPoll(ctx context.Context, p *models.Poll, viewerUID string)
 		}
 	}
 	tgPoll := &tg.Poll{
-		ID:             tgPollID,
-		Closed:         isClosed,
-		PublicVoters:   !p.IsAnonymous,
-		MultipleChoice: p.AllowMultiple,
-		Quiz:           p.IsQuiz,
-		Question:       tg.TextWithEntities{Text: p.Question},
-		Answers:        answers,
+		ID:                    tgPollID,
+		Closed:                isClosed,
+		PublicVoters:          !p.IsAnonymous,
+		MultipleChoice:        p.AllowMultiple,
+		Quiz:                  p.IsQuiz,
+		OpenAnswers:           p.OpenAnswers,
+		RevotingDisabled:      p.RevotingDisabled,
+		ShuffleAnswers:        p.ShuffleAnswers,
+		HideResultsUntilClose: p.HideResultsUntilClose,
+		Creator:               viewerUID != "" && p.CreatorUID == viewerUID,
+		Question:              tg.TextWithEntities{Text: p.Question},
+		Answers:               answers,
 	}
 	if p.ClosePeriod > 0 {
 		tgPoll.SetClosePeriod(p.ClosePeriod)
@@ -10542,10 +10764,15 @@ func (g *Gateway) mapPoll(ctx context.Context, p *models.Poll, viewerUID string)
 	if p.CloseDate != nil {
 		tgPoll.SetCloseDate(int(p.CloseDate.Unix()))
 	}
-	tgRes := &tg.PollResults{
-		Results:      results,
-		TotalVoters:  totalVoters,
-		RecentVoters: recent,
+	tgRes := &tg.PollResults{}
+	if len(results) > 0 {
+		tgRes.SetResults(results)
+	}
+	if !hideResults {
+		tgRes.SetTotalVoters(totalVoters)
+		if len(recent) > 0 {
+			tgRes.SetRecentVoters(recent)
+		}
 	}
 	if revealQuiz && strings.TrimSpace(p.Solution) != "" {
 		tgRes.SetSolution(strings.TrimSpace(p.Solution))
@@ -11605,6 +11832,308 @@ func (g *Gateway) cloneTodoListForNewMessage(
 	return nil
 }
 
+func mtprotoPollCanonicalChannelID(p *models.Poll) string {
+	if p == nil {
+		return ""
+	}
+	chID := strings.TrimSpace(p.ChannelID)
+	if chID == "" {
+		return ""
+	}
+	if p.ChannelType == models.ChannelTypePerson && !strings.HasPrefix(chID, "p:") {
+		if strings.TrimSpace(p.CreatorUID) != "" {
+			return auditChannelKey(p.CreatorUID, chID, models.ChannelTypePerson)
+		}
+		return ""
+	}
+	return chID
+}
+
+func extractPollIDFromPayload(payload map[string]any) string {
+	if payload == nil {
+		return ""
+	}
+	topID := strings.TrimSpace(firstNonEmptyString(payload["poll_id"]))
+	nestedID := ""
+	if pollMap, ok := payload["poll"].(map[string]any); ok && pollMap != nil {
+		nestedID = strings.TrimSpace(firstNonEmptyString(pollMap["poll_id"]))
+	} else if pollStruct, ok := payload["poll"].(*models.Poll); ok && pollStruct != nil {
+		nestedID = strings.TrimSpace(pollStruct.PollID)
+	}
+	if topID != "" && nestedID != "" && topID != nestedID {
+		return ""
+	}
+	if nestedID != "" {
+		return nestedID
+	}
+	return topID
+}
+
+// pollBoundToAudit verifies strict 1:1 binding between a DB Poll row and its owning AuditMessage
+// across message_id, canonical channel_id, and channel_type.
+func pollBoundToAudit(p *models.Poll, audit *models.AuditMessage) bool {
+	if p == nil || audit == nil {
+		return false
+	}
+	pollMsgID := strings.TrimSpace(p.MessageID)
+	auditMsgID := strings.TrimSpace(audit.MessageID)
+	if pollMsgID == "" || auditMsgID == "" || pollMsgID != auditMsgID {
+		return false
+	}
+	pollCanonCh := mtprotoPollCanonicalChannelID(p)
+	auditCh := strings.TrimSpace(audit.ChannelID)
+	if pollCanonCh == "" || auditCh == "" || pollCanonCh != auditCh {
+		return false
+	}
+	return p.ChannelType == audit.ChannelType
+}
+
+// resolveBoundAuditPoll extracts poll_id from audit/payload, loads the DB poll, and rejects
+// any poll that does not strictly match pollBoundToAudit(p, audit).
+func (g *Gateway) resolveBoundAuditPoll(ctx context.Context, audit *models.AuditMessage, payload map[string]any) (*models.Poll, error) {
+	if g == nil || g.store == nil || audit == nil {
+		return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+	}
+	if payload == nil {
+		_ = json.Unmarshal([]byte(audit.PayloadJSON), &payload)
+	}
+	pid := extractPollIDFromPayload(payload)
+	if pid == "" {
+		return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+	}
+	p, err := g.store.GetPoll(ctx, pid)
+	if err != nil || p == nil || !pollBoundToAudit(p, audit) {
+		return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+	}
+	return p, nil
+}
+
+func mtprotoPersonChannelPeerUID(canonChID, selfUID string) string {
+	if !strings.HasPrefix(canonChID, "p:") {
+		return ""
+	}
+	parts := strings.Split(canonChID, ":")
+	if len(parts) != 3 {
+		return ""
+	}
+	if parts[1] == selfUID {
+		return parts[2]
+	}
+	if parts[2] == selfUID {
+		return parts[1]
+	}
+	return ""
+}
+
+func isInputMediaPollClosed(mediaIn tg.InputMediaClass) bool {
+	imp, ok := mediaIn.(*tg.InputMediaPoll)
+	return ok && imp != nil && imp.Poll.Closed
+}
+
+func (g *Gateway) resolveAndAuthorizeScheduledPoll(
+	ctx context.Context,
+	me *models.User,
+	targetChannelKey string,
+	targetChannelType uint8,
+	payload map[string]any,
+) (*models.Poll, error) {
+	return g.resolveAndAuthorizeScheduledPollEx(ctx, me, nil, targetChannelKey, targetChannelType, payload, true)
+}
+
+func (g *Gateway) resolveAndAuthorizeScheduledPollForPreview(
+	ctx context.Context,
+	me *models.User,
+	sm *models.ScheduledMessage,
+	targetChannelKey string,
+	targetChannelType uint8,
+	payload map[string]any,
+) (*models.Poll, error) {
+	return g.resolveAndAuthorizeScheduledPollEx(ctx, me, sm, targetChannelKey, targetChannelType, payload, false)
+}
+
+func (g *Gateway) resolveAndAuthorizeScheduledPollEx(
+	ctx context.Context,
+	me *models.User,
+	sm *models.ScheduledMessage,
+	targetChannelKey string,
+	targetChannelType uint8,
+	payload map[string]any,
+	enforcePollExtensions bool,
+) (*models.Poll, error) {
+	if g.store == nil || me == nil || payload == nil {
+		return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+	}
+	targetCanonChID := strings.TrimSpace(targetChannelKey)
+	if targetChannelType == models.ChannelTypePerson && targetCanonChID != "" && !strings.HasPrefix(targetCanonChID, "p:") {
+		targetCanonChID = auditChannelKey(me.UID, targetCanonChID, models.ChannelTypePerson)
+	}
+	topPollID := strings.TrimSpace(firstNonEmptyString(payload["poll_id"]))
+	nestedPollID := ""
+	if pm, ok := payload["poll"].(map[string]any); ok && pm != nil {
+		nestedPollID = strings.TrimSpace(firstNonEmptyString(pm["poll_id"]))
+	}
+	if topPollID != "" && nestedPollID != "" && topPollID != nestedPollID {
+		return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+	}
+	srcPollID := nestedPollID
+	if srcPollID == "" {
+		srcPollID = topPollID
+	}
+	allowPollExt := !enforcePollExtensions || g.isFeatureAllowed(ctx, me, "allow_poll_extensions")
+	var srcPoll *models.Poll
+	if srcPollID != "" {
+		p, err := g.store.GetPoll(ctx, srcPollID)
+		if err != nil || p == nil {
+			return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+		}
+		srcCanonChID := mtprotoPollCanonicalChannelID(p)
+		// Restrict the unsent-template fast-path STRICTLY to a genuine unsent scheduled
+		// template targeting the exact same channel (checking current access & !IsGroupBanned,
+		// supporting creator & same-group admin/owner preview while preserving unlimited GAP-05 renewals).
+		isUnsentSameChannelTemplate := false
+		if srcCanonChID != "" &&
+			srcCanonChID == targetCanonChID &&
+			p.ChannelType == targetChannelType &&
+			strings.TrimSpace(p.MessageID) != "" {
+			canAccessTarget := models.IsAdminRole(me.Role) ||
+				(g.canAccessChannel(ctx, me.UID, targetCanonChID, targetChannelType) &&
+					(targetChannelType != models.ChannelTypeGroup || !g.store.IsGroupBanned(ctx, targetCanonChID, me.UID)))
+			isTemplateOwnerOrCoAdmin := p.CreatorUID == me.UID ||
+				(sm != nil && p.CreatorUID == sm.OwnerUID && p.ChannelType == models.ChannelTypeGroup && g.store.IsGroupAdminOrOwner(ctx, targetCanonChID, me.UID))
+			if canAccessTarget && isTemplateOwnerOrCoAdmin {
+				if _, mErr := g.store.GetAuditMessage(ctx, p.MessageID); errors.Is(mErr, store.ErrNotFound) {
+					isUnsentSameChannelTemplate = true
+				}
+			}
+		}
+		if !isUnsentSameChannelTemplate && !models.IsAdminRole(me.Role) {
+			if srcCanonChID == "" || !g.canAccessChannel(ctx, me.UID, srcCanonChID, p.ChannelType) {
+				return nil, tgerr.New(403, "CHANNEL_PRIVATE")
+			}
+			if p.ChannelType == models.ChannelTypeGroup && g.store.IsGroupBanned(ctx, srcCanonChID, me.UID) {
+				return nil, tgerr.New(403, "CHANNEL_PRIVATE")
+			}
+			if strings.TrimSpace(p.MessageID) != "" {
+				audit, aErr := g.store.GetAuditMessage(ctx, p.MessageID)
+				if aErr != nil || audit == nil || audit.IsRecalled ||
+					g.isAuditHiddenForViewer(ctx, me.UID, audit, map[string]map[string]struct{}{}, map[string]*time.Time{}) {
+					return nil, tgerr.New(403, "CHANNEL_PRIVATE")
+				}
+			} else {
+				synthetic := &models.AuditMessage{
+					MessageID:   p.MessageID,
+					ChannelID:   srcCanonChID,
+					ChannelType: p.ChannelType,
+					FromUID:     p.CreatorUID,
+					CreatedAt:   p.CreatedAt,
+				}
+				if g.isAuditHiddenForViewer(ctx, me.UID, synthetic, map[string]map[string]struct{}{}, map[string]*time.Time{}) {
+					return nil, tgerr.New(403, "CHANNEL_PRIVATE")
+				}
+			}
+			isCrossChannel := srcCanonChID != targetCanonChID || p.ChannelType != targetChannelType
+			if isCrossChannel {
+				settings, sErr := g.store.GetSettings(ctx)
+				if sErr != nil {
+					return nil, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+				}
+				effFlags := models.EffectiveFeatureFlagsForRole(settings, me.Role)
+				if effFlags.GlobalProtectContent {
+					return nil, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+				}
+				if p.ChannelType == models.ChannelTypeGroup {
+					srcGrp, gErr := g.store.GetGroup(ctx, srcCanonChID)
+					if gErr != nil || srcGrp == nil || srcGrp.ProtectContent {
+						return nil, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+					}
+				} else if p.ChannelType == models.ChannelTypePerson {
+					if peerUID := mtprotoPersonChannelPeerUID(srcCanonChID, me.UID); peerUID != "" && peerUID != me.UID {
+						myPref := g.loadChannelPref(ctx, me.UID, peerUID, models.ChannelTypePerson)
+						peerPref := g.loadChannelPref(ctx, peerUID, me.UID, models.ChannelTypePerson)
+						if myPref.ProtectContent || peerPref.ProtectContent {
+							return nil, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+						}
+					}
+				}
+			}
+		}
+		srcPoll = p
+	} else if pm, ok := payload["poll"].(map[string]any); ok && pm != nil {
+		rawOptMeta := strings.TrimSpace(firstNonEmptyString(pm["option_meta_json"]))
+		parsed, errCode, err := api.ValidateAndNormalizeInlinePoll(pm, api.MaxPollOptions)
+		if err != nil {
+			if errCode == "MESSAGE_TOO_LONG" {
+				return nil, tgerr.New(400, "MESSAGE_TOO_LONG")
+			}
+			return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+		}
+		if rawOptMeta != "" && rawOptMeta != "{}" && !allowPollExt {
+			return nil, tgerr.New(403, "POLL_EXTENSIONS_DISABLED_BY_ADMIN")
+		}
+		srcPoll = parsed
+	}
+	if srcPoll == nil || len(srcPoll.Options) < 2 || len(srcPoll.Options) > api.MaxPollOptions {
+		return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+	}
+	if api.PollHasExtensions(srcPoll) && !allowPollExt {
+		return nil, tgerr.New(403, "POLL_EXTENSIONS_DISABLED_BY_ADMIN")
+	}
+	return srcPoll, nil
+}
+
+func (g *Gateway) clonePollForNewMessage(
+	ctx context.Context,
+	me *models.User,
+	targetChannelKey string,
+	targetChannelType uint8,
+	newMsgID string,
+	payload map[string]any,
+	isScheduledDelivery bool,
+	srcAudit *models.AuditMessage,
+) error {
+	if g.store == nil || me == nil || strings.TrimSpace(newMsgID) == "" || payload == nil {
+		return tgerr.New(400, "MESSAGE_POLL_INVALID")
+	}
+	var srcPoll *models.Poll
+	if isScheduledDelivery {
+		resolved, err := g.resolveAndAuthorizeScheduledPoll(ctx, me, targetChannelKey, targetChannelType, payload)
+		if err != nil {
+			return err
+		}
+		srcPoll = resolved
+	} else {
+		if srcAudit == nil {
+			return tgerr.New(400, "MESSAGE_POLL_INVALID")
+		}
+		p, err := g.resolveBoundAuditPoll(ctx, srcAudit, payload)
+		if err != nil || p == nil || len(p.Options) < 2 || len(p.Options) > api.MaxPollOptions {
+			return tgerr.New(400, "MESSAGE_POLL_INVALID")
+		}
+		srcPoll = p
+	}
+	clonedPoll := models.ClonePollForDelivery(
+		srcPoll,
+		"poll_"+strings.ReplaceAll(uuid.NewString(), "-", "")[:8],
+		newMsgID,
+		targetChannelKey,
+		targetChannelType,
+		me.UID,
+		time.Now().UTC(),
+	)
+	if err := g.store.CreatePoll(ctx, clonedPoll); err != nil {
+		return tgerr.New(500, "POLL_CREATE_FAILED")
+	}
+	payload["poll_id"] = clonedPoll.PollID
+	payload["poll"] = clonedPoll
+	if clonedPoll.Description != "" {
+		payload["description"] = clonedPoll.Description
+	}
+	if strings.TrimSpace(firstNonEmptyString(payload["text"])) == "" && strings.TrimSpace(clonedPoll.Question) != "" {
+		payload["text"] = "[投票] " + clonedPoll.Question
+	}
+	return nil
+}
+
 func isScheduledImageFilename(name string) bool {
 	switch strings.ToLower(filepath.Ext(strings.TrimSpace(name))) {
 	case ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif", ".tif", ".tiff", ".avif":
@@ -11730,10 +12259,16 @@ func (g *Gateway) validateScheduledPayloadForSend(ctx context.Context, me *model
 	if err := g.checkSecondaryPayloadMediaMIMEsMT(ctx, me, rp, msgType, isRound, pm, attachedMF); err != nil {
 		return err
 	}
+	var resolvedPoll *models.Poll
 	switch msgType {
 	case models.MsgTypePoll:
 		if !g.isFeatureAllowed(ctx, me, "allow_create_poll") {
 			return tgerr.New(403, "CHAT_SEND_POLL_FORBIDDEN")
+		}
+		var pErr error
+		resolvedPoll, pErr = g.resolveAndAuthorizeScheduledPoll(ctx, me, rp.ChannelKey, rp.ChannelType, pm)
+		if pErr != nil {
+			return pErr
 		}
 	case models.MsgTypeDice:
 		if !g.isFeatureAllowed(ctx, me, "allow_dice_games") {
@@ -11787,12 +12322,14 @@ func (g *Gateway) validateScheduledPayloadForSend(ctx context.Context, me *model
 		}
 	}
 	if !hasLink && msgType == models.MsgTypePoll {
-		if pollMap, ok := pm["poll"].(map[string]any); ok {
-			if messageHasLinkOrTextURL(firstNonEmptyString(pollMap["question"])+" "+firstNonEmptyString(pollMap["solution"]), nil) {
+		if resolvedPoll != nil && api.PollContainsLink(resolvedPoll) {
+			hasLink = true
+		} else if pollMap, ok := pm["poll"].(map[string]any); ok {
+			if messageHasLinkOrTextURL(firstNonEmptyString(pollMap["question"])+" "+firstNonEmptyString(pollMap["description"])+" "+firstNonEmptyString(pollMap["solution"]), nil) {
 				hasLink = true
 			} else if opts, ok2 := pollMap["options"].([]any); ok2 {
 				for _, o := range opts {
-					if om, ok3 := o.(map[string]any); ok3 && messageHasLinkOrTextURL(firstNonEmptyString(om["text"]), nil) {
+					if om, ok3 := o.(map[string]any); ok3 && (messageHasLinkOrTextURL(firstNonEmptyString(om["text"]), nil) || strings.TrimSpace(firstNonEmptyString(om["link_url"])) != "") {
 						hasLink = true
 						break
 					}

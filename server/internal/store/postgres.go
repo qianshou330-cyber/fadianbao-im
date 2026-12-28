@@ -57,6 +57,11 @@ func deepCopySystemSettings(in models.SystemSettings) models.SystemSettings {
 	out.Features.EnableScreenshotNotify = effSN
 	effDirectOSS := models.EffectiveDirectOSSUploadEnabled(in)
 	out.DirectOSSUploadEnabled = &effDirectOSS
+	effAIFallback := models.EffectiveAIFallbackToTranslate(in)
+	out.AIFallbackToTranslate = &effAIFallback
+	out.AIDailyLimit = models.EffectiveAIDailyLimit(in)
+	out.AIRPMLimit = models.EffectiveAIRPMLimit(in)
+	out.AIAPIKeyConfigured = strings.TrimSpace(in.AIAPIKey) != ""
 	return out
 }
 
@@ -251,6 +256,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	}
 	if _, err := s.pool.Exec(ctx, migrations.V4618Round27ParitySQL); err != nil {
 		return fmt.Errorf("init v4.6.18 round27 parity schema: %w", err)
+	}
+	if _, err := s.pool.Exec(ctx, migrations.V4621Round29BlogParityAndAISQL); err != nil {
+		return fmt.Errorf("init v4.6.21 round29 blog parity and ai schema: %w", err)
 	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
@@ -717,6 +725,23 @@ func ApplySettingsKVMap(kv map[string]string) models.SystemSettings {
 			out.DirectOSSUploadEnabled = &b
 		case "oss_upload_endpoint":
 			out.OSSUploadEndpoint = strings.TrimSpace(v)
+		case "ai_api_url":
+			out.AIAPIURL = strings.TrimSpace(v)
+		case "ai_api_key":
+			out.AIAPIKey = strings.TrimSpace(v)
+		case "ai_model":
+			out.AIModel = strings.TrimSpace(v)
+		case "ai_fallback_to_translate":
+			b := v == "true" || v == "1"
+			out.AIFallbackToTranslate = &b
+		case "ai_daily_limit":
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+				out.AIDailyLimit = models.ClampAIDailyLimit(n)
+			}
+		case "ai_rpm_limit":
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+				out.AIRPMLimit = models.ClampAIRPMLimit(n)
+			}
 		}
 	}
 	effSN := models.EffectiveEnableScreenshotNotify(out)
@@ -724,6 +749,11 @@ func ApplySettingsKVMap(kv map[string]string) models.SystemSettings {
 	out.Features.EnableScreenshotNotify = effSN
 	effDirectOSS := models.EffectiveDirectOSSUploadEnabled(out)
 	out.DirectOSSUploadEnabled = &effDirectOSS
+	effAIFallback := models.EffectiveAIFallbackToTranslate(out)
+	out.AIFallbackToTranslate = &effAIFallback
+	out.AIDailyLimit = models.EffectiveAIDailyLimit(out)
+	out.AIRPMLimit = models.EffectiveAIRPMLimit(out)
+	out.AIAPIKeyConfigured = strings.TrimSpace(out.AIAPIKey) != ""
 	return out
 }
 
@@ -740,6 +770,10 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 	set.Features.EnableScreenshotNotify = effSN
 	effDirectOSS := models.EffectiveDirectOSSUploadEnabled(set)
 	set.DirectOSSUploadEnabled = &effDirectOSS
+	effAIFallback := models.EffectiveAIFallbackToTranslate(set)
+	set.AIFallbackToTranslate = &effAIFallback
+	set.AIDailyLimit = models.EffectiveAIDailyLimit(set)
+	set.AIRPMLimit = models.EffectiveAIRPMLimit(set)
 	featBytes, _ := json.Marshal(set.Features)
 	cdnURLsBytes, _ := json.Marshal(set.MediaCDNURLs)
 	if len(set.MediaCDNURLs) == 0 {
@@ -786,6 +820,12 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 		"enable_screenshot_notify":       strconv.FormatBool(effSN),
 		"direct_oss_upload_enabled":      strconv.FormatBool(effDirectOSS),
 		"oss_upload_endpoint":            strings.TrimSpace(set.OSSUploadEndpoint),
+		"ai_api_url":                     strings.TrimSpace(set.AIAPIURL),
+		"ai_api_key":                     strings.TrimSpace(set.AIAPIKey),
+		"ai_model":                       strings.TrimSpace(set.AIModel),
+		"ai_fallback_to_translate":       strconv.FormatBool(effAIFallback),
+		"ai_daily_limit":                 strconv.Itoa(set.AIDailyLimit),
+		"ai_rpm_limit":                   strconv.Itoa(set.AIRPMLimit),
 	}
 	allowEmpty := map[string]bool{
 		"features_json":       true,
@@ -803,6 +843,9 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 		"login_logo_tgs_url":  true,
 		"media_cdn_urls_json": true,
 		"oss_upload_endpoint": true,
+		"ai_api_url":          true,
+		"ai_api_key":          true,
+		"ai_model":            true,
 	}
 	if s.pool == nil {
 		s.invalidateSettingsCache()
@@ -879,11 +922,20 @@ func (s *PostgresStore) CreateGroup(ctx context.Context, g *models.Group) error 
 	if kind == "" {
 		kind = models.GroupKindGroup
 	}
+	allowRank := true
+	if strings.TrimSpace(g.DefaultBannedRightsJSON) != "" {
+		var br map[string]any
+		if json.Unmarshal([]byte(g.DefaultBannedRightsJSON), &br) == nil {
+			if er, ok := br["edit_rank"].(bool); ok && er {
+				allowRank = false
+			}
+		}
+	}
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO groups (group_id, name, kind, description, avatar_url, owner_uid, announcement, invite_slug, slow_mode_sec, is_muted_all, protect_content, member_count)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-		RETURNING created_at
-	`, g.GroupID, g.Name, kind, g.Description, g.AvatarURL, g.OwnerUID, g.Announcement, g.InviteSlug, g.SlowModeSec, g.IsMutedAll, g.ProtectContent, len(g.MemberUIDs)).Scan(&g.CreatedAt); err != nil {
+		INSERT INTO groups (group_id, name, kind, description, avatar_url, owner_uid, announcement, invite_slug, slow_mode_sec, is_muted_all, protect_content, default_banned_rights_json, allow_member_edit_rank, member_count)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		RETURNING created_at, COALESCE(allow_member_edit_rank, TRUE)
+	`, g.GroupID, g.Name, kind, g.Description, g.AvatarURL, g.OwnerUID, g.Announcement, g.InviteSlug, g.SlowModeSec, g.IsMutedAll, g.ProtectContent, g.DefaultBannedRightsJSON, allowRank, len(g.MemberUIDs)).Scan(&g.CreatedAt, &g.AllowMemberEditRank); err != nil {
 		return err
 	}
 	for _, uid := range g.MemberUIDs {
@@ -938,6 +990,7 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 		       g.participants_hidden, g.signatures_enabled, g.join_request_required,
 		       g.pre_history_hidden, g.enabled_reactions_json, g.linked_discussion_group_id,
 		       g.join_to_send, g.view_forum_as_messages, COALESCE(g.default_banned_rights_json, ''),
+		       COALESCE(g.allow_member_edit_rank, TRUE), COALESCE(g.pending_creator_uid, ''), g.pending_creator_at,
 		       g.member_count, g.created_at
 		FROM groups g
 		JOIN group_members gm ON gm.group_id = g.group_id
@@ -958,6 +1011,7 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 			&g.ParticipantsHidden, &g.SignaturesEnabled, &g.JoinRequestRequired,
 			&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
 			&g.JoinToSend, &g.ViewForumAsMessages, &g.DefaultBannedRightsJSON,
+			&g.AllowMemberEditRank, &g.PendingCreatorUID, &g.PendingCreatorAt,
 			&g.MemberCount, &g.CreatedAt); err != nil {
 			return nil, err
 		}
@@ -976,7 +1030,9 @@ func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.G
 		       invite_slug, public_username, slow_mode_sec, COALESCE(history_ttl_sec, 0), is_muted_all, protect_content,
 		       participants_hidden, signatures_enabled, join_request_required,
 		       pre_history_hidden, enabled_reactions_json, linked_discussion_group_id,
-		       join_to_send, view_forum_as_messages, COALESCE(default_banned_rights_json, ''), COALESCE(banned_uids_json, '[]'), member_count, created_at
+		       join_to_send, view_forum_as_messages, COALESCE(default_banned_rights_json, ''),
+		       COALESCE(allow_member_edit_rank, TRUE), COALESCE(pending_creator_uid, ''), pending_creator_at,
+		       COALESCE(banned_uids_json, '[]'), member_count, created_at
 		FROM groups WHERE group_id = $1
 	`, groupID).Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL,
 		&g.VideoFileID, &g.VideoStartTS, &g.VideoEmojiMarkup,
@@ -984,7 +1040,9 @@ func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.G
 		&g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.HistoryTTLSec, &g.IsMutedAll, &g.ProtectContent,
 		&g.ParticipantsHidden, &g.SignaturesEnabled, &g.JoinRequestRequired,
 		&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
-		&g.JoinToSend, &g.ViewForumAsMessages, &g.DefaultBannedRightsJSON, &bannedRaw, &g.MemberCount, &g.CreatedAt)
+		&g.JoinToSend, &g.ViewForumAsMessages, &g.DefaultBannedRightsJSON,
+		&g.AllowMemberEditRank, &g.PendingCreatorUID, &g.PendingCreatorAt,
+		&bannedRaw, &g.MemberCount, &g.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1658,6 +1716,10 @@ func (s *PostgresStore) DeleteUser(ctx context.Context, uid string) error {
 	_, _ = s.pool.Exec(ctx, `DELETE FROM user_blocks WHERE user_uid = $1 OR target_uid = $1`, uid)
 	_, _ = s.pool.Exec(ctx, `DELETE FROM user_channel_prefs WHERE user_uid = $1`, uid)
 	_, _ = s.pool.Exec(ctx, `DELETE FROM user_drafts WHERE user_uid = $1`, uid)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM user_2fa_passwords WHERE user_uid = $1`, uid)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM ai_compose_tones WHERE owner_uid = $1`, uid)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM ai_usage_daily WHERE user_uid = $1`, uid)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM ai_chat_styles WHERE user_uid = $1`, uid)
 	tag, err := s.pool.Exec(ctx, `DELETE FROM users WHERE uid = $1`, uid)
 	if err != nil {
 		return err

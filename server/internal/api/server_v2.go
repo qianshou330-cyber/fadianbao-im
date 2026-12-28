@@ -63,6 +63,7 @@ func (s *Server) StartScheduler(ctx context.Context) {
 			return
 		case <-ticker.C:
 			s.DispatchDueScheduled(ctx)
+			s.SettlePendingGroupCreators(ctx, time.Now().UTC())
 		}
 	}
 }
@@ -184,6 +185,7 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "feature disabled by admin")
 			continue
 		}
+		var targetGrp *models.Group
 		if sm.ChannelType == models.ChannelTypePerson {
 			if models.IsSystemUser(sm.ChannelID, "") {
 				_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "system service channel is read-only")
@@ -204,22 +206,37 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 					_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "not a member of group")
 					continue
 				}
-				if grp, gErr := s.store.GetGroup(ctx, sm.ChannelID); gErr == nil && grp != nil {
-					_, hasLP := payload["link_preview"]
-					hasLink := hasLP || textOrEntitiesContainURL(firstStringField(payload, "text"), payload["entities"])
-					if code, msg := s.checkGroupStructuredMediaAndLinksAllowed(ctx, senderClaims, grp, isLocPayload || isContactPayload, hasLink); code != 0 {
-						_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
-						continue
-					}
-					if code, msg := s.checkGroupSendRestrictions(ctx, senderClaims, grp, msgType, isGIFPayload, false); code != 0 {
-						_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
-						continue
-					}
-					if code, msg := s.checkGroupPayloadMediaRestrictions(ctx, senderClaims, grp, payload, attachedMF, hasBuiltinGIFRef); code != 0 {
-						_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
-						continue
-					}
+				grp, gErr := s.store.GetGroup(ctx, sm.ChannelID)
+				if gErr != nil || grp == nil {
+					_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "group lookup failed")
+					continue
 				}
+				targetGrp = grp
+			}
+		}
+		var resolvedPoll *models.Poll
+		if msgType == models.MsgTypePoll {
+			var pErr error
+			resolvedPoll, pErr = s.resolveAndAuthorizeScheduledPoll(ctx, senderClaims, sm.ChannelID, sm.ChannelType, sm.OwnerUID, payload)
+			if pErr != nil {
+				_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", pErr.Error())
+				continue
+			}
+		}
+		if sm.ChannelType == models.ChannelTypeGroup && !models.IsAdminRole(sender.Role) && targetGrp != nil {
+			_, hasLP := payload["link_preview"]
+			hasLink := hasLP || textOrEntitiesContainURL(firstStringField(payload, "text"), payload["entities"]) || (resolvedPoll != nil && PollContainsLink(resolvedPoll))
+			if code, msg := s.checkGroupStructuredMediaAndLinksAllowed(ctx, senderClaims, targetGrp, isLocPayload || isContactPayload, hasLink); code != 0 {
+				_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
+				continue
+			}
+			if code, msg := s.checkGroupSendRestrictions(ctx, senderClaims, targetGrp, msgType, isGIFPayload, false); code != 0 {
+				_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
+				continue
+			}
+			if code, msg := s.checkGroupPayloadMediaRestrictions(ctx, senderClaims, targetGrp, payload, attachedMF, hasBuiltinGIFRef); code != 0 {
+				_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
+				continue
 			}
 		}
 		if code, msg := s.authorizePayloadMediaRefsForScheduled(ctx, senderClaims, payload, sm.ID); code != 0 {
@@ -230,6 +247,10 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
 			continue
 		}
+		if sm.RepeatPeriodSec > 0 && !s.checkFeature(ctx, senderClaims, "allow_repeat_scheduled") {
+			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "repeat scheduled disabled by admin")
+			continue
+		}
 		prevTodoMsgID := firstStringField(payload, "message_id")
 		sanitizeClientMessagePayload(payload, sender.Nickname)
 		msgID := uuid.NewString()
@@ -237,10 +258,20 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 		payload["from_uid"] = sm.OwnerUID
 		payload["scheduled_id"] = sm.ID
 		payload["sent_at"] = time.Now().UTC().Format(time.RFC3339)
+		if sm.Silent {
+			payload["silent"] = true
+			payload["is_silent"] = true
+		}
 
 		if msgType == models.MsgTypeTodoList {
 			if _, tErr := s.cloneOrCreateTodoListForDelivery(ctx, prevTodoMsgID, msgID, sm.ChannelID, sm.ChannelType, sm.OwnerUID, payload, false); tErr != nil {
 				_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", tErr.Error())
+				continue
+			}
+		}
+		if msgType == models.MsgTypePoll {
+			if _, pErr := s.createClonedPollForDelivery(ctx, resolvedPoll, msgID, sm.ChannelID, sm.ChannelType, sm.OwnerUID, payload); pErr != nil {
+				_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", pErr.Error())
 				continue
 			}
 		}
@@ -291,12 +322,35 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			s.markTTLMediaPayloadFiles(ctx, sm.OwnerUID, payload)
 		}
 		_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "sent", "")
+		// Round 29 (GAP-05): Atomic next-occurrence renewal for repeating scheduled messages (>=86400s).
+		if sm.RepeatPeriodSec > 0 && models.IsAllowedRepeatPeriod(sm.RepeatPeriodSec) && s.checkFeature(ctx, senderClaims, "allow_repeat_scheduled") {
+			nextSendAt := sm.SendAt.Add(time.Duration(sm.RepeatPeriodSec) * time.Second)
+			nowUTC := time.Now().UTC()
+			for !nextSendAt.After(nowUTC) {
+				nextSendAt = nextSendAt.Add(time.Duration(sm.RepeatPeriodSec) * time.Second)
+			}
+			nextSM := &models.ScheduledMessage{
+				ID:              "sch_" + randomHex(6),
+				OwnerUID:        sm.OwnerUID,
+				ChannelID:       sm.ChannelID,
+				ChannelType:     sm.ChannelType,
+				PayloadJSON:     sm.PayloadJSON,
+				SendAt:          nextSendAt,
+				RepeatPeriodSec: sm.RepeatPeriodSec,
+				Silent:          sm.Silent,
+				Status:          "pending",
+			}
+			if rErr := s.store.CreateScheduledMessage(ctx, nextSM); rErr != nil {
+				log.Printf("repeat scheduled renew error id=%s: %v", sm.ID, rErr)
+			}
+		}
 		if s.hub != nil {
 			evMap := map[string]any{
 				"scheduled_id": sm.ID,
 				"message_id":   msgID,
 				"channel_id":   sm.ChannelID,
 				"channel_type": sm.ChannelType,
+				"silent":       sm.Silent,
 			}
 			if topicID != "" {
 				evMap["topic_id"] = topicID
@@ -311,12 +365,22 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 				Timestamp:   time.Now().UnixMilli(),
 			})
 		}
-		pushPreview, _ := payload["text"].(string)
-		if s.ShouldRedactPushPreview(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, payload) {
-			pushPreview = "您有一条新消息"
+		isSilentDelivery := sm.Silent
+		if !isSilentDelivery {
+			if b, ok := payload["silent"].(bool); ok && b {
+				isSilentDelivery = true
+			} else if b, ok := payload["is_silent"].(bool); ok && b {
+				isSilentDelivery = true
+			}
 		}
-		s.NotifyWebPushMessage(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, sender.Nickname, pushPreview)
-		s.NotifyMessageAPNs(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, audit.TGMsgID, sender.Nickname, pushPreview)
+		if !isSilentDelivery {
+			pushPreview, _ := payload["text"].(string)
+			if s.ShouldRedactPushPreview(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, payload) {
+				pushPreview = "您有一条新消息"
+			}
+			s.NotifyWebPushMessage(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, sender.Nickname, pushPreview)
+			s.NotifyMessageAPNs(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, audit.TGMsgID, sender.Nickname, pushPreview)
+		}
 		dispatched++
 	}
 	return dispatched
@@ -400,6 +464,145 @@ func (s *Server) cloneOrCreateTodoListForDelivery(
 		}
 	}
 	return cloned, nil
+}
+
+func (s *Server) resolveAndAuthorizeScheduledPoll(
+	ctx context.Context,
+	senderClaims *Claims,
+	targetChannelID string,
+	targetChannelType uint8,
+	creatorUID string,
+	payload map[string]any,
+) (*models.Poll, error) {
+	if s == nil || s.store == nil || payload == nil {
+		return nil, errors.New("invalid scheduled poll payload")
+	}
+	targetCanonChID := auditChannelKey(creatorUID, targetChannelID, targetChannelType)
+	srcPollID := strings.TrimSpace(firstStringField(payload, "poll_id"))
+	pollMap, _ := payload["poll"].(map[string]any)
+	if srcPollID == "" && pollMap != nil {
+		srcPollID = strings.TrimSpace(firstStringField(pollMap, "poll_id"))
+	}
+	allowPollExt := senderClaims != nil && s.checkFeature(ctx, senderClaims, "allow_poll_extensions")
+	var srcPoll *models.Poll
+	if srcPollID != "" {
+		p, err := s.store.GetPoll(ctx, srcPollID)
+		if err != nil || p == nil {
+			return nil, errors.New("source poll not found")
+		}
+		srcCanonChID := pollCanonicalChannelID(p)
+		// Restrict the unsent-template creator fast-path STRICTLY to a genuine unsent scheduled
+		// template targeting the exact same channel (whose membership, !IsGroupBanned, and send
+		// permissions were already verified on this delivery; preserves unlimited GAP-05 renewals).
+		isUnsentSameChannelTemplate := false
+		if p.CreatorUID == creatorUID &&
+			srcCanonChID != "" &&
+			srcCanonChID == targetCanonChID &&
+			p.ChannelType == targetChannelType &&
+			strings.TrimSpace(p.MessageID) != "" {
+			if _, mErr := s.store.GetMessageByID(ctx, p.MessageID); errors.Is(mErr, store.ErrNotFound) {
+				isUnsentSameChannelTemplate = true
+			}
+		}
+		if !isUnsentSameChannelTemplate {
+			if senderClaims == nil {
+				return nil, errors.New("unauthorized source poll")
+			}
+			if _, status, _ := s.checkPollAccess(ctx, senderClaims, p, ""); status != 0 {
+				return nil, errors.New("unauthorized source poll")
+			}
+			isCrossChannel := srcCanonChID != targetCanonChID || p.ChannelType != targetChannelType
+			if isCrossChannel && !models.IsAdminRole(senderClaims.Role) {
+				if s.isGlobalProtectContentActive(ctx, senderClaims) {
+					return nil, errors.New("CHAT_FORWARDS_RESTRICTED")
+				}
+				if p.ChannelType == models.ChannelTypeGroup {
+					srcGrp, gErr := s.store.GetGroup(ctx, srcCanonChID)
+					if gErr != nil || srcGrp == nil || srcGrp.ProtectContent {
+						return nil, errors.New("CHAT_FORWARDS_RESTRICTED")
+					}
+				} else if p.ChannelType == models.ChannelTypePerson {
+					if peerUID := personChannelPeerUID(srcCanonChID, creatorUID); peerUID != "" && peerUID != creatorUID {
+						myProt, peerProt := s.get1v1ProtectContentFlags(ctx, creatorUID, peerUID)
+						if myProt || peerProt {
+							return nil, errors.New("CHAT_FORWARDS_RESTRICTED")
+						}
+					}
+				}
+			}
+		}
+		srcPoll = p
+	} else if pollMap != nil {
+		rawOptMeta := strings.TrimSpace(firstStringField(pollMap, "option_meta_json"))
+		parsed, _, err := ValidateAndNormalizeInlinePoll(pollMap, MaxPollOptions)
+		if err != nil {
+			return nil, err
+		}
+		if rawOptMeta != "" && rawOptMeta != "{}" && !allowPollExt {
+			return nil, errors.New("poll extensions disabled by admin")
+		}
+		srcPoll = parsed
+	}
+	if srcPoll == nil || len(srcPoll.Options) < 2 {
+		return nil, errors.New("source poll not found")
+	}
+	if len(srcPoll.Options) > MaxPollOptions {
+		return nil, errors.New("poll options exceed limit")
+	}
+	if PollHasExtensions(srcPoll) && !allowPollExt {
+		return nil, errors.New("poll extensions disabled by admin")
+	}
+	return srcPoll, nil
+}
+
+func (s *Server) createClonedPollForDelivery(
+	ctx context.Context,
+	srcPoll *models.Poll,
+	newMsgID, targetChannelID string,
+	targetChannelType uint8,
+	creatorUID string,
+	payload map[string]any,
+) (*models.Poll, error) {
+	if s == nil || s.store == nil || srcPoll == nil || strings.TrimSpace(newMsgID) == "" || payload == nil {
+		return nil, errors.New("invalid scheduled poll payload")
+	}
+	canonChannelID := auditChannelKey(creatorUID, targetChannelID, targetChannelType)
+	cloned := models.ClonePollForDelivery(
+		srcPoll,
+		"poll_"+randomHex(6),
+		newMsgID,
+		canonChannelID,
+		targetChannelType,
+		creatorUID,
+		time.Now().UTC(),
+	)
+	if err := s.store.CreatePoll(ctx, cloned); err != nil {
+		return nil, err
+	}
+	payload["poll_id"] = cloned.PollID
+	payload["poll"] = cloned
+	if cloned.Description != "" {
+		payload["description"] = cloned.Description
+	}
+	if strings.TrimSpace(firstStringField(payload, "text")) == "" && strings.TrimSpace(cloned.Question) != "" {
+		payload["text"] = "[投票] " + cloned.Question
+	}
+	return cloned, nil
+}
+
+func (s *Server) cloneOrCreatePollForDelivery(
+	ctx context.Context,
+	senderClaims *Claims,
+	newMsgID, targetChannelID string,
+	targetChannelType uint8,
+	creatorUID string,
+	payload map[string]any,
+) (*models.Poll, error) {
+	srcPoll, err := s.resolveAndAuthorizeScheduledPoll(ctx, senderClaims, targetChannelID, targetChannelType, creatorUID, payload)
+	if err != nil {
+		return nil, err
+	}
+	return s.createClonedPollForDelivery(ctx, srcPoll, newMsgID, targetChannelID, targetChannelType, creatorUID, payload)
 }
 
 func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
@@ -1413,23 +1616,35 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	var req struct {
-		ChannelID      string   `json:"channel_id"`
-		ChannelType    uint8    `json:"channel_type"`
-		Question       string   `json:"question"`
-		Options        []string `json:"options"`
-		AllowMultiple  bool     `json:"allow_multiple"`
-		MultiSelect    bool     `json:"multi_select"`
-		IsAnonymous    *bool    `json:"is_anonymous"`
-		Anonymous      *bool    `json:"anonymous"`
-		IsQuiz         bool     `json:"is_quiz"`
-		CorrectOption  *int     `json:"correct_option"`
-		CorrectAnswers []any    `json:"correct_answers"`
-		Solution       string   `json:"solution"`
-		ClosePeriod    int      `json:"close_period"`
-		CloseDate      int64    `json:"close_date"`
+		ChannelID             string   `json:"channel_id"`
+		ChannelType           uint8    `json:"channel_type"`
+		Question              string   `json:"question"`
+		Description           string   `json:"description"`
+		Options               []string `json:"options"`
+		AllowMultiple         bool     `json:"allow_multiple"`
+		MultiSelect           bool     `json:"multi_select"`
+		IsAnonymous           *bool    `json:"is_anonymous"`
+		Anonymous             *bool    `json:"anonymous"`
+		IsQuiz                bool     `json:"is_quiz"`
+		OpenAnswers           bool     `json:"open_answers"`
+		ShuffleAnswers        bool     `json:"shuffle_answers"`
+		RevotingDisabled      bool     `json:"revoting_disabled"`
+		HideResultsUntilClose bool     `json:"hide_results_until_close"`
+		OptionMetaJSON        string   `json:"option_meta_json"`
+		CorrectOption         *int     `json:"correct_option"`
+		CorrectAnswers        []any    `json:"correct_answers"`
+		Solution              string   `json:"solution"`
+		ClosePeriod           int      `json:"close_period"`
+		CloseDate             int64    `json:"close_date"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	description := strings.TrimSpace(req.Description)
+	rawOptMeta := strings.TrimSpace(req.OptionMetaJSON)
+	hasPollExt := description != "" || req.OpenAnswers || req.ShuffleAnswers || req.RevotingDisabled || req.HideResultsUntilClose || (rawOptMeta != "" && rawOptMeta != "{}")
+	if hasPollExt && !s.requireFeature(w, r, "allow_poll_extensions") {
 		return
 	}
 	req.ChannelID = strings.TrimSpace(req.ChannelID)
@@ -1445,6 +1660,12 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 	if code, msg := ValidateMessageLength(question, false); code != "" {
 		writeValidationErr(w, code, msg)
 		return
+	}
+	if description != "" {
+		if code, msg := ValidateMessageLength(description, false); code != "" {
+			writeValidationErr(w, code, msg)
+			return
+		}
 	}
 	opts := make([]models.PollOption, 0, len(req.Options))
 	for _, text := range req.Options {
@@ -1464,6 +1685,9 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(opts) > MaxPollOptions {
 		writeValidationErr(w, "MESSAGE_TOO_LONG", fmt.Sprintf("投票选项超过上限（最多 %d 个）", MaxPollOptions))
+		return
+	}
+	if len(opts) > MaxPollOptionsLegacy && !s.requireFeature(w, r, "allow_poll_extensions") {
 		return
 	}
 	solution := strings.TrimSpace(req.Solution)
@@ -1503,8 +1727,14 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 	closePeriod := req.ClosePeriod
 	if closePeriod < 0 {
 		closePeriod = 0
+	} else if closePeriod > maxPollClosePeriodSec {
+		closePeriod = maxPollClosePeriodSec
 	}
 	var closeDate *time.Time
+	if req.CloseDate < 0 || req.CloseDate > maxPollCloseDateUnix {
+		writeErr(w, http.StatusBadRequest, "投票截止时间无效")
+		return
+	}
 	if req.CloseDate > 0 {
 		t := time.Unix(req.CloseDate, 0).UTC()
 		closeDate = &t
@@ -1519,13 +1749,52 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "无效的会话类型")
 		return
 	}
+	optMetaJSON, metaErr := sanitizePollOptionMetaJSON(rawOptMeta)
+	if metaErr != nil {
+		writeErr(w, http.StatusBadRequest, metaErr.Error())
+		return
+	}
+	canonChannelID := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
+	msgID := uuid.NewString()
+	pollID := "poll_" + randomHex(6)
+	poll := &models.Poll{
+		PollID:                pollID,
+		MessageID:             msgID,
+		ChannelID:             canonChannelID,
+		ChannelType:           req.ChannelType,
+		CreatorUID:            claims.UID,
+		Question:              question,
+		Description:           description,
+		AllowMultiple:         allowMultiple,
+		IsAnonymous:           isAnonymous,
+		IsQuiz:                req.IsQuiz,
+		OpenAnswers:           req.OpenAnswers,
+		ShuffleAnswers:        req.ShuffleAnswers,
+		RevotingDisabled:      req.RevotingDisabled,
+		HideResultsUntilClose: req.HideResultsUntilClose,
+		OptionMetaJSON:        optMetaJSON,
+		CorrectOption:         correctOpt,
+		CorrectAnswers:        correctAnswers,
+		Solution:              solution,
+		ClosePeriod:           closePeriod,
+		CloseDate:             closeDate,
+		Options:               opts,
+	}
 	if req.ChannelType == models.ChannelTypeGroup {
 		if !s.requireGroupMember(w, r, req.ChannelID) {
+			return
+		}
+		if !models.IsAdminRole(claims.Role) && s.store.IsGroupBanned(r.Context(), req.ChannelID, claims.UID) {
+			writeErr(w, http.StatusForbidden, "您已被移出或封禁于该群组")
 			return
 		}
 		grp, err := s.store.GetGroup(r.Context(), req.ChannelID)
 		if err != nil || grp == nil {
 			writeErr(w, http.StatusNotFound, "群组不存在")
+			return
+		}
+		if code, errMsg := s.checkGroupStructuredMediaAndLinksAllowed(r.Context(), claims, grp, false, PollContainsLink(poll)); code != 0 {
+			writeErr(w, code, errMsg)
 			return
 		}
 		if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, grp, models.MsgTypePoll, false, true); code != 0 {
@@ -1546,26 +1815,6 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	canonChannelID := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
-	msgID := uuid.NewString()
-	pollID := "poll_" + randomHex(6)
-	poll := &models.Poll{
-		PollID:         pollID,
-		MessageID:      msgID,
-		ChannelID:      canonChannelID,
-		ChannelType:    req.ChannelType,
-		CreatorUID:     claims.UID,
-		Question:       question,
-		AllowMultiple:  allowMultiple,
-		IsAnonymous:    isAnonymous,
-		IsQuiz:         req.IsQuiz,
-		CorrectOption:  correctOpt,
-		CorrectAnswers: correctAnswers,
-		Solution:       solution,
-		ClosePeriod:    closePeriod,
-		CloseDate:      closeDate,
-		Options:        opts,
-	}
 	if err := s.store.CreatePoll(r.Context(), poll); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1580,6 +1829,7 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 		"from_uid":   claims.UID,
 		"from_name":  realNickname,
 		"text":       "[投票] " + poll.Question,
+		"poll_id":    poll.PollID,
 		"poll":       poll,
 		"sent_at":    time.Now().UTC().Format(time.RFC3339),
 	}
@@ -1633,12 +1883,11 @@ func (s *Server) handleGetPoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "poll not found")
 		return
 	}
-	canonChID := pollCanonicalChannelID(poll)
-	if canonChID == "" || !s.canAccessChannel(r.Context(), claims, canonChID, poll.ChannelType) {
-		writeErr(w, http.StatusForbidden, "无权查看该投票")
+	if _, code, errMsg := s.checkPollAccess(r.Context(), claims, poll, "无权查看该投票"); code != 0 {
+		writeErr(w, code, errMsg)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"poll": poll})
+	writeJSON(w, http.StatusOK, map[string]any{"poll": models.SanitizePollForViewer(poll, claims.UID, claims.Role)})
 }
 
 func (s *Server) handleVotePoll(w http.ResponseWriter, r *http.Request) {
@@ -1652,24 +1901,21 @@ func (s *Server) handleVotePoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "poll not found")
 		return
 	}
-	canonChID := pollCanonicalChannelID(existing)
-	if canonChID == "" || !s.canAccessChannel(r.Context(), claims, canonChID, existing.ChannelType) {
-		writeErr(w, http.StatusForbidden, "无权参与该投票")
+	canonChID, code, errMsg := s.checkPollAccess(r.Context(), claims, existing, "无权参与该投票")
+	if code != 0 {
+		writeErr(w, code, errMsg)
 		return
 	}
-	if existing.ChannelType == models.ChannelTypeGroup {
-		if !models.IsAdminRole(claims.Role) && s.store.IsGroupBanned(r.Context(), canonChID, claims.UID) {
-			writeErr(w, http.StatusForbidden, "您已被移出或封禁于该群组")
-			return
-		}
-	} else if peer := personChannelPeerUID(canonChID, claims.UID); peer != "" && peer != claims.UID {
-		if models.IsSystemUser(peer, "") {
-			writeErr(w, http.StatusForbidden, "官方服务通知账号不支持投票互动")
-			return
-		}
-		if s.store.IsBlocked(r.Context(), peer, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, peer) {
-			writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法参与投票")
-			return
+	if existing.ChannelType != models.ChannelTypeGroup {
+		if peer := personChannelPeerUID(canonChID, claims.UID); peer != "" && peer != claims.UID {
+			if models.IsSystemUser(peer, "") {
+				writeErr(w, http.StatusForbidden, "官方服务通知账号不支持投票互动")
+				return
+			}
+			if s.store.IsBlocked(r.Context(), peer, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, peer) {
+				writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法参与投票")
+				return
+			}
 		}
 	}
 	var req struct {
@@ -1691,15 +1937,8 @@ func (s *Server) handleVotePoll(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	cmd, _ := json.Marshal(map[string]any{
-		"type":    models.MsgTypePollVote,
-		"poll_id": poll.PollID,
-		"poll":    poll,
-	})
-	if targetID := pollDeliveryTargetID(poll, claims.UID); s.messenger != nil && targetID != "" {
-		_ = s.messenger.SendMessage(r.Context(), claims.UID, targetID, poll.ChannelType, cmd)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"poll": poll})
+	s.broadcastPollUpdated(r.Context(), claims.UID, poll)
+	writeJSON(w, http.StatusOK, map[string]any{"poll": models.SanitizePollForViewer(poll, claims.UID, claims.Role)})
 }
 
 func (s *Server) handleClosePoll(w http.ResponseWriter, r *http.Request) {
@@ -1711,9 +1950,14 @@ func (s *Server) handleClosePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	canonChID := pollCanonicalChannelID(existing)
-	if (canonChID == "" || !s.canAccessChannel(r.Context(), claims, canonChID, existing.ChannelType)) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "无权访问该投票所在会话")
-		return
+	if !models.IsAdminRole(claims.Role) {
+		var code int
+		var errMsg string
+		canonChID, code, errMsg = s.checkPollAccess(r.Context(), claims, existing, "无权访问该投票所在会话")
+		if code != 0 {
+			writeErr(w, code, errMsg)
+			return
+		}
 	}
 	canClose := existing.CreatorUID == claims.UID || models.IsAdminRole(claims.Role)
 	if !canClose && existing.ChannelType == models.ChannelTypeGroup && canonChID != "" {
@@ -1728,15 +1972,8 @@ func (s *Server) handleClosePoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
-	cmd, _ := json.Marshal(map[string]any{
-		"type":    models.MsgTypePollVote,
-		"poll_id": poll.PollID,
-		"poll":    poll,
-	})
-	if targetID := pollDeliveryTargetID(poll, claims.UID); s.messenger != nil && targetID != "" {
-		_ = s.messenger.SendMessage(r.Context(), claims.UID, targetID, poll.ChannelType, cmd)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"poll": poll})
+	s.broadcastPollUpdated(r.Context(), claims.UID, poll)
+	writeJSON(w, http.StatusOK, map[string]any{"poll": models.SanitizePollForViewer(poll, claims.UID, claims.Role)})
 }
 
 func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Request) {
@@ -1756,14 +1993,34 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 		IsRound            bool            `json:"is_round"`
 		HasSpoiler         bool            `json:"has_spoiler"`
 		TTLSeconds         int             `json:"ttl_seconds"`
-		EffectID           json.RawMessage `json:"effect_id"`
-		IsSilent           bool            `json:"is_silent"`
-		Silent             bool            `json:"silent"`
-		ScheduleWhenOnline bool            `json:"schedule_when_online"`
+		EffectID             json.RawMessage `json:"effect_id"`
+		IsSilent             bool            `json:"is_silent"`
+		Silent               bool            `json:"silent"`
+		ScheduleWhenOnline   bool            `json:"schedule_when_online"`
+		RepeatPeriodSec      int             `json:"repeat_period_sec"`
+		ScheduleRepeatPeriod int             `json:"schedule_repeat_period"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
+	}
+	repeatPeriod := req.RepeatPeriodSec
+	if repeatPeriod == 0 && req.ScheduleRepeatPeriod != 0 {
+		repeatPeriod = req.ScheduleRepeatPeriod
+	}
+	if repeatPeriod != 0 {
+		if !s.requireFeature(w, r, "allow_repeat_scheduled") {
+			return
+		}
+		if !models.IsAllowedRepeatPeriod(repeatPeriod) {
+			writeErr(w, http.StatusBadRequest, "重复定时周期仅支持每天/每周/每两周/每月/每年（>= 86400 秒）")
+			return
+		}
+		activeRepeat, cntErr := s.store.CountActiveRepeatingScheduledMessages(r.Context(), claims.UID)
+		if cntErr == nil && activeRepeat >= models.MaxActiveRepeatSchedulesPerUser {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("活跃重复定时消息已达上限（最多 %d 个）", models.MaxActiveRepeatSchedulesPerUser))
+			return
+		}
 	}
 	if strings.TrimSpace(req.ChannelID) == "" || req.Payload == nil {
 		writeErr(w, http.StatusBadRequest, "channel_id and payload required")
@@ -1838,6 +2095,10 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 		}
 	} else if req.ChannelType == models.ChannelTypeGroup {
 		if !s.requireGroupMember(w, r, req.ChannelID) {
+			return
+		}
+		if !models.IsAdminRole(claims.Role) && s.store.IsGroupBanned(r.Context(), req.ChannelID, claims.UID) {
+			writeErr(w, http.StatusForbidden, "您已被移出或封禁于该群组")
 			return
 		}
 	}
@@ -1983,15 +2244,22 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 		realNickname = u.Nickname
 	}
 	sanitizeClientMessagePayload(req.Payload, realNickname)
+	isSilentSched := req.IsSilent || req.Silent
+	if isSilentSched {
+		req.Payload["silent"] = true
+		req.Payload["is_silent"] = true
+	}
 	raw, _ := json.Marshal(req.Payload)
 	sm := &models.ScheduledMessage{
-		ID:          "sch_" + randomHex(6),
-		OwnerUID:    claims.UID,
-		ChannelID:   req.ChannelID,
-		ChannelType: req.ChannelType,
-		PayloadJSON: string(raw),
-		SendAt:      sendAt,
-		Status:      "pending",
+		ID:              "sch_" + randomHex(6),
+		OwnerUID:        claims.UID,
+		ChannelID:       req.ChannelID,
+		ChannelType:     req.ChannelType,
+		PayloadJSON:     string(raw),
+		SendAt:          sendAt,
+		RepeatPeriodSec: repeatPeriod,
+		Silent:          isSilentSched,
+		Status:          "pending",
 	}
 	if err := s.store.CreateScheduledMessage(r.Context(), sm); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

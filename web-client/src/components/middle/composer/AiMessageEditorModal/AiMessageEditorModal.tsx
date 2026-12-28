@@ -6,6 +6,7 @@ import type { TabState } from '../../../../global/types';
 import type { AnimationLevel } from '../../../../types';
 import type { IconName } from '../../../../types/icons';
 
+import { useFdbFeatureFlags } from '../../../../api/fadianbao/featureFlags';
 import { SCHEDULED_WHEN_ONLINE } from '../../../../config';
 import {
   buildAiChatStyleFromEditor,
@@ -23,7 +24,6 @@ import {
 } from '../../../../global/selectors';
 import { selectCurrentMessageList } from '../../../../global/selectors/messages';
 import { selectAnimationLevel } from '../../../../global/selectors/sharedState';
-import { selectIsCurrentUserPremium } from '../../../../global/selectors/users';
 import buildClassName from '../../../../util/buildClassName';
 import { resolveTransitionName } from '../../../../util/resolveTransitionName';
 
@@ -91,11 +91,12 @@ const AiMessageEditorModal = ({
     applyAiMessageEditorResult,
     sendAiMessageEditorResult,
     composeWithAiMessageEditor,
-    openCocoonModal,
     toggleAiMessageEditorAlwaysUse,
   } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const isAiComposeAvailable = fdbFlags.isAiComposeEnabled();
 
   const mainButtonRef = useRef<HTMLButtonElement>();
 
@@ -118,8 +119,14 @@ const AiMessageEditorModal = ({
     }
   }, [isCustomSendMenuOpen, handleContextMenuHide, handleContextMenuClose]);
 
-  const isOpen = Boolean(modal);
+  const isOpen = Boolean(modal) && isAiComposeAvailable;
   const renderingModal = useCurrentOrPrev(modal);
+
+  useEffect(() => {
+    if (modal && !isAiComposeAvailable) {
+      closeAiMessageEditorModal();
+    }
+  }, [modal, isAiComposeAvailable, closeAiMessageEditorModal]);
 
   const {
     activeTab,
@@ -212,10 +219,6 @@ const AiMessageEditorModal = ({
     composeWithAiMessageEditor({ tone: styleTab.selectedTone, isEmojify: styleTab.shouldEmojify });
   });
 
-  const handleOpenCocoonModal = useLastCallback(() => {
-    openCocoonModal();
-  });
-
   const handleSend = useLastCallback(() => {
     if (isInScheduledList) {
       requestCalendar((scheduledAt, scheduleRepeatPeriod) => {
@@ -305,17 +308,6 @@ const AiMessageEditorModal = ({
       headerClassName="modal-header-condensed-wide"
       dialogClassName={styles.modalDialog}
       contentClassName={styles.modalContent}
-      headerRightToolBar={(
-        <Button
-          className={styles.helpButton}
-          round
-          size="tiny"
-          color="translucent"
-          iconName="help"
-          ariaLabel={lang('ButtonHelp')}
-          onClick={handleOpenCocoonModal}
-        />
-      )}
       isSlim
     >
       {hasSource && (
@@ -409,7 +401,7 @@ export default memo(withGlobal<OwnProps>(
 
     return {
       animationLevel: selectAnimationLevel(global),
-      isPremium: selectIsCurrentUserPremium(global),
+      isPremium: true,
       isChatWithSelf: chatId ? selectIsChatWithSelf(global, chatId) : undefined,
       canScheduleUntilOnline: currentMessageList?.chatId
         ? selectCanScheduleUntilOnline(global, currentMessageList.chatId)

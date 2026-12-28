@@ -152,8 +152,8 @@ func TestRound13CDNHeadersRawFaststartAndPreTranscodeCache(t *testing.T) {
 	}
 	var pub map[string]any
 	_ = json.Unmarshal(pubRec.Body.Bytes(), &pub)
-	if pub["version"] != "4.6.20" {
-		t.Fatalf("expected version 4.6.20, got %v", pub["version"])
+	if pub["version"] != "4.6.21" {
+		t.Fatalf("expected version 4.6.21, got %v", pub["version"])
 	}
 }
 
@@ -679,16 +679,25 @@ func TestRound13AntiBombSecurityMiniAppTicketAndLegalPages(t *testing.T) {
 		t.Fatalf("expected >64KB JSON body rejected, got 200")
 	}
 
-	// 5. Anti-bomb: Poll >10 options & Todo >30 items rejected!
-	opts11 := make([]string, 11)
-	for i := range opts11 {
-		opts11[i] = fmt.Sprintf("opt-%d", i)
+	// 5. Anti-bomb: Poll 12 options accepted (Round 29 GAP-04), >12 options & Todo >30 items rejected!
+	opts12 := make([]string, 12)
+	for i := range opts12 {
+		opts12[i] = fmt.Sprintf("opt-%d", i)
+	}
+	if recPoll12 := doReq(t, h, http.MethodPost, "/api/v1/polls", aliceTok, map[string]any{
+		"channel_id": "u_r6_bob", "channel_type": 1, "question": "q12?", "options": opts12,
+	}); recPoll12.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for 12 poll options, got %d %s", recPoll12.Code, recPoll12.Body.String())
+	}
+	opts13 := make([]string, 13)
+	for i := range opts13 {
+		opts13[i] = fmt.Sprintf("opt-%d", i)
 	}
 	recPoll := doReq(t, h, http.MethodPost, "/api/v1/polls", aliceTok, map[string]any{
-		"channel_id": "u_r6_bob", "channel_type": 1, "question": "q?", "options": opts11,
+		"channel_id": "u_r6_bob", "channel_type": 1, "question": "q?", "options": opts13,
 	})
 	if recPoll.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for 11 poll options, got %d %s", recPoll.Code, recPoll.Body.String())
+		t.Fatalf("expected 400 for 13 poll options, got %d %s", recPoll.Code, recPoll.Body.String())
 	}
 	todo31 := make([]string, 31)
 	for i := range todo31 {

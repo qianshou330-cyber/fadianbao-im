@@ -400,16 +400,43 @@ const AttachmentModal = ({
     [getRichValue, isForMessage, isOpen],
   );
 
+  const isAiComposeAvailable = fdbFlags.isAiComposeEnabled();
+
   useEffect(() => {
-    setShouldShowAiButton(false);
-  }, [getCaptionText, isOpen, richEditor]);
+    if (!isAiComposeAvailable) {
+      setShouldShowAiButton(false);
+      return;
+    }
+    if (!isOpen) {
+      if (richEditor.isEmpty()) setShouldShowAiButton(false);
+      return;
+    }
+
+    requestMeasure(() => {
+      const input = inputRef.current;
+      if (!getCaptionText() || !input) {
+        setShouldShowAiButton(false);
+        return;
+      }
+      const { totalLines } = calcTextLineHeightAndCount(input, true);
+      setShouldShowAiButton(totalLines >= 3);
+    });
+  }, [getCaptionText, isAiComposeAvailable, isOpen, richEditor]);
 
   const handleCloseAnimationEnd = useLastCallback(() => {
     setShouldShowAiButton(false);
   });
 
   const handleOpenAiEditor = useLastCallback(() => {
-    // AI message editor is disabled on FaDianBao private server
+    if (!isForMessage || !isAiComposeAvailable) return;
+    const { text, entities } = getRichInputAsFormatted(getRichValue()) || { text: '' };
+    openAiMessageEditorModal({
+      chatId,
+      threadId,
+      content: { type: 'text', text: { text, entities } },
+      isFromAttachment: true,
+      isEditing: Boolean(editingMessage),
+    });
   });
 
   const sendAttachments = useLastCallback((
@@ -908,6 +935,18 @@ const AttachmentModal = ({
             styles.captionWrapper,
           )}
         >
+          {isAiComposeAvailable && (
+            <Button
+              round
+              size="tiny"
+              color="translucent"
+              tabIndex={shouldShowAiButton ? 0 : -1}
+              className={buildClassName(styles.aiButton, !shouldShowAiButton && styles.aiButtonHidden)}
+              onClick={handleOpenAiEditor}
+              ariaLabel={lang('AiMessageEditor')}
+              iconName="ai"
+            />
+          )}
           <div className={styles.caption}>
             <SymbolMenuButton
               chatId={chatId}

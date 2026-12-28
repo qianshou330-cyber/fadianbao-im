@@ -160,6 +160,15 @@ func TestRound19APISecurityHardeningAndPushDiagnostics(t *testing.T) {
 		CreatedAt:   time.Now(),
 	}
 	_ = st.CreatePoll(ctx, poll)
+	_ = st.SaveAuditMessage(ctx, &models.AuditMessage{
+		MessageID:   poll.MessageID,
+		ChannelID:   grp.GroupID,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     alice.UID,
+		MsgType:     models.MsgTypePoll,
+		PayloadJSON: `{"type":12,"poll":{"poll_id":"poll_r19_1"}}`,
+		CreatedAt:   poll.CreatedAt,
+	})
 	// Non-member Carol -> 403
 	rec = doReq(t, srv.Handler(), http.MethodPost, "/api/v1/polls/poll_r19_1/close", carolTok, nil)
 	if rec.Code != http.StatusForbidden {

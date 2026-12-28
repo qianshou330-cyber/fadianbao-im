@@ -191,7 +191,7 @@ func TestRound11V462PtsPaginationBrandingLangpackAndEmojiGroups(t *testing.T) {
 	}
 	// Check sanitization helper directly for raw Android emulator string
 	andAPI, andApp, andVer, andDev := resolveAuthorizationBranding(2040, "android", "unknownAndroid SDK built for x86_64", "4.5.0")
-	if andAPI != 21724 || andApp != "发电报 Android" || andVer != "4.6.20" || andDev != "Android 设备" {
+	if andAPI != 21724 || andApp != "发电报 Android" || andVer != "4.6.21" || andDev != "Android 设备" {
 		t.Fatalf("unexpected Android branding: api=%d app=%q ver=%q dev=%q", andAPI, andApp, andVer, andDev)
 	}
 	// Find primaryHash from sSecond's view
@@ -280,9 +280,9 @@ func TestRound11V462PtsPaginationBrandingLangpackAndEmojiGroups(t *testing.T) {
 		}
 	}
 
-	// 4. Pixel-Verified Langpack: Version == 11 across ALL platforms & 0 leftover brand strings
-	if fdbLangPackVersion != 11 {
-		t.Fatalf("expected fdbLangPackVersion == 11, got %d", fdbLangPackVersion)
+	// 4. Pixel-Verified Langpack: Version == 12 across ALL platforms & 0 leftover brand strings
+	if fdbLangPackVersion != 12 {
+		t.Fatalf("expected fdbLangPackVersion == 12, got %d", fdbLangPackVersion)
 	}
 	for _, plat := range []string{"tdesktop", "android", "ios"} {
 		lp := buildLangPackResponse(plat, "zh-hans")

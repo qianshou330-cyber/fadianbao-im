@@ -612,7 +612,8 @@ const Message = ({
     onMessageUnmount?.(messageId);
   });
 
-  const hasSummary = Boolean(message.summaryLanguageCode);
+  const allowMemberTags = fdbFlags.isAllowed('allow_member_tags');
+  const hasSummary = Boolean(message.summaryLanguageCode) && fdbFlags.isAiComposeEnabled();
 
   const isLocal = isMessageLocal(message);
   const isOwn = isOwnMessage(message);
@@ -1900,7 +1901,7 @@ const Message = ({
       <span className="admin-title" dir="auto">{lang('DiscussChannel')}</span>
     ) : message.postAuthorTitle && isGroup && !asForwarded ? (
       <span className="admin-title" dir="auto">{message.postAuthorTitle}</span>
-    ) : (isSenderChatMember || fromRank) && sender && !asForwarded ? (
+    ) : allowMemberTags && (isSenderChatMember || fromRank) && sender && !asForwarded ? (
       <RankBadge
         chatId={chatId}
         userId={sender.id}

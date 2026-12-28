@@ -38,6 +38,7 @@ type storedBannedRights struct {
 	SendVoices      bool `json:"send_voices,omitempty"`
 	SendDocs        bool `json:"send_docs,omitempty"`
 	SendPlain       bool `json:"send_plain,omitempty"`
+	EditRank        bool `json:"edit_rank,omitempty"`
 	UntilDate       int  `json:"until_date,omitempty"`
 }
 
@@ -63,13 +64,14 @@ func encodeChatBannedRights(br tg.ChatBannedRights) (string, *time.Time) {
 		SendVoices:      br.SendVoices,
 		SendDocs:        br.SendDocs,
 		SendPlain:       br.SendPlain,
+		EditRank:        br.EditRank,
 		UntilDate:       br.UntilDate,
 	}
 	hasAny := s.ViewMessages || s.SendMessages || s.SendMedia || s.SendStickers ||
 		s.SendGifs || s.SendGames || s.SendInline || s.EmbedLinks || s.SendPolls ||
 		s.ChangeInfo || s.InviteUsers || s.PinMessages || s.ManageTopics ||
 		s.SendPhotos || s.SendVideos || s.SendRoundvideos || s.SendAudios ||
-		s.SendVoices || s.SendDocs || s.SendPlain
+		s.SendVoices || s.SendDocs || s.SendPlain || s.EditRank
 	if !hasAny {
 		return "", nil
 	}
@@ -112,7 +114,7 @@ func decodeChatBannedRights(raw string, isMuted bool, until *time.Time) (tg.Chat
 		s.SendGifs || s.SendGames || s.SendInline || s.EmbedLinks || s.SendPolls ||
 		s.ChangeInfo || s.InviteUsers || s.PinMessages || s.ManageTopics ||
 		s.SendPhotos || s.SendVideos || s.SendRoundvideos || s.SendAudios ||
-		s.SendVoices || s.SendDocs || s.SendPlain
+		s.SendVoices || s.SendDocs || s.SendPlain || s.EditRank
 	if !hasAny {
 		return tg.ChatBannedRights{}, false
 	}
@@ -143,6 +145,7 @@ func decodeChatBannedRights(raw string, isMuted bool, until *time.Time) (tg.Chat
 		SendVoices:      s.SendVoices,
 		SendDocs:        s.SendDocs,
 		SendPlain:       s.SendPlain,
+		EditRank:        s.EditRank,
 		UntilDate:       untilDate,
 	}, true
 }
@@ -166,8 +169,17 @@ func (g *Gateway) isGroupManager(ctx context.Context, grp *models.Group, me *mod
 	if grp == nil || me == nil {
 		return false
 	}
-	if grp.OwnerUID == me.UID || models.IsAdminRole(me.Role) {
+	if models.IsAdminRole(me.Role) {
 		return true
+	}
+	if g.store != nil && g.store.IsGroupBanned(ctx, grp.GroupID, me.UID) {
+		return false
+	}
+	if grp.OwnerUID == me.UID {
+		return true
+	}
+	if g.store == nil {
+		return false
 	}
 	return g.store.IsGroupAdminOrOwner(ctx, grp.GroupID, me.UID)
 }
@@ -179,7 +191,13 @@ func (g *Gateway) hasGroupAdminRight(ctx context.Context, grp *models.Group, me 
 	if grp == nil || me == nil {
 		return false
 	}
-	if grp.OwnerUID == me.UID || models.IsAdminRole(me.Role) {
+	if models.IsAdminRole(me.Role) {
+		return true
+	}
+	if g.store != nil && g.store.IsGroupBanned(ctx, grp.GroupID, me.UID) {
+		return false
+	}
+	if grp.OwnerUID == me.UID {
 		return true
 	}
 	if g.store == nil {
@@ -265,50 +283,57 @@ func (g *Gateway) mapGroupInvite(ctx context.Context, inv *models.GroupInvite) *
 func adminRightsFromMap(rights map[string]bool, isCreator bool, allowGroupCall bool) tg.ChatAdminRights {
 	if isCreator {
 		return tg.ChatAdminRights{
-			ChangeInfo:     true,
-			PostMessages:   true,
-			EditMessages:   true,
-			DeleteMessages: true,
-			BanUsers:       true,
-			InviteUsers:    true,
-			PinMessages:    true,
-			AddAdmins:      true,
-			ManageCall:     allowGroupCall,
-			Other:          true,
-			ManageTopics:   true,
+			ChangeInfo:            true,
+			PostMessages:          true,
+			EditMessages:          true,
+			DeleteMessages:        true,
+			BanUsers:              true,
+			InviteUsers:           true,
+			PinMessages:           true,
+			AddAdmins:             true,
+			ManageCall:            allowGroupCall,
+			Other:                 true,
+			ManageTopics:          true,
+			ManageRanks:           true,
+			ManageWelcomeMessages: true,
 		}
 	}
 	if len(rights) == 0 {
 		return tg.ChatAdminRights{
-			ChangeInfo:     true,
-			PostMessages:   true,
-			EditMessages:   true,
-			DeleteMessages: true,
-			BanUsers:       true,
-			InviteUsers:    true,
-			PinMessages:    true,
-			ManageCall:     allowGroupCall,
+			ChangeInfo:            true,
+			PostMessages:          true,
+			EditMessages:          true,
+			DeleteMessages:        true,
+			BanUsers:              true,
+			InviteUsers:           true,
+			PinMessages:           true,
+			ManageCall:            allowGroupCall,
+			ManageRanks:           true,
+			ManageWelcomeMessages: true,
 		}
 	}
 	return tg.ChatAdminRights{
-		ChangeInfo:     rights["change_info"],
-		PostMessages:   rights["post_messages"],
-		EditMessages:   rights["edit_messages"],
-		DeleteMessages: rights["delete_messages"],
-		BanUsers:       rights["ban_users"],
-		InviteUsers:    rights["invite_users"],
-		PinMessages:    rights["pin_messages"],
-		AddAdmins:      rights["add_admins"],
-		Anonymous:      rights["anonymous"],
-		ManageCall:     allowGroupCall && rights["manage_call"],
-		Other:          rights["other"],
-		ManageTopics:   rights["manage_topics"],
+		ChangeInfo:            rights["change_info"],
+		PostMessages:          rights["post_messages"],
+		EditMessages:          rights["edit_messages"],
+		DeleteMessages:        rights["delete_messages"],
+		BanUsers:              rights["ban_users"],
+		InviteUsers:           rights["invite_users"],
+		PinMessages:           rights["pin_messages"],
+		AddAdmins:             rights["add_admins"],
+		Anonymous:             rights["anonymous"],
+		ManageCall:            allowGroupCall && rights["manage_call"],
+		Other:                 rights["other"],
+		ManageTopics:          rights["manage_topics"],
+		ManageRanks:           rights["manage_ranks"] || rights["change_info"],
+		ManageWelcomeMessages: rights["manage_welcome_messages"] || rights["change_info"],
 	}
 }
 
 func (g *Gateway) mapChannelParticipant(ctx context.Context, grp *models.Group, memberUID string, me *models.User, tu *tg.User) tg.ChannelParticipantClass {
 	info, _ := g.store.GetGroupMemberInfo(ctx, grp.GroupID, memberUID)
 	allowGroupCall := g.isFeatureAllowed(ctx, me, "allow_group_call")
+	allowMemberTags := g.isFeatureAllowed(ctx, me, "allow_member_tags")
 	joinDate := int(grp.CreatedAt.Unix())
 	if info != nil && !info.JoinedAt.IsZero() {
 		joinDate = int(info.JoinedAt.Unix())
@@ -318,7 +343,7 @@ func (g *Gateway) mapChannelParticipant(ctx context.Context, grp *models.Group, 
 			UserID:      tu.ID,
 			AdminRights: adminRightsFromMap(nil, true, allowGroupCall),
 		}
-		if info != nil && strings.TrimSpace(info.CustomTitle) != "" {
+		if allowMemberTags && info != nil && strings.TrimSpace(info.CustomTitle) != "" {
 			creator.SetRank(strings.TrimSpace(info.CustomTitle))
 		}
 		return creator
@@ -343,7 +368,7 @@ func (g *Gateway) mapChannelParticipant(ctx context.Context, grp *models.Group, 
 			Date:        joinDate,
 			AdminRights: adminRightsFromMap(rightsMap, false, allowGroupCall),
 		}
-		if customTitle != "" {
+		if allowMemberTags && customTitle != "" {
 			adm.SetRank(customTitle)
 		}
 		return adm
@@ -357,14 +382,14 @@ func (g *Gateway) mapChannelParticipant(ctx context.Context, grp *models.Group, 
 				Date:         joinDate,
 				BannedRights: br,
 			}
-			if strings.TrimSpace(info.CustomTitle) != "" {
+			if allowMemberTags && strings.TrimSpace(info.CustomTitle) != "" {
 				banned.SetRank(strings.TrimSpace(info.CustomTitle))
 			}
 			return banned
 		}
 	}
 	p := &tg.ChannelParticipant{UserID: tu.ID, Date: joinDate}
-	if info != nil && strings.TrimSpace(info.CustomTitle) != "" {
+	if allowMemberTags && info != nil && strings.TrimSpace(info.CustomTitle) != "" {
 		p.SetRank(strings.TrimSpace(info.CustomTitle))
 	}
 	return p
@@ -422,6 +447,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			if g.hub != nil {
 				g.hub.JoinGroupOnline(me.UID, gid)
 			}
+			g.deliverWelcomeMessagesOnJoin(r.ctx, gid, me.UID)
 			if refreshed, err := g.store.GetGroup(r.ctx, gid); err == nil && refreshed != nil {
 				grp = refreshed
 			}
@@ -1059,7 +1085,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		ar := req.AdminRights
 		hasAny := ar.ChangeInfo || ar.PostMessages || ar.EditMessages || ar.DeleteMessages ||
 			ar.BanUsers || ar.InviteUsers || ar.PinMessages || ar.AddAdmins || ar.ManageCall ||
-			ar.Anonymous || ar.Other || ar.ManageTopics
+			ar.Anonymous || ar.Other || ar.ManageTopics || ar.ManageRanks || ar.ManageWelcomeMessages
 		role := "member"
 		if targetUID == grp.OwnerUID {
 			role = "owner"
@@ -1067,18 +1093,20 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			role = "admin"
 		}
 		rights := map[string]bool{
-			"change_info":     ar.ChangeInfo,
-			"post_messages":   ar.PostMessages,
-			"edit_messages":   ar.EditMessages,
-			"delete_messages": ar.DeleteMessages,
-			"ban_users":       ar.BanUsers,
-			"invite_users":    ar.InviteUsers,
-			"pin_messages":    ar.PinMessages,
-			"add_admins":      ar.AddAdmins,
-			"anonymous":       ar.Anonymous,
-			"manage_call":     ar.ManageCall,
-			"other":           ar.Other,
-			"manage_topics":   ar.ManageTopics,
+			"change_info":             ar.ChangeInfo,
+			"post_messages":           ar.PostMessages,
+			"edit_messages":           ar.EditMessages,
+			"delete_messages":         ar.DeleteMessages,
+			"ban_users":               ar.BanUsers,
+			"invite_users":            ar.InviteUsers,
+			"pin_messages":            ar.PinMessages,
+			"add_admins":              ar.AddAdmins,
+			"anonymous":               ar.Anonymous,
+			"manage_call":             ar.ManageCall,
+			"other":                   ar.Other,
+			"manage_topics":           ar.ManageTopics,
+			"manage_ranks":            ar.ManageRanks,
+			"manage_welcome_messages": ar.ManageWelcomeMessages,
 		}
 		if !isTopAuth {
 			if targetInfo, _ := g.store.GetGroupMemberInfo(r.ctx, gid, targetUID); targetInfo != nil && targetInfo.Role == "admin" && targetInfo.PromotedBy != me.UID {
@@ -1195,6 +1223,11 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		memberUIDsBefore := g.groupMemberUIDs(r.ctx, gid, fallbackMembers)
 		newOwnerUID, dissolved, _ := g.store.LeaveGroupWithSuccession(r.ctx, gid, me.UID)
+		if !dissolved && newOwnerUID != "" && grpBefore != nil && grpBefore.OwnerUID == me.UID {
+			nowPending := time.Now().UTC()
+			_ = g.store.SetGroupPendingCreator(r.ctx, gid, newOwnerUID, &nowPending)
+			g.emitMTProtoCreatorServiceMessage(r.ctx, r.session.key(), gid, me.UID, newOwnerUID, "new_creator_pending")
+		}
 		g.invalidateMediaACLForUser(me.UID)
 		if g.hub != nil {
 			wsTargets := memberUIDsBefore
@@ -1644,6 +1677,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			if g.hub != nil {
 				g.hub.JoinGroupOnline(me.UID, inv.GroupID)
 			}
+			g.deliverWelcomeMessagesOnJoin(r.ctx, inv.GroupID, me.UID)
 			if refreshed, err := g.store.GetGroup(r.ctx, inv.GroupID); err == nil && refreshed != nil {
 				grp = refreshed
 			}
@@ -2218,9 +2252,12 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := g.store.ReviewGroupJoinRequest(r.ctx, grp.GroupID, targetUID, me.UID, req.Approved); err != nil {
 			return nil, true, tgerr.New(400, "HIDE_REQUESTER_MISSING")
 		}
-		if req.Approved && g.hub != nil {
-			g.hub.JoinGroupOnline(targetUID, grp.GroupID)
-			_ = g.hub.AddSubscribers(r.ctx, grp.GroupID, models.ChannelTypeGroup, []string{targetUID})
+		if req.Approved {
+			if g.hub != nil {
+				g.hub.JoinGroupOnline(targetUID, grp.GroupID)
+				_ = g.hub.AddSubscribers(r.ctx, grp.GroupID, models.ChannelTypeGroup, []string{targetUID})
+			}
+			g.deliverWelcomeMessagesOnJoin(r.ctx, grp.GroupID, targetUID)
 		}
 		updatedGrp, _ := g.store.GetGroup(r.ctx, grp.GroupID)
 		if updatedGrp == nil {
@@ -2259,13 +2296,20 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		pending, _ := g.store.ListGroupJoinRequests(r.ctx, grp.GroupID, "pending", 200)
 		_, _ = g.store.ReviewAllGroupJoinRequests(r.ctx, grp.GroupID, me.UID, req.Approved)
-		if req.Approved && g.hub != nil && len(pending) > 0 {
+		if req.Approved && len(pending) > 0 {
 			uids := make([]string, 0, len(pending))
 			for _, pr := range pending {
-				g.hub.JoinGroupOnline(pr.UserUID, grp.GroupID)
+				if g.hub != nil {
+					g.hub.JoinGroupOnline(pr.UserUID, grp.GroupID)
+				}
 				uids = append(uids, pr.UserUID)
 			}
-			_ = g.hub.AddSubscribers(r.ctx, grp.GroupID, models.ChannelTypeGroup, uids)
+			if g.hub != nil {
+				_ = g.hub.AddSubscribers(r.ctx, grp.GroupID, models.ChannelTypeGroup, uids)
+			}
+			for _, uid := range uids {
+				g.deliverWelcomeMessagesOnJoin(r.ctx, grp.GroupID, uid)
+			}
 		}
 		updatedGrp, _ := g.store.GetGroup(r.ctx, grp.GroupID)
 		if updatedGrp == nil {

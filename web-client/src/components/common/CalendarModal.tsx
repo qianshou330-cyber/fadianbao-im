@@ -1,17 +1,17 @@
 import {
   memo, useCallback, useEffect, useMemo, useRef, useState,
 } from '../../lib/teact/teact';
-import { getActions, withGlobal } from '../../global';
+import { withGlobal } from '../../global';
 
 import type { LangFn } from '../../util/localization';
 import type { RepeatedMessageMode } from '../../util/scheduledMessages';
 
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { MAX_INT_32 } from '../../config';
-import { selectIsCurrentUserPremium } from '../../global/selectors';
 import buildClassName from '../../util/buildClassName';
 import { getDayStart } from '../../util/dates/dateMath';
 import { formatDateTime, formatWeekday, isSameLocalDay, secondsToDate } from '../../util/localization/dateFormat';
-import { ALL_REPEAT_MODES, getScheduleRepeatModeText, TEST_SERVER_ONLY_MODES } from '../../util/scheduledMessages';
+import { getScheduleRepeatModeText } from '../../util/scheduledMessages';
 import { getServerTime } from '../../util/serverTime';
 
 import useContextMenuHandlers from '../../hooks/useContextMenuHandlers';
@@ -53,10 +53,17 @@ export type OwnProps = {
 
 type StateProps = {
   isTestServer?: boolean;
-  isCurrentUserPremium?: boolean;
 };
 
 const WEEKDAYS = [1, 2, 3, 4, 5, 6, 0];
+const PRIVATE_SERVER_REPEAT_MODES: RepeatedMessageMode[] = [
+  'never',
+  'daily',
+  'weekly',
+  'biweekly',
+  'monthly',
+  'yearly',
+];
 
 const CalendarModal = ({
   selectedAt,
@@ -71,20 +78,18 @@ const CalendarModal = ({
   submitButtonLabel,
   secondButtonLabel,
   description,
-  isTestServer,
-  isCurrentUserPremium,
   onClose,
   onCloseAnimationEnd,
   onSubmit,
   onDateChange,
   onSecondButtonClick,
 }: OwnProps & StateProps) => {
-  const { showNotification } = getActions();
-
   const menuRef = useRef<HTMLDivElement>();
   const dialogRef = useRef<HTMLDivElement>();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowRepeatScheduled = fdbFlags.isAllowed('allow_repeat_scheduled');
   // eslint-disable-next-line @eslint-react/purity
   const now = new Date();
 
@@ -135,14 +140,14 @@ const CalendarModal = ({
     || (isPastMode && selectedDate.getTime() > maxDate.getTime());
 
   useEffect(() => {
-    if (!isOpen) {
+    if (!isOpen || !allowRepeatScheduled) {
       setRepeatedMessageMode('never');
     }
-  }, [isOpen]);
+  }, [isOpen, allowRepeatScheduled]);
 
   useEffect(() => {
-    setRepeatedMessageMode(initialRepeatMode || 'never');
-  }, [initialRepeatMode]);
+    setRepeatedMessageMode(allowRepeatScheduled ? (initialRepeatMode || 'never') : 'never');
+  }, [initialRepeatMode, allowRepeatScheduled]);
 
   useEffect(() => {
     if (!prevIsOpen && isOpen) {
@@ -196,15 +201,7 @@ const CalendarModal = ({
   }, [lang, selectedDate, submitButtonLabel]);
 
   const handleRepeatModeClick = useLastCallback((e: React.MouseEvent<HTMLButtonElement>) => {
-    if (!isCurrentUserPremium) {
-      showNotification({
-        message: lang('MessageScheduledRepeatPremium'),
-        action: {
-          action: 'openPremiumModal',
-          payload: {},
-        },
-        actionText: lang('PremiumMore'),
-      });
+    if (!allowRepeatScheduled) {
       return;
     }
     handleContextMenu(e);
@@ -253,7 +250,9 @@ const CalendarModal = ({
   }
 
   const handleSubmit = useCallback(() => {
-    const repeatMode = withRepeatMode && repeatedMessageMode !== 'never' ? repeatedMessageMode : undefined;
+    const repeatMode = withRepeatMode && allowRepeatScheduled && repeatedMessageMode !== 'never'
+      ? repeatedMessageMode
+      : undefined;
     if (isFutureMode && selectedDate < minDate) {
       onSubmit(minDate, repeatMode);
     } else if (isPastMode && selectedDate > maxDate) {
@@ -261,7 +260,10 @@ const CalendarModal = ({
     } else {
       onSubmit(selectedDate, repeatMode);
     }
-  }, [isFutureMode, isPastMode, minDate, maxDate, onSubmit, selectedDate, withRepeatMode, repeatedMessageMode]);
+  }, [
+    allowRepeatScheduled, isFutureMode, isPastMode, minDate, maxDate,
+    onSubmit, selectedDate, withRepeatMode, repeatedMessageMode,
+  ]);
 
   const handleChangeHours = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value.replace(/[^\d]+/g, '');
@@ -311,9 +313,7 @@ const CalendarModal = ({
     );
   }, [lang]);
 
-  const availableRepeatModes = useMemo(() => {
-    return ALL_REPEAT_MODES.filter((mode) => isTestServer || !TEST_SERVER_ONLY_MODES.has(mode));
-  }, [isTestServer]);
+  const availableRepeatModes = PRIVATE_SERVER_REPEAT_MODES;
 
   function renderTimePicker() {
     return (
@@ -349,8 +349,8 @@ const CalendarModal = ({
           onClick={handleRepeatModeClick}
           noForcedUpperCase
           isText
-          iconName={isCurrentUserPremium ? 'down' : 'lock-filled'}
-          iconClassName={isCurrentUserPremium ? dropDownIconClass : undefined}
+          iconName="down"
+          iconClassName={dropDownIconClass}
           iconAlignment="end"
         >
           {lang('ScheduleRepeat', { value: getScheduleRepeatModeText(repeatedMessageMode, lang) })}
@@ -470,7 +470,7 @@ const CalendarModal = ({
       </div>
 
       {withTimePicker && renderTimePicker()}
-      {withRepeatMode && isOpen && renderRepeatMode()}
+      {withRepeatMode && allowRepeatScheduled && isOpen && renderRepeatMode()}
 
       <div className="footer">
         {description && (
@@ -564,11 +564,8 @@ function formatSubmitLabel(lang: LangFn, date: Date) {
 
 export default memo(withGlobal<OwnProps>(
   (global): Complete<StateProps> => {
-    const isCurrentUserPremium = selectIsCurrentUserPremium(global);
-
     return {
       isTestServer: global.config?.isTestServer,
-      isCurrentUserPremium,
     };
   },
 )(CalendarModal));

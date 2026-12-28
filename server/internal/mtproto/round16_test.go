@@ -447,6 +447,7 @@ func TestRound16PinOnesideForwardAPNsAndQuizLock(t *testing.T) {
 	// 3. Quiz revote lock (REVOTE_NOT_ALLOWED) & expired CloseDate lock (MESSAGE_POLL_CLOSED).
 	quizPoll := &models.Poll{
 		PollID:        "poll_r16_quiz",
+		MessageID:     "msg_r16_quiz",
 		ChannelID:     dmKey,
 		ChannelType:   models.ChannelTypePerson,
 		CreatorUID:    u1.UID,
@@ -489,6 +490,7 @@ func TestRound16PinOnesideForwardAPNsAndQuizLock(t *testing.T) {
 	past := time.Now().Add(-time.Minute)
 	closedPoll := &models.Poll{
 		PollID:      "poll_r16_expired",
+		MessageID:   "msg_r16_closed_poll",
 		ChannelID:   dmKey,
 		ChannelType: models.ChannelTypePerson,
 		CreatorUID:  u1.UID,

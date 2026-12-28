@@ -1012,10 +1012,10 @@ func (s *PostgresStore) ListPinnedToTopStoryIDs(ctx context.Context, uid string)
 func (s *PostgresStore) GetScheduledMessage(ctx context.Context, id string) (*models.ScheduledMessage, error) {
 	var sm models.ScheduledMessage
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, owner_uid, channel_id, channel_type, payload_json, send_at, status, error_message, created_at, sent_at
+		SELECT id, owner_uid, channel_id, channel_type, payload_json, send_at, COALESCE(repeat_period_sec, 0), COALESCE(silent, FALSE), status, error_message, created_at, sent_at
 		FROM scheduled_messages
 		WHERE id = $1
-	`, id).Scan(&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt)
+	`, id).Scan(&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.RepeatPeriodSec, &sm.Silent, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1037,9 +1037,9 @@ func (s *PostgresStore) UpdateScheduledMessage(ctx context.Context, id, senderUI
 		SET payload_json = CASE WHEN $3 <> '' THEN $3 ELSE payload_json END,
 		    send_at = COALESCE($4, send_at)
 		WHERE id = $1 AND owner_uid = $2 AND status = 'pending'
-		RETURNING id, owner_uid, channel_id, channel_type, payload_json, send_at, status, error_message, created_at, sent_at
+		RETURNING id, owner_uid, channel_id, channel_type, payload_json, send_at, COALESCE(repeat_period_sec, 0), COALESCE(silent, FALSE), status, error_message, created_at, sent_at
 	`, id, senderUID, newPayloadJSON, sendAtArg).Scan(
-		&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt,
+		&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.RepeatPeriodSec, &sm.Silent, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound

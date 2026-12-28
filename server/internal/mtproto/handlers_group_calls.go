@@ -331,7 +331,23 @@ func hydratePeerMetaFromStore(gc *models.GroupCall, p models.GroupCallParticipan
 	}
 }
 
-func (g *Gateway) syncGroupCallMetaFromStoreLocked(meta *mtGroupCallMeta, gc *models.GroupCall) map[string]int {
+// loadGroupCallMessagesEnabled loads per-call comment state strictly outside groupCallsMu.
+// Returns (enabled, hasExplicitOverride). Defaults to settings.Features.AllowGroupCallComments when no KV override exists.
+func (g *Gateway) loadGroupCallMessagesEnabled(ctx context.Context, callID string) (bool, bool) {
+	if g == nil || g.store == nil || callID == "" {
+		return false, false
+	}
+	if val, err := g.store.GetSystemKV(ctx, "group_call_msgs_enabled:"+callID); err == nil && strings.TrimSpace(val) != "" {
+		v := strings.TrimSpace(val)
+		return v == "true" || v == "1", true
+	}
+	if settings, err := g.store.GetSettings(ctx); err == nil {
+		return settings.Features.AllowGroupCallComments, false
+	}
+	return false, false
+}
+
+func (g *Gateway) syncGroupCallMetaFromStoreLocked(meta *mtGroupCallMeta, gc *models.GroupCall, msgsEnabled bool, hasExplicit bool) map[string]int {
 	if meta == nil || gc == nil {
 		return nil
 	}
@@ -339,7 +355,9 @@ func (g *Gateway) syncGroupCallMetaFromStoreLocked(meta *mtGroupCallMeta, gc *mo
 		meta.Title = gc.Title
 	}
 	meta.JoinMuted = gc.JoinMuted
-	meta.MessagesEnabled = false
+	if hasExplicit {
+		meta.MessagesEnabled = msgsEnabled
+	}
 	if gc.Version > meta.Version {
 		meta.Version = gc.Version
 	}
@@ -376,7 +394,7 @@ func (g *Gateway) syncGroupCallMetaFromStoreLocked(meta *mtGroupCallMeta, gc *mo
 	return leftPeers
 }
 
-func (g *Gateway) ensureAndSyncGroupCallMetaLocked(gc *models.GroupCall) (*mtGroupCallMeta, map[string]int) {
+func (g *Gateway) ensureAndSyncGroupCallMetaLocked(gc *models.GroupCall, msgsEnabled bool, hasExplicit bool) (*mtGroupCallMeta, map[string]int) {
 	if g.groupCallByID == nil {
 		g.groupCallByID = make(map[int64]*mtGroupCallMeta)
 	}
@@ -384,7 +402,7 @@ func (g *Gateway) ensureAndSyncGroupCallMetaLocked(gc *models.GroupCall) (*mtGro
 		g.groupCallByCallID = make(map[string]*mtGroupCallMeta)
 	}
 	if existing, ok := g.groupCallByCallID[gc.CallID]; ok && existing != nil {
-		leftPeers := g.syncGroupCallMetaFromStoreLocked(existing, gc)
+		leftPeers := g.syncGroupCallMetaFromStoreLocked(existing, gc, msgsEnabled, hasExplicit)
 		g.groupCallByID[existing.IntID] = existing
 		return existing, leftPeers
 	}
@@ -403,7 +421,7 @@ func (g *Gateway) ensureAndSyncGroupCallMetaLocked(gc *models.GroupCall) (*mtGro
 		GroupID:         gc.GroupID,
 		Title:           gc.Title,
 		JoinMuted:       gc.JoinMuted,
-		MessagesEnabled: false,
+		MessagesEnabled: msgsEnabled,
 		Version:         ver,
 		CreatedAt:       int(gc.CreatedAt.Unix()),
 		Peers:           make(map[string]*mtGroupCallPeerMeta, len(gc.Participants)),
@@ -419,8 +437,8 @@ func (g *Gateway) ensureAndSyncGroupCallMetaLocked(gc *models.GroupCall) (*mtGro
 	return m, nil
 }
 
-func (g *Gateway) ensureGroupCallMetaLocked(gc *models.GroupCall) *mtGroupCallMeta {
-	m, _ := g.ensureAndSyncGroupCallMetaLocked(gc)
+func (g *Gateway) ensureGroupCallMetaLocked(gc *models.GroupCall, msgsEnabled bool, hasExplicit bool) *mtGroupCallMeta {
+	m, _ := g.ensureAndSyncGroupCallMetaLocked(gc, msgsEnabled, hasExplicit)
 	return m
 }
 
@@ -500,8 +518,9 @@ func (g *Gateway) lookupGroupCallMeta(ctx context.Context, input tg.InputGroupCa
 		if in.AccessHash != 0 && in.AccessHash != expectedAH {
 			return nil, nil, tgerr.New(400, "GROUPCALL_INVALID")
 		}
+		msgsEnabled, hasOverride := g.loadGroupCallMessagesEnabled(ctx, gc.CallID)
 		g.groupCallsMu.Lock()
-		meta = g.ensureGroupCallMetaLocked(gc)
+		meta = g.ensureGroupCallMetaLocked(gc, msgsEnabled, hasOverride)
 		g.groupCallsMu.Unlock()
 		return meta, gc, nil
 	}
@@ -512,8 +531,9 @@ func (g *Gateway) lookupGroupCallMeta(ctx context.Context, input tg.InputGroupCa
 	if err != nil || gc == nil || !gc.IsActive {
 		return nil, nil, tgerr.New(400, "GROUPCALL_INVALID")
 	}
+	msgsEnabled, hasOverride := g.loadGroupCallMessagesEnabled(ctx, gc.CallID)
 	g.groupCallsMu.Lock()
-	g.syncGroupCallMetaFromStoreLocked(meta, gc)
+	g.syncGroupCallMetaFromStoreLocked(meta, gc, msgsEnabled, hasOverride)
 	g.groupCallsMu.Unlock()
 	return meta, gc, nil
 }
@@ -523,8 +543,9 @@ func (g *Gateway) buildActiveChannelInputGroupCall(ctx context.Context, groupID 
 	if err != nil || gc == nil || !gc.IsActive {
 		return nil
 	}
+	msgsEnabled, hasOverride := g.loadGroupCallMessagesEnabled(ctx, gc.CallID)
 	g.groupCallsMu.Lock()
-	meta := g.ensureGroupCallMetaLocked(gc)
+	meta := g.ensureGroupCallMetaLocked(gc, msgsEnabled, hasOverride)
 	id, ah := meta.IntID, meta.AccessHash
 	g.groupCallsMu.Unlock()
 	if gc.IntID == 0 {
@@ -554,6 +575,7 @@ func (g *Gateway) buildTGGroupCallObject(ctx context.Context, meta *mtGroupCallM
 		title = gc.Title
 	}
 	joinMuted := meta.JoinMuted
+	messagesEnabled := meta.MessagesEnabled
 	version := meta.Version
 	if gc.Version > version {
 		version = gc.Version
@@ -579,6 +601,7 @@ func (g *Gateway) buildTGGroupCallObject(ctx context.Context, meta *mtGroupCallM
 	}
 
 	isMgr := viewer != nil && grp != nil && g.isGroupManager(ctx, grp, viewer)
+	allowComments := g.isFeatureAllowed(ctx, viewer, "allow_group_call") && g.isFeatureAllowed(ctx, viewer, "allow_group_call_comments")
 	canStartVideo := allowVideo || allowScreen
 	partCount := len(gc.Participants)
 	if partCount < gc.ParticipantCount {
@@ -589,8 +612,8 @@ func (g *Gateway) buildTGGroupCallObject(ctx context.Context, meta *mtGroupCallM
 		CanChangeJoinMuted:       isMgr,
 		CanStartVideo:            canStartVideo,
 		Creator:                  viewer != nil && gc.CreatorUID == viewer.UID,
-		MessagesEnabled:          false,
-		CanChangeMessagesEnabled: false,
+		MessagesEnabled:          allowComments && messagesEnabled,
+		CanChangeMessagesEnabled: allowComments && isMgr,
 		ID:                       intID,
 		AccessHash:               ah,
 		ParticipantsCount:        partCount,
@@ -1073,10 +1096,10 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 		if err != nil {
 			return nil, true, tgerr.New(500, "GROUPCALL_CREATE_FAILED")
 		}
+		msgsEnabled, hasOverride := g.loadGroupCallMessagesEnabled(r.ctx, gc.CallID)
 		g.groupCallsMu.Lock()
-		meta := g.ensureGroupCallMetaLocked(gc)
+		meta := g.ensureGroupCallMetaLocked(gc, msgsEnabled, hasOverride)
 		meta.Title = title
-		meta.MessagesEnabled = false
 		meta.Version++
 		g.groupCallsMu.Unlock()
 
@@ -1792,14 +1815,30 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 				return nil, true, tgerr.New(400, "GROUPCALL_INVALID")
 			}
 		}
+		allowComments := g.isFeatureAllowed(r.ctx, me, "allow_group_call_comments")
+		var persistedMsgsEnabled *bool
 		g.groupCallsMu.Lock()
 		if req.Flags.Has(0) {
 			meta.JoinMuted = req.JoinMuted
 		}
-		// P0-SFU-5: In-call message overlay is not implemented; always keep MessagesEnabled=false.
-		meta.MessagesEnabled = false
+		if req.Flags.Has(2) {
+			if allowComments {
+				meta.MessagesEnabled = req.MessagesEnabled
+				v := req.MessagesEnabled
+				persistedMsgsEnabled = &v
+			} else {
+				meta.MessagesEnabled = false
+				v := false
+				persistedMsgsEnabled = &v
+			}
+		} else if !allowComments {
+			meta.MessagesEnabled = false
+		}
 		meta.Version++
 		g.groupCallsMu.Unlock()
+		if persistedMsgsEnabled != nil && g.store != nil {
+			_ = g.store.SetSystemKV(r.ctx, "group_call_msgs_enabled:"+gc.CallID, strconv.FormatBool(*persistedMsgsEnabled))
+		}
 		if refreshed, rErr := g.store.GetGroupCall(r.ctx, gc.CallID); rErr == nil && refreshed != nil {
 			gc = refreshed
 		}

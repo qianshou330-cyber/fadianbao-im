@@ -221,6 +221,13 @@ export interface FeatureFlags {
   allow_custom_proxy: boolean;
   allow_cloud_drafts: boolean;
   allow_channel_comments: boolean;
+  // v4.6.21 (Round 29: +6 -> 70 boolean + 2 policies = 72 keys)
+  allow_welcome_messages: boolean;
+  allow_member_tags: boolean;
+  allow_poll_extensions: boolean;
+  allow_repeat_scheduled: boolean;
+  allow_group_call_comments: boolean;
+  allow_ai_tools: boolean;
 }
 
 export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
@@ -290,6 +297,12 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_custom_proxy: false,
   allow_cloud_drafts: true,
   allow_channel_comments: true,
+  allow_welcome_messages: true,
+  allow_member_tags: true,
+  allow_poll_extensions: true,
+  allow_repeat_scheduled: true,
+  allow_group_call_comments: true,
+  allow_ai_tools: false,
 };
 
 export interface SystemSettings {
@@ -306,6 +319,14 @@ export interface SystemSettings {
   translate_api_key?: string;
   translate_api_key_configured?: boolean;
   translate_model?: string;
+  ai_api_url?: string;
+  ai_api_key?: string;
+  ai_api_key_configured?: boolean;
+  ai_api_key_clear?: boolean;
+  ai_model?: string;
+  ai_fallback_to_translate?: boolean;
+  ai_daily_limit?: number;
+  ai_rpm_limit?: number;
   group_message_retention_days?: number;
   private_message_retention_days?: number;
   story_daily_limit?: number;
@@ -682,6 +703,25 @@ export interface TranslateTestResponse {
   latency_ms?: number;
   fallback?: boolean;
   fallback_used?: boolean;
+  detail?: string;
+  warning?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface AITestResponse {
+  ok?: boolean;
+  provider?: string;
+  engine?: string;
+  model?: string;
+  url?: string;
+  reply?: string;
+  output?: string;
+  text?: string;
+  latency_ms?: number;
+  fallback?: boolean;
+  fallback_used?: boolean;
+  fallback_to_translate?: boolean;
   detail?: string;
   warning?: string;
   message?: string;
@@ -1438,6 +1478,15 @@ export class AdminApiClient {
     translate_model?: string;
   }) {
     return this.req<TranslateTestResponse>('POST', '/api/v1/admin/translate/test', payload);
+  }
+
+  testAIEngine(payload: {
+    ai_api_url?: string;
+    ai_api_key?: string;
+    ai_model?: string;
+    ai_fallback_to_translate?: boolean;
+  }) {
+    return this.req<AITestResponse>('POST', '/api/v1/admin/ai/test', payload);
   }
 
   getSmsOverage() {

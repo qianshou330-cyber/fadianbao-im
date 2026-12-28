@@ -18,7 +18,6 @@ import (
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
-	"golang.org/x/crypto/bcrypt"
 )
 
 const helpTestRequestTypeID uint32 = 0xc0e202f7
@@ -970,63 +969,13 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.AccountGetPasswordRequestTypeID:
-		var req tg.AccountGetPasswordRequest
-		_ = req.Decode(r.buf)
-		return &tg.AccountPassword{
-			NewAlgo:       &tg.PasswordKdfAlgoUnknown{},
-			NewSecureAlgo: &tg.SecurePasswordKdfAlgoUnknown{},
-		}, true, nil
+		return g.handleAccountGetPassword(r)
+
+	case tg.AccountGetPasswordSettingsRequestTypeID:
+		return g.handleAccountGetPasswordSettings(r)
 
 	case tg.AccountUpdatePasswordSettingsRequestTypeID:
-		me, err := g.requireAuth(r)
-		if err != nil {
-			return nil, true, err
-		}
-		var req tg.AccountUpdatePasswordSettingsRequest
-		if err := req.Decode(r.buf); err != nil {
-			return nil, true, err
-		}
-		// P0-6 / P0-MTP-3: Fail-closed — unconfirmed or missing session MUST NOT change password or kick older devices!
-		if _, _, cErr := g.requireConfirmedSession(r.ctx, r.session, me.UID, "FRESH_CHANGE_AUTHORISATION_FORBIDDEN"); cErr != nil {
-			return nil, true, cErr
-		}
-		if req.NewSettings.Hint != "fdb-change-pw" {
-			return nil, true, tgerr.New(400, "PASSWORD_HASH_INVALID")
-		}
-		oldPw := req.NewSettings.Email
-		if bcrypt.CompareHashAndPassword([]byte(me.PasswordHash), []byte(oldPw)) != nil {
-			return nil, true, tgerr.New(400, "PASSWORD_HASH_INVALID")
-		}
-		newPw := string(req.NewSettings.NewPasswordHash)
-		if len(newPw) < 6 {
-			return nil, true, tgerr.New(400, "PASSWORD_TOO_SHORT")
-		}
-		hashed, err := bcrypt.GenerateFromPassword([]byte(newPw), bcrypt.DefaultCost)
-		if err != nil {
-			return nil, true, tgerr.New(500, "PASSWORD_UPDATE_FAILED")
-		}
-		if err := g.store.UpdateUserPasswordHash(r.ctx, me.UID, string(hashed)); err != nil {
-			return nil, true, tgerr.New(500, "PASSWORD_UPDATE_FAILED")
-		}
-		_, _, _, _, _, _, curDBSid := r.session.getClientMeta()
-		curPermKey := g.permKeyForAuthKey(r.session.AuthKeyID64)
-		if curDBSid == "" && curPermKey != 0 {
-			curDBSid = mtSessionIDForPermKey(curPermKey)
-		}
-		_ = g.store.RevokeOtherSessions(r.ctx, me.UID, curDBSid)
-		g.InvalidateAuthCacheForUser(me.UID)
-		if g.hub != nil {
-			g.hub.KickOtherSessions(me.UID, curDBSid, "password_changed")
-		}
-		g.kickOtherUserSessionsByPermKey(r.ctx, me.UID, curPermKey, r.session)
-		g.sendServiceNotification(
-			r.ctx,
-			me.UID,
-			"登录密码已修改",
-			"您的发电报账号登录密码已成功修改，其他设备的登录会话已自动下线。\n连接方式：安全加密连接\n\n如非本人操作，请立即联系管理员或重新修改密码并下线异常设备。",
-			false,
-		)
-		return &tg.BoolTrue{}, true, nil
+		return g.handleAccountUpdatePasswordSettings(r)
 
 	case tg.AccountGetThemesRequestTypeID:
 		var req tg.AccountGetThemesRequest
@@ -1646,11 +1595,6 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.MessagesGetTranscriptionModelsRequest
 		_ = req.Decode(r.buf)
 		return &tg.TranscriptionModelVector{}, true, nil
-
-	case tg.AicomposeGetTonesRequestTypeID:
-		var req tg.AicomposeGetTonesRequest
-		_ = req.Decode(r.buf)
-		return &tg.AicomposeTonesNotModified{}, true, nil
 
 	case tg.MessagesGetEmojiGroupsRequestTypeID:
 		var req tg.MessagesGetEmojiGroupsRequest
@@ -2378,17 +2322,27 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 	}
 
 	eff := models.EffectiveFeatureFlagsForRole(settings, userRole)
+	aiComposeEnabled := eff.AllowAITools && models.HasEffectiveAIConfig(settings)
 	items := []tg.JSONObjectValue{
 		{Key: "mtproto_engine_rust_disabled", Value: &tg.JSONBool{Value: true}},
 		{Key: "premium_purchase_blocked", Value: &tg.JSONBool{Value: true}},
 		{Key: "stargifts_blocked", Value: &tg.JSONBool{Value: true}},
 		{Key: "stars_purchase_blocked", Value: &tg.JSONBool{Value: true}},
 		{Key: "giveaway_gifts_purchase_available", Value: &tg.JSONBool{Value: false}},
-		{Key: "ai_compose_enabled", Value: &tg.JSONBool{Value: false}},
+		{Key: "ai_compose_enabled", Value: &tg.JSONBool{Value: aiComposeEnabled}},
 		{Key: "passkeys_account_passkeys_max", Value: &tg.JSONNumber{Value: 0}},
 		{Key: "settings_display_passkeys", Value: &tg.JSONBool{Value: false}},
 		{Key: "wallet_enabled", Value: &tg.JSONBool{Value: false}},
 		{Key: "news_feed", Value: &tg.JSONString{Value: "disabled"}},
+		{Key: "poll_answers_max", Value: &tg.JSONNumber{Value: float64(api.MaxPollOptions)}},
+		{Key: "chat_participant_rank_length_max", Value: &tg.JSONNumber{Value: float64(models.MaxMemberRankRunes)}},
+		{Key: "welcome_messages_max", Value: &tg.JSONNumber{Value: float64(models.MaxWelcomeMessagesPerGroup)}},
+		{Key: "ephemeral_welcome_messages_max", Value: &tg.JSONNumber{Value: float64(models.MaxWelcomeMessagesPerGroup)}},
+		{Key: "aicompose_tone_title_length_max", Value: &tg.JSONNumber{Value: float64(models.MaxAIComposeToneTitleRunes)}},
+		{Key: "aicompose_tone_prompt_length_max", Value: &tg.JSONNumber{Value: float64(models.MaxAIComposeTonePromptRunes)}},
+		{Key: "aicompose_tone_examples_num", Value: &tg.JSONNumber{Value: float64(models.AIComposeToneExamplesNum)}},
+		{Key: "aicompose_tone_saved_limit_default", Value: &tg.JSONNumber{Value: float64(models.MaxAIComposeTonesPerUser)}},
+		{Key: "aicompose_tone_saved_limit_premium", Value: &tg.JSONNumber{Value: float64(models.MaxAIComposeTonesPerUser)}},
 		{Key: "dialog_filters_enabled", Value: &tg.JSONBool{Value: flagBool(f.AllowChatFolders)}},
 		{Key: "getfile_experimental_params", Value: &tg.JSONBool{Value: true}},
 		{Key: "keep_alive_service", Value: &tg.JSONBool{Value: true}},
@@ -2551,6 +2505,13 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_allow_custom_proxy", Value: &tg.JSONBool{Value: eff.AllowCustomProxy}},
 		{Key: "fdb_allow_cloud_drafts", Value: &tg.JSONBool{Value: eff.AllowCloudDrafts}},
 		{Key: "fdb_allow_channel_comments", Value: &tg.JSONBool{Value: eff.AllowChannelComments}},
+		// Round 29: 6 new flags (65..70; allow_ai_tools is global non-bypass)
+		{Key: "fdb_allow_welcome_messages", Value: &tg.JSONBool{Value: eff.AllowWelcomeMessages}},
+		{Key: "fdb_allow_member_tags", Value: &tg.JSONBool{Value: eff.AllowMemberTags}},
+		{Key: "fdb_allow_poll_extensions", Value: &tg.JSONBool{Value: eff.AllowPollExtensions}},
+		{Key: "fdb_allow_repeat_scheduled", Value: &tg.JSONBool{Value: eff.AllowRepeatScheduled}},
+		{Key: "fdb_allow_group_call_comments", Value: &tg.JSONBool{Value: eff.AllowGroupCallComments}},
+		{Key: "fdb_allow_ai_tools", Value: &tg.JSONBool{Value: eff.AllowAITools}},
 	}
 	return &tg.HelpAppConfig{
 		Hash:   int(time.Now().Unix()),

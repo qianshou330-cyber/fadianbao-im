@@ -1,6 +1,7 @@
 import type { ApiAiComposeStyle, ApiInputAiComposeTone } from '../../../api/types';
 import type { ActionReturnType, AiEditorResult, GlobalState } from '../../types';
 
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { areAiChatStylesEqual, compareAiTones, getToneCacheKey } from '../../../util/aiComposeTones';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
 import { callApi } from '../../../api/gramjs';
@@ -10,7 +11,6 @@ import { updateAiChatStyle } from '../../reducers';
 import { updateTabState } from '../../reducers/tabs';
 import { selectAiChatStyle, selectChat, selectTabState } from '../../selectors';
 import { selectCurrentLimit } from '../../selectors/limits';
-import { selectIsCurrentUserPremium } from '../../selectors/users';
 
 const aiChatStyleSaveQueue = new Map<string, { style?: ApiAiComposeStyle } | undefined>();
 
@@ -30,25 +30,15 @@ export function showToneLimitNotification<T extends GlobalState>(
   actions: { showNotification: AnyFunction },
   tabId: number,
 ): boolean {
-  const isPremium = selectIsCurrentUserPremium(global);
   const limit = selectCurrentLimit(global, 'aiComposeToneSaved');
 
   const customToneCount = (global.aiComposeTones?.tones || []).filter((t) => 'id' in t).length;
   if (customToneCount < limit) return false;
 
-  if (isPremium) {
-    actions.showNotification({
-      message: { key: 'AiToneLimitReachedPremium', variables: { limit: limit.toString() } },
-      tabId,
-    });
-  } else {
-    actions.showNotification({
-      message: { key: 'AiToneLimitReached' },
-      action: { action: 'openPremiumModal', payload: { tabId } },
-      actionText: { key: 'PremiumMore' },
-      tabId,
-    });
-  }
+  actions.showNotification({
+    message: { key: 'AiToneLimitReachedPremium', variables: { limit: limit.toString() } },
+    tabId,
+  });
 
   return true;
 }
@@ -66,6 +56,7 @@ function buildTranslateCacheKey(
 let nextComposeRequestId = 0;
 
 addActionHandler('composeWithAiMessageEditor', async (global, actions, payload): Promise<void> => {
+  if (!fdbFeatureFlags.isAiComposeEnabled()) return;
   const {
     shouldProofread, isEmojify, translateToLang, tone,
     tabId = getCurrentTabId(),
@@ -148,6 +139,7 @@ addActionHandler('composeWithAiMessageEditor', async (global, actions, payload):
 });
 
 addActionHandler('createAiTone', async (global, actions, payload): Promise<void> => {
+  if (!fdbFeatureFlags.isAiComposeEnabled()) return;
   const {
     title, emojiId, prompt, shouldDisplayAuthor,
     tabId = getCurrentTabId(),
@@ -172,6 +164,7 @@ addActionHandler('createAiTone', async (global, actions, payload): Promise<void>
 });
 
 addActionHandler('deleteAiTone', async (global, actions, payload): Promise<void> => {
+  if (!fdbFeatureFlags.isAiComposeEnabled()) return;
   const { tone, tabId = getCurrentTabId() } = payload;
 
   const result = await callApi('deleteAiTone', { tone });
@@ -185,6 +178,7 @@ addActionHandler('deleteAiTone', async (global, actions, payload): Promise<void>
 });
 
 addActionHandler('updateAiTone', async (global, actions, payload): Promise<void> => {
+  if (!fdbFeatureFlags.isAiComposeEnabled()) return;
   const {
     tone, title, emojiId, prompt, shouldDisplayAuthor,
     tabId = getCurrentTabId(),
@@ -217,6 +211,7 @@ addActionHandler('updateAiTone', async (global, actions, payload): Promise<void>
 });
 
 addActionHandler('openAiTonePreview', async (global, actions, payload): Promise<void> => {
+  if (!fdbFeatureFlags.isAiComposeEnabled()) return;
   const { slug, tabId = getCurrentTabId() } = payload;
 
   const result = await callApi('fetchAiTone', {
@@ -258,6 +253,7 @@ addActionHandler('closeAiTonePreview', (global, actions, payload): ActionReturnT
 });
 
 addActionHandler('saveAiTone', async (global, actions, payload): Promise<void> => {
+  if (!fdbFeatureFlags.isAiComposeEnabled()) return;
   const { tone, unsave, tabId = getCurrentTabId() } = payload;
 
   if (!unsave && showToneLimitNotification(global, actions, tabId)) return;
@@ -308,6 +304,7 @@ addActionHandler('loadAiTonePreviewExample', async (global, actions, payload): P
 });
 
 addActionHandler('loadAiComposeTones', async (global): Promise<void> => {
+  if (!fdbFeatureFlags.isAiComposeEnabled()) return;
   const hash = global.aiComposeTones?.hash;
   const result = await callApi('fetchAiComposeTones', { hash });
   if (!result) return;
@@ -324,6 +321,7 @@ addActionHandler('loadAiComposeTones', async (global): Promise<void> => {
 });
 
 addActionHandler('setAiChatStyle', async (global, actions, payload): Promise<void> => {
+  if (!fdbFeatureFlags.isAiComposeEnabled()) return;
   const { chatId, style } = payload;
 
   const chat = selectChat(global, chatId);
@@ -369,6 +367,7 @@ addActionHandler('setAiChatStyle', async (global, actions, payload): Promise<voi
 });
 
 addActionHandler('rewriteMessageOnSend', async (global, actions, payload): Promise<void> => {
+  if (!fdbFeatureFlags.isAiComposeEnabled()) return;
   const {
     chatId, threadId, messageListType, route, text, isSilent, scheduledAt, scheduleRepeatPeriod, confirmedStars,
     tabId = getCurrentTabId(),
@@ -426,16 +425,6 @@ addActionHandler('rewriteMessageOnSend', async (global, actions, payload): Promi
   if (error === 'toneInvalid' && areAiChatStylesEqual(selectAiChatStyle(global, chatId), style)) {
     actions.setAiChatStyle({ chatId, style: undefined });
     actions.showNotification({ message: { key: 'AiAlwaysUseErrorNoStyle' }, tabId });
-    return;
-  }
-
-  if (error === 'floodPremium' && !selectIsCurrentUserPremium(global)) {
-    actions.showNotification({
-      message: { key: 'AiAlwaysUseErrorLimit' },
-      action: { action: 'openPremiumModal', payload: { initialSection: 'ai_compose', tabId } },
-      actionText: { key: 'PremiumMore' },
-      tabId,
-    });
     return;
   }
 

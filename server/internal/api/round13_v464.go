@@ -27,7 +27,7 @@ const (
 	MaxMediaCaptionRunes  = 1024
 	MaxMessageEntities    = 100
 	MaxAlbumItems         = 10
-	MaxPollOptions        = 10
+	MaxPollOptions        = 12
 	MaxTodoItems          = 30
 	MaxEditHistoryEntries = 20
 	MaxJSONActionBodySize = 64 << 10 // 64 KiB cap for JSON message/edit/action endpoints

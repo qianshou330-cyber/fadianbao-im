@@ -559,6 +559,7 @@ func (m *MemoryStore) ListGroupMembersPaginated(_ context.Context, groupID, quer
 			UID:              uid,
 			Role:             role,
 			CustomTitle:      g.MemberTitles[uid],
+			CustomRank:       g.MemberTitles[uid],
 			IsMuted:          mutedMap[uid],
 			AdminRights:      rights,
 			PromotedBy:       promotedBy,
@@ -667,6 +668,7 @@ func (m *MemoryStore) GetGroupMemberInfo(_ context.Context, groupID, uid string)
 		UID:              uid,
 		Role:             role,
 		CustomTitle:      g.MemberTitles[uid],
+		CustomRank:       g.MemberTitles[uid],
 		IsMuted:          m.groupMutedMembers[groupID][uid],
 		AdminRights:      rights,
 		PromotedBy:       promotedBy,
@@ -720,6 +722,16 @@ func (m *MemoryStore) UpdateGroupDefaultBannedRights(_ context.Context, groupID 
 	}
 	g.IsMutedAll = isMutedAll
 	g.DefaultBannedRightsJSON = defaultBannedRightsJSON
+	allowRank := true
+	if strings.TrimSpace(defaultBannedRightsJSON) != "" {
+		var br map[string]any
+		if json.Unmarshal([]byte(defaultBannedRightsJSON), &br) == nil {
+			if er, ok := br["edit_rank"].(bool); ok && er {
+				allowRank = false
+			}
+		}
+	}
+	g.AllowMemberEditRank = allowRank
 	cp := *g
 	cp.MemberCount = len(g.MemberUIDs)
 	if len(g.MemberUIDs) > 200 {
@@ -1034,7 +1046,7 @@ func (m *MemoryStore) UpdateScheduledMessageTime(_ context.Context, ownerUID, id
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sm, ok := m.scheduled[id]
-	if !ok || sm.OwnerUID != ownerUID {
+	if !ok || sm.OwnerUID != ownerUID || sm.Status != "pending" {
 		return nil, ErrNotFound
 	}
 	sm.SendAt = sendAt
@@ -1449,7 +1461,9 @@ func (s *PostgresStore) ListGroupMembersPaginated(ctx context.Context, groupID, 
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT u.uid, u.username, COALESCE(u.phone, ''), u.nickname, u.avatar_url, u.bio, gm.role, gm.custom_title, gm.is_muted,
+		SELECT u.uid, u.username, COALESCE(u.phone, ''), u.nickname, u.avatar_url, u.bio, gm.role,
+		       COALESCE(NULLIF(gm.custom_rank, ''), gm.custom_title, ''),
+		       gm.is_muted,
 		       COALESCE(gm.admin_rights_json, '{}'), COALESCE(gm.promoted_by, ''), COALESCE(gm.banned_rights_json, ''), gm.banned_until,
 		       u.last_seen_at, gm.joined_at
 		FROM group_members gm
@@ -1473,6 +1487,7 @@ func (s *PostgresStore) ListGroupMembersPaginated(ctx context.Context, groupID, 
 			&item.LastSeenAt, &item.JoinedAt); err != nil {
 			return nil, "", 0, err
 		}
+		item.CustomRank = item.CustomTitle
 		if adminRightsRaw != "" && adminRightsRaw != "{}" {
 			var rights map[string]bool
 			if json.Unmarshal([]byte(adminRightsRaw), &rights) == nil {
@@ -1495,7 +1510,9 @@ func (s *PostgresStore) GetGroupMemberInfo(ctx context.Context, groupID, uid str
 	var item models.GroupMemberInfo
 	var adminRightsRaw string
 	err := s.pool.QueryRow(ctx, `
-		SELECT u.uid, u.username, COALESCE(u.phone, ''), u.nickname, u.avatar_url, u.bio, gm.role, gm.custom_title, gm.is_muted,
+		SELECT u.uid, u.username, COALESCE(u.phone, ''), u.nickname, u.avatar_url, u.bio, gm.role,
+		       COALESCE(NULLIF(gm.custom_rank, ''), gm.custom_title, ''),
+		       gm.is_muted,
 		       COALESCE(gm.admin_rights_json, '{}'), COALESCE(gm.promoted_by, ''), COALESCE(gm.banned_rights_json, ''), gm.banned_until,
 		       u.last_seen_at, gm.joined_at
 		FROM group_members gm
@@ -1510,6 +1527,7 @@ func (s *PostgresStore) GetGroupMemberInfo(ctx context.Context, groupID, uid str
 	if err != nil {
 		return nil, err
 	}
+	item.CustomRank = item.CustomTitle
 	if adminRightsRaw != "" && adminRightsRaw != "{}" {
 		var rights map[string]bool
 		if json.Unmarshal([]byte(adminRightsRaw), &rights) == nil {
@@ -1535,9 +1553,18 @@ func (s *PostgresStore) UpdateGroupMemberBannedRights(ctx context.Context, group
 }
 
 func (s *PostgresStore) UpdateGroupDefaultBannedRights(ctx context.Context, groupID string, isMutedAll bool, defaultBannedRightsJSON string) (*models.Group, error) {
+	allowRank := true
+	if strings.TrimSpace(defaultBannedRightsJSON) != "" {
+		var br map[string]any
+		if json.Unmarshal([]byte(defaultBannedRightsJSON), &br) == nil {
+			if er, ok := br["edit_rank"].(bool); ok && er {
+				allowRank = false
+			}
+		}
+	}
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE groups SET is_muted_all = $2, default_banned_rights_json = $3 WHERE group_id = $1
-	`, groupID, isMutedAll, defaultBannedRightsJSON)
+		UPDATE groups SET is_muted_all = $2, default_banned_rights_json = $3, allow_member_edit_rank = $4 WHERE group_id = $1
+	`, groupID, isMutedAll, defaultBannedRightsJSON, allowRank)
 	if err != nil {
 		return nil, err
 	}
@@ -1552,8 +1579,9 @@ func (s *PostgresStore) UpdateGroupMember(ctx context.Context, groupID, uid stri
 	args := []any{groupID, uid}
 	idx := 3
 	if customTitle != nil {
-		sets = append(sets, fmt.Sprintf("custom_title = $%d", idx))
-		args = append(args, strings.TrimSpace(*customTitle))
+		trimmed := strings.TrimSpace(*customTitle)
+		sets = append(sets, fmt.Sprintf("custom_title = $%d, custom_rank = $%d", idx, idx))
+		args = append(args, trimmed)
 		idx++
 	}
 	if isMuted != nil {
@@ -1874,8 +1902,8 @@ func (s *PostgresStore) UpdateScheduledMessageTime(ctx context.Context, ownerUID
 	err := s.pool.QueryRow(ctx, `
 		UPDATE scheduled_messages SET send_at = $3
 		WHERE id = $1 AND owner_uid = $2 AND status = 'pending'
-		RETURNING id, owner_uid, channel_id, channel_type, payload_json, send_at, status, error_message, created_at, sent_at
-	`, id, ownerUID, sendAt).Scan(&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt)
+		RETURNING id, owner_uid, channel_id, channel_type, payload_json, send_at, COALESCE(repeat_period_sec, 0), COALESCE(silent, FALSE), status, error_message, created_at, sent_at
+	`, id, ownerUID, sendAt).Scan(&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.RepeatPeriodSec, &sm.Silent, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

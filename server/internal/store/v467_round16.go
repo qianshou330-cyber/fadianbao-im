@@ -1033,7 +1033,8 @@ func (s *PostgresStore) ListAllGroupsPaginated(ctx context.Context, limit, offse
 	rows, err := s.pool.Query(ctx, `
 		SELECT group_id, name, kind, description, avatar_url, owner_uid, announcement, invite_slug,
 		       COALESCE(public_username,''), slow_mode_sec, is_muted_all, protect_content,
-		       COALESCE(default_banned_rights_json,''), member_count, created_at
+		       COALESCE(default_banned_rights_json,''), COALESCE(allow_member_edit_rank, TRUE), COALESCE(pending_creator_uid, ''), pending_creator_at,
+		       member_count, created_at
 		FROM groups
 		ORDER BY created_at ASC, group_id ASC
 		LIMIT $1 OFFSET $2
@@ -1047,7 +1048,8 @@ func (s *PostgresStore) ListAllGroupsPaginated(ctx context.Context, limit, offse
 		var g models.Group
 		if err := rows.Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL, &g.OwnerUID,
 			&g.Announcement, &g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.IsMutedAll,
-			&g.ProtectContent, &g.DefaultBannedRightsJSON, &g.MemberCount, &g.CreatedAt); err != nil {
+			&g.ProtectContent, &g.DefaultBannedRightsJSON, &g.AllowMemberEditRank, &g.PendingCreatorUID, &g.PendingCreatorAt,
+			&g.MemberCount, &g.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, g)

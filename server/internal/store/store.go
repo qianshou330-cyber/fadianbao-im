@@ -565,11 +565,56 @@ type Store interface {
 	// v4.6.19 (Round 28): Atomic single scheduled message claim & anonymous download protection check.
 	ClaimScheduledMessageByID(ctx context.Context, ownerUID, schedID string) (*models.ScheduledMessage, error)
 	IsMediaFileProtectedAny(ctx context.Context, fileID string) (bool, error)
+
+	// v4.6.21 (Round 29): Welcome messages, member tags, real 2FA SRP + 7-day pending owner transfer,
+	// super polls + real voted_at, repeat/silent scheduled, bulk delete participant reactions,
+	// group call comments, and private AI tones + daily quota.
+	ListGroupWelcomeMessages(ctx context.Context, groupID string) ([]models.GroupWelcomeMessage, error)
+	UpsertGroupWelcomeMessage(ctx context.Context, msg *models.GroupWelcomeMessage) error
+	DeleteGroupWelcomeMessage(ctx context.Context, groupID string, msgSeq int) error
+	DeleteAllGroupWelcomeMessages(ctx context.Context, groupID string) error
+
+	SetGroupAllowMemberEditRank(ctx context.Context, groupID string, allow bool) (*models.Group, error)
+	SetGroupMemberRank(ctx context.Context, groupID, uid, rank string) error
+
+	GetUser2FAPassword(ctx context.Context, userUID string) (*models.User2FAPassword, error)
+	UpsertUser2FAPassword(ctx context.Context, pw *models.User2FAPassword) error
+	DeleteUser2FAPassword(ctx context.Context, userUID string) error
+
+	SetGroupPendingCreator(ctx context.Context, groupID, pendingUID string, pendingAt *time.Time) error
+	ListDuePendingCreatorGroups(ctx context.Context, cutoff time.Time, limit int) ([]models.Group, error)
+	ClearGroupPendingCreator(ctx context.Context, groupID string) error
+
+	AddPollOption(ctx context.Context, pollID string, opt models.PollOption, maxOptions int) (*models.Poll, error)
+	DeletePollOption(ctx context.Context, pollID string, optionIndex int) (*models.Poll, error)
+	ListPollVotes(ctx context.Context, pollID string, optionIndex *int) ([]models.PollVoteRecord, error)
+
+	CountActiveRepeatingScheduledMessages(ctx context.Context, ownerUID string) (int, error)
+	UpdateScheduledMessageOptions(ctx context.Context, id, senderUID, newPayloadJSON string, newSendAt *time.Time, repeatPeriodSec *int, silent *bool) (*models.ScheduledMessage, error)
+	RemoveUserChannelReactions(ctx context.Context, channelID string, channelType uint8, targetUID string) ([]string, error)
+
+	CreateGroupCallMessage(ctx context.Context, msg *models.GroupCallMessage) error
+	ListGroupCallMessages(ctx context.Context, callID string, limit int) ([]models.GroupCallMessage, error)
+	DeleteGroupCallMessages(ctx context.Context, callID string, ids []int) ([]int, error)
+	GetGroupCallMessageByID(ctx context.Context, callID string, id int) (*models.GroupCallMessage, error)
+
+	CreateAIComposeTone(ctx context.Context, tone *models.AIComposeTone) error
+	UpdateAIComposeTone(ctx context.Context, tone *models.AIComposeTone) (*models.AIComposeTone, error)
+	DeleteAIComposeTone(ctx context.Context, ownerUID string, id int64) error
+	GetAIComposeToneByID(ctx context.Context, id int64) (*models.AIComposeTone, error)
+	GetAIComposeToneBySlug(ctx context.Context, slug string) (*models.AIComposeTone, error)
+	ListAIComposeTones(ctx context.Context, ownerUID string) ([]models.AIComposeTone, error)
+	IncrementAIComposeToneInstalls(ctx context.Context, id int64, delta int) error
+	GetAIUsageDaily(ctx context.Context, userUID, dayKey string) (int, error)
+	IncrementAIUsageDaily(ctx context.Context, userUID, dayKey string, limit int) (int, bool, error)
+	SetAIChatStyle(ctx context.Context, userUID, peerKey, styleJSON string) error
+	GetAIChatStyle(ctx context.Context, userUID, peerKey string) (string, error)
 }
 
 func DefaultSettings() models.SystemSettings {
 	defaultScreenshotNotify := true
 	defaultDirectOSSUpload := true
+	defaultAIFallback := true
 	return models.SystemSettings{
 		RegistrationMode:            models.RegModeInviteOnly,
 		AntiRecallPolicy:            models.PolicyAllUsers,
@@ -587,6 +632,9 @@ func DefaultSettings() models.SystemSettings {
 		StoryDefaultNoForwards:      true,
 		EnableScreenshotNotify:      &defaultScreenshotNotify,
 		DirectOSSUploadEnabled:      &defaultDirectOSSUpload,
+		AIFallbackToTranslate:       &defaultAIFallback,
+		AIDailyLimit:                models.DefaultAIDailyLimit,
+		AIRPMLimit:                  models.DefaultAIRPMLimit,
 	}
 }
 

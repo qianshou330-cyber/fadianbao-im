@@ -594,8 +594,9 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			return
 		}
 
+		msgsEnabled, hasOverride := g.loadGroupCallMessagesEnabled(ctx, gc.CallID)
 		g.groupCallsMu.Lock()
-		meta, leftPeers := g.ensureAndSyncGroupCallMetaLocked(gc)
+		meta, leftPeers := g.ensureAndSyncGroupCallMetaLocked(gc, msgsEnabled, hasOverride)
 		meta.Version++
 		g.groupCallsMu.Unlock()
 		if gc.IntID == 0 {

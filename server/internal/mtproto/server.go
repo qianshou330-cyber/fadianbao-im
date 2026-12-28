@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -217,6 +218,15 @@ type Gateway struct {
 	videoAvatarMissMu     sync.RWMutex
 	videoAvatarMissCache  map[string]time.Time
 
+	// v4.6.21 (Round 29): Real 2FA SRP challenge cache, bounded takeout sessions, cached fallback API server, group call comment rate limits
+	srpCache                 *models.SRPChallengeCache
+	takeoutMu                sync.Mutex
+	takeoutSessions          map[int64]takeoutSessionEntry
+	fallbackAPISrvOnce       sync.Once
+	fallbackAPISrv           *api.Server
+	mtGroupCallCommentRateMu sync.Mutex
+	mtGroupCallCommentRate   map[string][]time.Time
+
 	ptsCounter atomic.Int64
 	seqCounter atomic.Int64
 	qtsCounter atomic.Int64
@@ -253,6 +263,12 @@ type qrLoginEntry struct {
 	WaiterPermAuthKeyID int64
 	AcceptedUID         string
 	ExpiresAt           time.Time
+}
+
+type takeoutSessionEntry struct {
+	UID       string
+	CreatedAt time.Time
+	ExpiresAt time.Time
 }
 
 type sessionKey struct {
@@ -507,6 +523,9 @@ func (p *connMediaPool) submit(fn func()) {
 	p.wg.Add(1)
 	go func() {
 		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[mtproto] mediaPool worker panic recovered: %v\n%s", rec, debug.Stack())
+			}
 			<-p.sem
 			p.wg.Done()
 		}()
@@ -603,7 +622,7 @@ func (p *connSendMediaPool) runWorker(first func()) {
 			func(fn func()) {
 				defer func() {
 					if rec := recover(); rec != nil {
-						log.Printf("[mtproto] sendMediaPool worker panic recovered: %v", rec)
+						log.Printf("[mtproto] sendMediaPool worker panic recovered: %v\n%s", rec, debug.Stack())
 					}
 				}()
 				fn()
@@ -831,6 +850,7 @@ type reqCtx struct {
 	withoutUpdates    bool
 	depth             int
 	decompressedBytes *atomic.Int64
+	takeoutID         int64
 }
 
 // uploadKey scopes in-flight upload.saveFilePart chunks by authenticated UploaderUID + FileID
@@ -1006,6 +1026,17 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		randIDCache:        make(map[string]randIDCacheEntry),
 		groupCreateDedup:   make(map[string]groupCreateDedupEntry),
 		statusLastPush:     make(map[string]statusThrottleEntry),
+		srpCache:           models.NewSRPChallengeCache(),
+		takeoutSessions:    make(map[int64]takeoutSessionEntry),
+	}
+	if apiSrv != nil {
+		apiSrv.SetRound29MTProtoHooks(api.Round29MTProtoHooks{
+			OnWelcomeDeliver:          g.pushWelcomeMessagesToUser,
+			OnGroupMemberRank:         g.broadcastMTProtoParticipantRank,
+			OnGroupCallComment:        g.broadcastMTProtoGroupCallComment,
+			OnGroupCallCommentDeleted: g.broadcastMTProtoGroupCallCommentDeleted,
+			OnPollUpdated:             g.broadcastMTProtoPollUpdated,
+		})
 	}
 	g.startBridgeWorkers()
 	g.lastUploadSweep.Store(time.Now().Unix())
@@ -1505,6 +1536,11 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 			g.unregisterLiveSession(sk, conn)
 		}
 	}()
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("[mtproto] handleRawConn panic recovered remote=%s: %v\n%s", clientIP, rec, debug.Stack())
+		}
+	}()
 
 	buffered := newBufferedConn(conn)
 	b := new(bin.Buffer)
@@ -1676,7 +1712,9 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 			rc.finishSelf = finish
 			mediaPool.submit(func() {
 				defer finish()
-				if err := g.dispatchEnvelope(rc); err != nil && !errors.Is(err, errRequestCanceled) {
+				if err, panicked := g.dispatchEnvelopeSafe(rc); panicked {
+					return
+				} else if err != nil && !errors.Is(err, errRequestCanceled) {
 					log.Printf("[mtproto] dispatch err uid=%s: %v", sess.getUserUID(), err)
 					if errors.Is(err, errEnvelopeLimitExceeded) && rc.closeConn != nil {
 						rc.closeConn()
@@ -1691,7 +1729,9 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 				sendCtx, sendCancel := context.WithTimeout(withSessionDC(connCtx, g.connDC(sess)), 180*time.Second)
 				defer sendCancel()
 				rc.ctx = sendCtx
-				if err := g.dispatchEnvelope(rc); err != nil && !errors.Is(err, errRequestCanceled) {
+				if err, panicked := g.dispatchEnvelopeSafe(rc); panicked {
+					return
+				} else if err != nil && !errors.Is(err, errRequestCanceled) {
 					log.Printf("[mtproto] async media send err uid=%s: %v", sess.getUserUID(), err)
 					if errors.Is(err, errEnvelopeLimitExceeded) && rc.closeConn != nil {
 						rc.closeConn()
@@ -1709,9 +1749,12 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 				finish = rpcTracker.begin(rc.msgID)
 				rc.finishSelf = finish
 			}
-			err := g.dispatchEnvelope(rc)
+			err, panicked := g.dispatchEnvelopeSafe(rc)
 			if finish != nil {
 				finish()
+			}
+			if panicked {
+				return
 			}
 			if err != nil && !errors.Is(err, errRequestCanceled) {
 				log.Printf("[mtproto] dispatch err uid=%s: %v", sess.getUserUID(), err)
@@ -1721,6 +1764,25 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 			}
 		}
 	}
+}
+
+// dispatchEnvelopeSafe executes dispatchEnvelope inside a recover guard so an unexpected
+// handler panic closes only the offending connection instead of crashing the im-api process.
+func (g *Gateway) dispatchEnvelopeSafe(rc *reqCtx) (err error, panicked bool) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			panicked = true
+			uid := ""
+			if rc != nil && rc.session != nil {
+				uid = rc.session.getUserUID()
+			}
+			log.Printf("[mtproto] dispatchEnvelope panic recovered uid=%s: %v\n%s", uid, rec, debug.Stack())
+			if rc != nil && rc.closeConn != nil {
+				rc.closeConn()
+			}
+		}
+	}()
+	return g.dispatchEnvelope(rc), false
 }
 
 func (g *Gateway) getAuthKeyReadLocked(id64 int64) *authKeyEntry {
@@ -3368,6 +3430,9 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 
 	switch id {
 	case proto.MessageContainerTypeID:
+		if r.takeoutID != 0 {
+			return g.sendRPCError(r, 400, "TAKEOUT_INVALID")
+		}
 		// Never keep an outer container's msgID registered in rpcTracker.inFlight while children run
 		// (even if wrapped in GzipPacked or another outer envelope).
 		if r.finishSelf != nil {
@@ -3405,6 +3470,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 				sendMediaPool:     r.sendMediaPool,
 				rpcTracker:        r.rpcTracker,
 				depth:             r.depth + 1,
+				takeoutID:         r.takeoutID,
 				decompressedBytes: r.decompressedBytes,
 			}
 			if r.mediaPool != nil && isIdempotentMediaPayload(bodyCopy) {
@@ -3415,7 +3481,9 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 				}
 				r.mediaPool.submit(func() {
 					defer finish()
-					if err := g.dispatchEnvelope(child); err != nil && !errors.Is(err, errRequestCanceled) {
+					if err, panicked := g.dispatchEnvelopeSafe(child); panicked {
+						return
+					} else if err != nil && !errors.Is(err, errRequestCanceled) {
 						uid := ""
 						if r.session != nil {
 							uid = r.session.getUserUID()
@@ -3441,7 +3509,9 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 					sendCtx, sendCancel := context.WithTimeout(withSessionDC(parentCtx, g.connDC(r.session)), 180*time.Second)
 					defer sendCancel()
 					child.ctx = sendCtx
-					if err := g.dispatchEnvelope(child); err != nil && !errors.Is(err, errRequestCanceled) {
+					if err, panicked := g.dispatchEnvelopeSafe(child); panicked {
+						return
+					} else if err != nil && !errors.Is(err, errRequestCanceled) {
 						uid := ""
 						if r.session != nil {
 							uid = r.session.getUserUID()
@@ -3466,9 +3536,12 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 					finish = r.rpcTracker.begin(child.msgID)
 					child.finishSelf = finish
 				}
-				err := g.dispatchEnvelope(child)
+				err, panicked := g.dispatchEnvelopeSafe(child)
 				if finish != nil {
 					finish()
+				}
+				if panicked {
+					return errEnvelopeLimitExceeded
 				}
 				if errors.Is(err, errEnvelopeLimitExceeded) {
 					return err
@@ -3703,9 +3776,14 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if _, err := r.buf.ID(); err != nil {
 			return err
 		}
-		if _, err := r.buf.Long(); err != nil {
+		takeoutID, err := r.buf.Long()
+		if err != nil {
 			return err
 		}
+		if r.takeoutID != 0 || takeoutID == 0 {
+			return g.sendRPCError(r, 400, "TAKEOUT_INVALID")
+		}
+		r.takeoutID = takeoutID
 		r.depth++
 		return g.dispatchEnvelope(r)
 	}
@@ -4055,8 +4133,42 @@ func (b *bufferedConn) Recv(ctx context.Context, buf *bin.Buffer) error {
 	return b.Conn.Recv(ctx, buf)
 }
 
-// dispatchRPC routes decoded Layer 236 RPC method type IDs to domain handlers.
+// dispatchRPC routes decoded Layer 236/237 RPC method type IDs to domain handlers.
 func (g *Gateway) dispatchRPC(r *reqCtx, id uint32) (bin.Encoder, error) {
+	if id == tg.InvokeWithTakeoutRequestTypeID {
+		if r.depth >= maxEnvelopeRecursionDepth || r.takeoutID != 0 {
+			return nil, tgerr.New(400, "TAKEOUT_INVALID")
+		}
+		if _, err := r.buf.ID(); err != nil {
+			return nil, err
+		}
+		takeoutID, err := r.buf.Long()
+		if err != nil {
+			return nil, err
+		}
+		if takeoutID == 0 {
+			return nil, tgerr.New(400, "TAKEOUT_INVALID")
+		}
+		innerID, err := r.buf.PeekID()
+		if err != nil {
+			return nil, err
+		}
+		if innerID == tg.InvokeWithTakeoutRequestTypeID {
+			return nil, tgerr.New(400, "TAKEOUT_INVALID")
+		}
+		r.takeoutID = takeoutID
+		r.depth++
+		return g.dispatchRPC(r, innerID)
+	}
+	if r.takeoutID != 0 {
+		me, authErr := g.requireAuth(r)
+		if authErr != nil {
+			return nil, authErr
+		}
+		if tkErr := g.validateTakeoutSession(r.ctx, me, r.takeoutID); tkErr != nil {
+			return nil, tkErr
+		}
+	}
 	// R19-M2: Any active user interaction RPC proves the client is back in foreground.
 	switch id {
 	case tg.MessagesSendMessageRequestTypeID,
@@ -4082,6 +4194,10 @@ func (g *Gateway) dispatchRPC(r *reqCtx, id uint32) (bin.Encoder, error) {
 	}
 	// 0c. Multi-Party Group Calls backed by Go Pion fadianbao-sfu (14 phone.*GroupCall RPCs)
 	if res, handled, err := g.handleGroupCallsRPC(r, id); handled {
+		return res, err
+	}
+	// 0d. Round 29 (v4.6.21) Telegram Official Blog Parity & Private AI RPCs
+	if res, handled, err := g.handleRound29RPC(r, id); handled {
 		return res, err
 	}
 	// 1. System, Config, LangPack & Bootstrap RPCs

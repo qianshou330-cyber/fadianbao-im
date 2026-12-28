@@ -15,7 +15,7 @@ import type {
   ApiUserStatus,
   ApiWebPageFull,
 } from '../types';
-import { ApiMediaFormat, MAIN_THREAD_ID } from '../types';
+import { ApiMediaFormat, ApiMessageEntityTypes, MAIN_THREAD_ID } from '../types';
 import type {
   GoAuditMessage,
   GoContact,
@@ -150,6 +150,7 @@ import {
 import { webrtcCallManager } from './webrtcCall';
 import { EN_LANGUAGE, ZH_HANS_LANGUAGE, ZH_HANS_STRINGS } from './zhHansPack';
 
+const ALLOWED_SCHEDULE_REPEAT_PERIODS = new Set([0, 86400, 604800, 1209600, 2592000, 31536000]);
 const AVAILABLE_REACTION_EMOJIS = ['👍', '❤️', '🔥', '🎉', '😂', '😮', '😢', '🙏', '👏', '🤝', '⭐', '💎'];
 export const REACTION_TGS_BY_EMOJI: Record<string, { iconDocId: string; aroundDocId?: string; title: string }> = {
   '👍': { iconDocId: '900611', aroundDocId: '900104', title: '赞' },
@@ -424,6 +425,8 @@ function serializeBannedRights(rights?: Record<string, any>): Record<string, any
     invite_users: Boolean(rights.inviteUsers),
     pin_messages: Boolean(rights.pinMessages),
     manage_topics: Boolean(rights.manageTopics),
+    send_reactions: Boolean(rights.sendReactions),
+    edit_rank: Boolean(rights.editRank),
   };
   if (typeof rights.untilDate === 'number' && Number.isFinite(rights.untilDate) && rights.untilDate > 0) {
     out.until_date = Math.floor(rights.untilDate);
@@ -494,7 +497,7 @@ function buildDefaultAppConfig() {
     tonSuggestedPostAmountMin: 0n,
     tonTopupUrl: '',
     isWalletAvailable: false,
-    pollMaxAnswers: 10,
+    pollMaxAnswers: 12,
     pollClosePeriodMax: 2628000,
     pollCountriesMax: 10,
     todoItemsMax: 30,
@@ -506,6 +509,9 @@ function buildDefaultAppConfig() {
     isMessagePrimaryEditedDateEnabled: true,
     arePasskeysAvailable: false,
     passkeysMaxCount: 0,
+    aiComposeToneExamplesNum: 3,
+    aiComposeToneTitleLengthMax: 32,
+    aiComposeTonePromptLengthMax: 512,
     diceEmojies: fdbFeatureFlags.isAllowed('allow_dice_games') ? ['🎲', '🎯', '🏀', '⚽', '🎳', '🎰'] : [],
     diceEmojiesSuccess: {
       '🎲': { value: 6, frameStart: 20 },
@@ -536,6 +542,7 @@ function buildDefaultAppConfig() {
       storiesWeekly: [storyDailyLimit * 7, storyDailyLimit * 7],
       storiesMonthly: [storyDailyLimit * 30, storyDailyLimit * 30],
       storySuggestedReactions: [5, 5],
+      aiComposeToneSaved: [20, 20],
     },
   };
 }
@@ -709,9 +716,10 @@ function buildAndEmitLocalMessage(p: any): ApiMessage | undefined {
     uploadingMedia = buildUploadingMedia(normalizedAttachment);
   }
 
+  const includeLocalText = Boolean(p?.text) && (!p?.poll || fdbFeatureFlags.isAllowed('allow_poll_extensions'));
   const content: ApiMessage['content'] = {
     ...(uploadingMedia || {}),
-    ...(p?.text ? { text: { text: String(p.text), ...(p?.entities ? { entities: p.entities } : {}) } } : {}),
+    ...(includeLocalText ? { text: { text: String(p.text), ...(p?.entities ? { entities: p.entities } : {}) } } : {}),
     ...(p?.sticker ? { sticker: p.sticker } : {}),
     ...(p?.gif ? { video: p.gif } : {}),
     ...(p?.audio ? { audio: p.audio } : {}),
@@ -1582,11 +1590,13 @@ export async function dispatchFdbMethod(
                 });
               }
             }
+            const allowMemberTags = fdbFeatureFlags.isAllowed('allow_member_tags');
+            const resolvedRank = m.custom_rank || m.custom_title || m.title || g.member_titles?.[m.uid];
             return {
               userId: mapped.user.id,
               isOwner: (m.role === 'owner' || m.uid === g.owner_uid ? true : undefined) as true | undefined,
               isAdmin: (m.role === 'owner' || m.role === 'admin' ? true : undefined) as true | undefined,
-              rank: m.title || g.member_titles?.[m.uid],
+              rank: allowMemberTags ? resolvedRank : undefined,
               ...(memberBannedRights ? { bannedRights: memberBannedRights } : {}),
             };
           });
@@ -1703,11 +1713,13 @@ export async function dispatchFdbMethod(
           m.is_muted,
           m.banned_until,
         );
+        const allowMemberTags = fdbFeatureFlags.isAllowed('allow_member_tags');
+        const resolvedRank = m.custom_rank || m.custom_title || m.title;
         return {
           userId: mapped.user.id,
           isOwner: m.role === 'owner' ? true : undefined,
           isAdmin: m.role === 'owner' || m.role === 'admin' ? true : undefined,
-          rank: m.title,
+          rank: allowMemberTags ? resolvedRank : undefined,
           ...(memberBannedRights ? { bannedRights: memberBannedRights } : {}),
         };
       });
@@ -2628,17 +2640,20 @@ export async function dispatchFdbMethod(
       if (groupId) {
         const serializedRights = serializeBannedRights(p?.bannedRights);
         const isMutedAll = Boolean(serializedRights.send_messages || serializedRights.send_plain);
+        const allowMemberEditRank = !Boolean(serializedRights.edit_rank);
         const res = await fdbClient.apiFetch<{ group?: GoGroup }>(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
           method: 'PATCH',
           body: JSON.stringify({
             is_muted_all: isMutedAll,
             default_banned_rights: serializedRights,
+            allow_member_edit_rank: allowMemberEditRank,
           }),
         });
         if (res?.group) {
           const mergedGroup: GoGroup = {
             ...res.group,
             default_banned_rights: res.group.default_banned_rights ?? serializedRights,
+            allow_member_edit_rank: res.group.allow_member_edit_rank ?? allowMemberEditRank,
           };
           fdbClient.groupsById.set(groupId, mergedGroup);
           const { chat, fullInfo } = mapGoGroupToApiChat(mergedGroup, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
@@ -2650,6 +2665,7 @@ export async function dispatchFdbMethod(
             cached.is_muted_all = isMutedAll;
             cached.default_banned_rights = serializedRights;
             cached.default_banned_rights_json = JSON.stringify(serializedRights);
+            cached.allow_member_edit_rank = allowMemberEditRank;
             const { chat } = mapGoGroupToApiChat(cached, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
             fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
           }
@@ -2717,14 +2733,95 @@ export async function dispatchFdbMethod(
     }
 
     case 'editChatParticipantRank': {
+      if (!fdbFeatureFlags.isAllowed('allow_member_tags')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已关闭群成员标签功能', isSlowMode: false } });
+        return false;
+      }
       const groupId = tgIdToGoGroupId(p?.chat?.id);
-      const targetUid = p?.participant?.id ? tgIdToGoUserId(p.participant.id) : (p?.user ? tgIdToGoUserId(p.user.id) : undefined);
-      if (groupId && targetUid) {
+      const targetUid = p?.peer?.id
+        ? tgIdToGoUserId(p.peer.id)
+        : (p?.participant?.id
+          ? tgIdToGoUserId(p.participant.id)
+          : (p?.user?.id ? tgIdToGoUserId(p.user.id) : undefined));
+      if (!groupId || !targetUid) return false;
+      const cleanRank = Array.from(String(p?.rank || '').trim()).slice(0, 16).join('');
+      try {
         await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(targetUid)}`, {
           method: 'PATCH',
-          body: JSON.stringify({ custom_title: String(p?.rank || '') }),
+          body: JSON.stringify({
+            custom_title: cleanRank,
+            custom_rank: cleanRank,
+          }),
         });
+        const cached = fdbClient.groupsById.get(groupId);
+        if (cached) {
+          cached.member_titles = { ...(cached.member_titles || {}) };
+          if (cleanRank) {
+            cached.member_titles[targetUid] = cleanRank;
+          } else {
+            delete cached.member_titles[targetUid];
+          }
+        }
+        return true;
+      } catch (err: any) {
+        fdbClient.emit({ '@type': 'error', error: { message: err?.message || '更新群成员标签失败', isSlowMode: false } });
+        return false;
       }
+    }
+
+    case 'fetchWelcomeMessages': {
+      if (!fdbFeatureFlags.isAllowed('allow_welcome_messages')) {
+        return { messages: [] };
+      }
+      const groupId = tgIdToGoGroupId(p?.chat?.id || p?.chatId || p?.groupId) || String(p?.groupId || '');
+      if (!groupId) return { messages: [] };
+      const res = await fdbClient.apiFetch<{ messages?: any[]; welcome_messages?: any[] }>(
+        `/api/v1/groups/${encodeURIComponent(groupId)}/welcome-messages`,
+      ).catch((): { messages?: any[]; welcome_messages?: any[] } => ({ messages: [] }));
+      const list = Array.isArray(res?.messages)
+        ? res.messages
+        : (Array.isArray(res?.welcome_messages) ? res.welcome_messages : []);
+      return { messages: list };
+    }
+
+    case 'saveWelcomeMessages':
+    case 'putWelcomeMessages': {
+      if (!fdbFeatureFlags.isAllowed('allow_welcome_messages')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已关闭入群欢迎消息功能', isSlowMode: false } });
+        return false;
+      }
+      const groupId = tgIdToGoGroupId(p?.chat?.id || p?.chatId || p?.groupId) || String(p?.groupId || '');
+      if (!groupId) return false;
+      const items = (Array.isArray(p?.messages) ? p.messages : []).slice(0, 5);
+      const res = await fdbClient.apiFetch<{ ok?: boolean; messages?: any[] }>(
+        `/api/v1/groups/${encodeURIComponent(groupId)}/welcome-messages`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ messages: items }),
+        },
+      );
+      return Array.isArray(res?.messages) ? { ok: true, messages: res.messages } : true;
+    }
+
+    case 'deleteWelcomeMessage': {
+      if (!fdbFeatureFlags.isAllowed('allow_welcome_messages')) return false;
+      const groupId = tgIdToGoGroupId(p?.chat?.id || p?.chatId || p?.groupId) || String(p?.groupId || '');
+      const seq = Number(p?.seq ?? p?.msgSeq ?? p?.id ?? 0);
+      if (!groupId || !Number.isFinite(seq) || seq <= 0) return false;
+      const res = await fdbClient.apiFetch<{ ok?: boolean; messages?: any[] }>(
+        `/api/v1/groups/${encodeURIComponent(groupId)}/welcome-messages/${encodeURIComponent(String(Math.floor(seq)))}`,
+        { method: 'DELETE' },
+      );
+      return Array.isArray(res?.messages) ? { ok: true, messages: res.messages } : true;
+    }
+
+    case 'deleteAllWelcomeMessages': {
+      if (!fdbFeatureFlags.isAllowed('allow_welcome_messages')) return false;
+      const groupId = tgIdToGoGroupId(p?.chat?.id || p?.chatId || p?.groupId) || String(p?.groupId || '');
+      if (!groupId) return false;
+      await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/welcome-messages`, {
+        method: 'DELETE',
+      });
       return true;
     }
 
@@ -3460,7 +3557,10 @@ export async function dispatchFdbMethod(
             throw new Error('管理员已禁止发起投票');
           }
           const isQuiz = Boolean(poll.summary?.isQuiz);
-          const answerOptions = (poll.summary?.answers || []).map((a: any) => a.text?.text || String(a.text || ''));
+          const allowPollExt = fdbFeatureFlags.isAllowed('allow_poll_extensions');
+          const answerOptions = (poll.summary?.answers || [])
+            .slice(0, allowPollExt ? 12 : 10)
+            .map((a: any) => a.text?.text || String(a.text || ''));
           const correctAnswerKeys: string[] = [];
           if (Array.isArray(poll.correctAnswers)) {
             poll.correctAnswers.forEach((v: unknown) => {
@@ -3482,6 +3582,7 @@ export async function dispatchFdbMethod(
           const solutionText = typeof poll.results?.solution === 'string'
             ? poll.results.solution.trim()
             : (typeof poll.solution === 'string' ? poll.solution.trim() : '');
+          const descriptionText = allowPollExt ? String(p?.text || poll.description || '').trim() : '';
           const closePeriod = Number(poll.summary?.closePeriod || 0) || undefined;
           const closeDate = Number(poll.summary?.closeDate || 0) || undefined;
 
@@ -3491,12 +3592,17 @@ export async function dispatchFdbMethod(
               channel_id: peer.channelId,
               channel_type: peer.channelType,
               question: poll.summary?.question?.text || '投票',
+              ...(descriptionText ? { description: descriptionText } : {}),
               options: answerOptions,
               multi_select: Boolean(poll.summary?.isMultipleChoice),
               allow_multiple: Boolean(poll.summary?.isMultipleChoice),
               anonymous: !poll.summary?.isPublic,
               is_anonymous: !poll.summary?.isPublic,
               ...(isQuiz ? { is_quiz: true, quiz: true } : {}),
+              ...(allowPollExt && poll.summary?.canAddAnswers ? { open_answers: true } : {}),
+              ...(allowPollExt && poll.summary?.shouldShuffleAnswers ? { shuffle_answers: true } : {}),
+              ...(allowPollExt && poll.summary?.isRevoteDisabled ? { revoting_disabled: true } : {}),
+              ...(allowPollExt && poll.summary?.shouldHideResultsUntilClose ? { hide_results_until_close: true } : {}),
               ...(correctIndices.length > 0 ? { correct_answers: correctIndices, correct_option: correctIndices[0] } : {}),
               ...(solutionText ? { solution: solutionText } : {}),
               ...(closePeriod ? { close_period: closePeriod } : {}),
@@ -3516,10 +3622,14 @@ export async function dispatchFdbMethod(
           const createdAt = pollRes.message?.created_at || pollRes.poll.created_at;
           const pollTgId = Number(pollRes.message?.tg_msg_id || pollRes.tg_msg_id || 0);
           const msgNum = goMsgIdToTgNum(chat.id, realGoMsgId, createdAt, pollTgId > 0 ? pollTgId : undefined);
+          const resolvedPollDesc = String(pollRes.poll.description || descriptionText || '').trim();
           const apiMsg: ApiMessage = {
             id: msgNum,
             chatId: chat.id,
-            content: { pollId: pollRes.poll.poll_id },
+            content: {
+              pollId: pollRes.poll.poll_id,
+              ...(resolvedPollDesc ? { text: { text: resolvedPollDesc } } : {}),
+            },
             date: isoToUnixSec(createdAt, Math.floor(Date.now() / 1000)),
             isOutgoing: true,
             senderId: goUserIdToTgId(fdbClient.currentUser!.uid),
@@ -4014,6 +4124,24 @@ export async function dispatchFdbMethod(
           }
           const scheduledTs = Number(p.scheduledAt);
           const isWhenOnline = scheduledTs === SCHEDULED_WHEN_ONLINE;
+          const rawRepeatPeriod = Number(p?.scheduleRepeatPeriod || p?.repeatPeriodSec || 0);
+          const repeatPeriodSec = Number.isFinite(rawRepeatPeriod) && rawRepeatPeriod > 0
+            ? Math.round(rawRepeatPeriod)
+            : 0;
+          if (repeatPeriodSec > 0) {
+            if (!fdbFeatureFlags.isAllowed('allow_repeat_scheduled')) {
+              throw new Error('管理员已禁用重复定时消息功能');
+            }
+            if (!ALLOWED_SCHEDULE_REPEAT_PERIODS.has(repeatPeriodSec)) {
+              throw new Error('不支持的重复定时间隔，仅支持每天/每周/每两周/每月/每年');
+            }
+            payload.repeat_period_sec = repeatPeriodSec;
+          }
+          const isSilentScheduled = Boolean(p?.isSilent || p?.silent || payload.is_silent || payload.silent);
+          if (isSilentScheduled) {
+            payload.silent = true;
+            payload.is_silent = true;
+          }
           if (isWhenOnline) {
             payload.schedule_when_online = true;
           }
@@ -4021,7 +4149,15 @@ export async function dispatchFdbMethod(
           const sendAtIso = isWhenOnline
             ? new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString()
             : new Date(scheduledTs * 1000).toISOString();
-          const schedRes = await fdbClient.apiFetch<{ scheduled?: { id: string; send_at: string; send_when_online?: boolean } }>('/api/v1/scheduled', {
+          const schedRes = await fdbClient.apiFetch<{
+            scheduled?: {
+              id: string;
+              send_at: string;
+              send_when_online?: boolean;
+              repeat_period_sec?: number;
+              silent?: boolean;
+            };
+          }>('/api/v1/scheduled', {
             method: 'POST',
             body: JSON.stringify({
               channel_id: peer.channelId,
@@ -4029,6 +4165,8 @@ export async function dispatchFdbMethod(
               payload,
               send_at: sendAtIso,
               ...(isWhenOnline ? { send_when_online: true } : {}),
+              ...(repeatPeriodSec > 0 ? { repeat_period_sec: repeatPeriodSec } : {}),
+              ...(isSilentScheduled ? { silent: true } : {}),
             }),
           });
           if (masterCommitBarrierEpoch !== barrierEpoch) {
@@ -4058,6 +4196,8 @@ export async function dispatchFdbMethod(
             fdbClient.currentUser!.uid,
             peer.channelType === 2 ? peer.channelId : undefined,
           );
+          const effectiveRepeatSec = Number(schedRes.scheduled.repeat_period_sec || repeatPeriodSec || 0) || undefined;
+          const effectiveSilent = Boolean(schedRes.scheduled.silent || isSilentScheduled) || undefined;
           const apiMsg: ApiMessage = {
             ...mappedScheduled,
             id: msgNum,
@@ -4065,6 +4205,8 @@ export async function dispatchFdbMethod(
             date: isWhenOnline ? SCHEDULED_WHEN_ONLINE : scheduledTs,
             isScheduled: true,
             isOutgoing: true,
+            ...(effectiveRepeatSec ? { scheduleRepeatPeriod: effectiveRepeatSec } : {}),
+            ...(effectiveSilent ? { isSilent: true } : {}),
             senderId: goUserIdToTgId(fdbClient.currentUser!.uid),
             sendingState: undefined,
           };
@@ -4277,6 +4419,8 @@ export async function dispatchFdbMethod(
           fdbClient.currentUser?.uid,
           peer.channelType === 2 ? peer.channelId : undefined,
         );
+        const repeatSec = Number(sm.repeat_period_sec ?? pay.repeat_period_sec ?? 0);
+        const isSilentSched = Boolean(sm.silent || pay.silent || pay.is_silent);
         return {
           ...mapped,
           id: num,
@@ -4284,6 +4428,8 @@ export async function dispatchFdbMethod(
           date: isWhenOnline ? SCHEDULED_WHEN_ONLINE : isoToUnixSec(sm.send_at),
           isScheduled: true,
           isOutgoing: true,
+          ...(Number.isFinite(repeatSec) && repeatSec >= 86400 ? { scheduleRepeatPeriod: Math.round(repeatSec) } : {}),
+          ...(isSilentSched ? { isSilent: true } : {}),
           senderId: fdbClient.currentUser ? goUserIdToTgId(fdbClient.currentUser.uid) : undefined,
         };
       });
@@ -4297,23 +4443,46 @@ export async function dispatchFdbMethod(
       }
       const chat: ApiChat = p?.chat;
       const msg: ApiMessage = p?.message;
-      const scheduleDate = Number(p?.scheduleDate || 0);
+      const scheduleDate = Number(p?.scheduledAt || p?.scheduleDate || 0);
+      const rawRepeat = Number(p?.scheduleRepeatPeriod ?? p?.repeatPeriodSec ?? 0);
+      const repeatPeriodSec = Number.isFinite(rawRepeat) && rawRepeat > 0 ? Math.round(rawRepeat) : 0;
+      if (repeatPeriodSec > 0) {
+        if (!fdbFeatureFlags.isAllowed('allow_repeat_scheduled')) {
+          fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用重复定时消息功能', isSlowMode: false } });
+          return false;
+        }
+        if (!ALLOWED_SCHEDULE_REPEAT_PERIODS.has(repeatPeriodSec)) {
+          fdbClient.emit({ '@type': 'error', error: { message: '不支持的重复定时间隔，仅支持每天/每周/每两周/每月/每年', isSlowMode: false } });
+          return false;
+        }
+      }
       const rawId = chat?.id && msg?.id ? tgMsgNumToGoId(chat.id, msg.id) : undefined;
       const schedId = rawId?.replace(/^sched_/, '');
-      if (schedId && scheduleDate > 0) {
-        const isWhenOnline = scheduleDate === SCHEDULED_WHEN_ONLINE;
-        const sendAtIso = isWhenOnline
-          ? new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString()
-          : new Date(scheduleDate * 1000).toISOString();
+      if (!schedId || scheduleDate <= 0) {
+        return false;
+      }
+      const isWhenOnline = scheduleDate === SCHEDULED_WHEN_ONLINE;
+      const sendAtIso = isWhenOnline
+        ? new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString()
+        : new Date(scheduleDate * 1000).toISOString();
+      try {
         await fdbClient.apiFetch(`/api/v1/scheduled/${encodeURIComponent(schedId)}`, {
           method: 'PATCH',
           body: JSON.stringify({
             send_at: sendAtIso,
             ...(isWhenOnline ? { send_when_online: true } : { send_when_online: false }),
+            repeat_period_sec: repeatPeriodSec,
+            ...(typeof p?.isSilent === 'boolean' ? { silent: p.isSilent } : {}),
           }),
-        }).catch(() => undefined);
+        });
+        return true;
+      } catch (err: any) {
+        fdbClient.emit({
+          '@type': 'error',
+          error: { message: err?.message || '修改定时消息失败', isSlowMode: false },
+        });
+        return false;
       }
-      return true;
     }
 
     case 'deleteScheduledMessages': {
@@ -6386,17 +6555,166 @@ export async function dispatchFdbMethod(
       }
       return true;
     }
+    case 'appendPollAnswer':
+    case 'addPollAnswer': {
+      if (!fdbFeatureFlags.isAllowed('allow_poll_extensions')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已关闭超级投票扩展功能', isSlowMode: false } });
+        return false;
+      }
+      let pollId = String(p?.poll?.summary?.id || p?.pollId || '').trim();
+      if (!pollId && p?.chat?.id && p?.messageId) {
+        const cachedMsg = fdbClient.messagesByChatTgId.get(p.chat.id)?.get(Number(p.messageId))
+          || getGlobal()?.messages?.byChatId?.[p.chat.id]?.byId?.[Number(p.messageId)];
+        pollId = String(cachedMsg?.content?.pollId || '').trim();
+      }
+      const text = String(p?.text?.text ?? p?.text ?? '').trim();
+      if (!pollId || !text) return false;
+      const rawEntities = p?.entities ?? p?.text?.entities;
+      let linkUrl = String(p?.linkUrl ?? p?.link_url ?? '').trim();
+      if (!linkUrl && Array.isArray(rawEntities)) {
+        for (const ent of rawEntities) {
+          if (ent?.type === ApiMessageEntityTypes.TextUrl && typeof ent.url === 'string' && ent.url.trim()) {
+            linkUrl = ent.url.trim();
+            break;
+          }
+          if (ent?.type === ApiMessageEntityTypes.Url && typeof ent.offset === 'number' && typeof ent.length === 'number') {
+            const extracted = text.slice(ent.offset, ent.offset + ent.length).trim();
+            if (/^https?:\/\//i.test(extracted)) {
+              linkUrl = extracted;
+              break;
+            }
+          }
+        }
+      }
+      const mediaJson = typeof p?.mediaJson === 'string'
+        ? p.mediaJson.trim()
+        : (typeof p?.media_json === 'string'
+          ? p.media_json.trim()
+          : (p?.media ? JSON.stringify(p.media) : ''));
+      const res = await fdbClient.apiFetch<{ poll?: any }>(
+        `/api/v1/polls/${encodeURIComponent(pollId)}/answers`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            text,
+            ...(linkUrl ? { link_url: linkUrl } : {}),
+            ...(mediaJson ? { media_json: mediaJson } : {}),
+          }),
+        },
+      );
+      if (res?.poll) {
+        const mapped = mapGoPollToApiPoll(res.poll, fdbClient.currentUser?.uid);
+        fdbClient.emit({ '@type': 'updateMessagePoll', pollId, pollUpdate: mapped });
+      }
+      return true;
+    }
+    case 'deletePollAnswer': {
+      if (!fdbFeatureFlags.isAllowed('allow_poll_extensions')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已关闭超级投票扩展功能', isSlowMode: false } });
+        return false;
+      }
+      let pollId = String(p?.poll?.summary?.id || p?.pollId || '').trim();
+      if (!pollId && p?.chat?.id && p?.messageId) {
+        const cachedMsg = fdbClient.messagesByChatTgId.get(p.chat.id)?.get(Number(p.messageId))
+          || getGlobal()?.messages?.byChatId?.[p.chat.id]?.byId?.[Number(p.messageId)];
+        pollId = String(cachedMsg?.content?.pollId || '').trim();
+      }
+      const optionIndex = p?.optionIndex ?? p?.option;
+      if (!pollId || optionIndex === undefined || optionIndex === null || String(optionIndex).trim() === '') {
+        return false;
+      }
+      const res = await fdbClient.apiFetch<{ poll?: any }>(
+        `/api/v1/polls/${encodeURIComponent(pollId)}/answers/${encodeURIComponent(String(optionIndex))}`,
+        { method: 'DELETE' },
+      );
+      if (res?.poll) {
+        const mapped = mapGoPollToApiPoll(res.poll, fdbClient.currentUser?.uid);
+        fdbClient.emit({ '@type': 'updateMessagePoll', pollId, pollUpdate: mapped });
+      }
+      return true;
+    }
     case 'loadPollOptionResults': {
-      const pollId = String(p?.poll?.summary?.id || p?.pollId || '');
-      if (!pollId) return { votes: [], users: [] };
+      let pollId = String(p?.poll?.summary?.id || p?.pollId || '').trim();
+      if (!pollId && p?.chat?.id && p?.messageId) {
+        const cachedMsg = fdbClient.messagesByChatTgId.get(p.chat.id)?.get(Number(p.messageId))
+          || getGlobal()?.messages?.byChatId?.[p.chat.id]?.byId?.[Number(p.messageId)];
+        pollId = String(cachedMsg?.content?.pollId || '').trim();
+      }
+      if (!pollId) return { votes: [], users: [], count: 0 };
+      const optIdx = p?.option !== undefined && p?.option !== null && String(p.option).trim() !== ''
+        ? Number(p.option)
+        : -1;
+      const qs = new URLSearchParams();
+      if (Number.isFinite(optIdx) && optIdx >= 0) qs.set('option_index', String(optIdx));
+      if (p?.offset) qs.set('offset', String(p.offset));
+      if (p?.limit) qs.set('limit', String(p.limit));
+      const queryStr = qs.toString() ? `?${qs.toString()}` : '';
+      const votesRes = await fdbClient.apiFetch<{
+        votes?: Array<{
+          uid?: string;
+          user_uid?: string;
+          option_index?: number;
+          voted_at?: string | number;
+          created_at?: string | number;
+          username?: string;
+          nickname?: string;
+          avatar_url?: string;
+        }>;
+        count?: number;
+        next_offset?: string;
+      }>(`/api/v1/polls/${encodeURIComponent(pollId)}/votes${queryStr}`).catch(() => undefined);
+
+      if (votesRes && Array.isArray(votesRes.votes)) {
+        const users: ApiUser[] = [];
+        const seenUids = new Set<string>();
+        const filtered = votesRes.votes.filter((v) => (
+          optIdx < 0 || v.option_index === undefined || Number(v.option_index) === optIdx
+        ));
+        const votes = filtered
+          .map((v) => {
+            const uid = String(v.uid || v.user_uid || '').trim();
+            if (!uid) return undefined;
+            if ((v.username || v.nickname) && !seenUids.has(uid)) {
+              seenUids.add(uid);
+              const existing = fdbClient.usersByUid.get(uid) as GoUser | undefined;
+              const goU: GoUser = {
+                ...existing,
+                uid,
+                username: v.username || existing?.username || uid,
+                nickname: v.nickname || existing?.nickname || v.username || uid,
+                avatar_url: v.avatar_url || existing?.avatar_url,
+                role: existing?.role || 'member',
+              };
+              fdbClient.usersByUid.set(uid, goU);
+              users.push(mapGoUserToApiUser(goU, fdbClient.currentUser?.uid).user);
+            }
+            const rawTs = v.voted_at ?? v.created_at;
+            const date = typeof rawTs === 'number' && Number.isFinite(rawTs)
+              ? Math.floor(rawTs)
+              : isoToUnixSec(typeof rawTs === 'string' ? rawTs : undefined, 0);
+            return {
+              peerId: goUserIdToTgId(uid),
+              date,
+            };
+          })
+          .filter((item): item is { peerId: string; date: number } => Boolean(item));
+        return {
+          count: typeof votesRes.count === 'number' ? votesRes.count : votes.length,
+          votes,
+          users,
+          nextOffset: votesRes.next_offset || '',
+          shouldResetVoters: p?.shouldResetVoters,
+        };
+      }
+
       const res = await fdbClient.apiFetch<{ poll?: any }>(`/api/v1/polls/${encodeURIComponent(pollId)}`).catch(() => undefined);
-      const optIdx = Number(p?.option ?? -1);
       const opt = (res?.poll?.options || []).find((o: any) => Number(o.index) === optIdx);
+      const fallbackDate = isoToUnixSec(res?.poll?.created_at, 0);
       const votes = (opt?.voter_uids || []).map((uid: string) => ({
         peerId: goUserIdToTgId(uid),
-        date: Math.floor(Date.now() / 1000),
+        date: fallbackDate,
       }));
-      return { votes, users: [] };
+      return { count: votes.length, votes, users: [], nextOffset: '', shouldResetVoters: p?.shouldResetVoters };
     }
 
     // --- Folders ---
@@ -7389,16 +7707,109 @@ export async function dispatchFdbMethod(
       return true;
     }
 
+    case 'fetchTwoFactorStatus': {
+      const res = await fdbClient.apiFetch<{
+        enabled?: boolean;
+        has_password?: boolean;
+        hint?: string;
+      }>('/api/v1/account/2fa').catch(() => undefined);
+      return {
+        enabled: Boolean(res?.enabled ?? res?.has_password),
+        hint: String(res?.hint || ''),
+      };
+    }
+
+    case 'updateTwoFactorPassword': {
+      const res = await fdbClient.apiFetch<any>('/api/v1/account/2fa', {
+        method: 'POST',
+        body: JSON.stringify({
+          current_password: String(p?.currentPassword || p?.current_password || ''),
+          new_password: String(p?.newPassword || p?.new_password || ''),
+          hint: String(p?.hint || ''),
+          ...(p?.disable ? { disable: true } : {}),
+        }),
+      });
+      return res ?? true;
+    }
+
+    case 'verifyTransferOwnership': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      const newOwnerUid = p?.user?.id ? tgIdToGoUserId(p.user.id) : undefined;
+      if (!groupId || !newOwnerUid) return undefined;
+      try {
+        const status = await fdbClient.apiFetch<{ enabled?: boolean; has_password?: boolean }>('/api/v1/account/2fa');
+        if (status && (status.enabled === false || status.has_password === false)) {
+          return { errorMessage: 'PASSWORD_MISSING' };
+        }
+        if (status && (status.enabled === true || status.has_password === true)) {
+          return { canTransfer: true };
+        }
+      } catch {
+        // fallback to server preflight below
+      }
+      try {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/transfer-owner`, {
+          method: 'POST',
+          body: JSON.stringify({ new_owner_uid: newOwnerUid, password: '' }),
+        });
+        return { canTransfer: true };
+      } catch (err: any) {
+        const errCode = String(err?.code || err?.data?.code || err?.data?.error || err?.message || '').toUpperCase();
+        if (errCode.includes('PASSWORD_HASH_INVALID')) {
+          return { canTransfer: true };
+        }
+        if (errCode.includes('PASSWORD_MISSING') || errCode.includes('SESSION_PASSWORD_NEEDED')) {
+          return { errorMessage: 'PASSWORD_MISSING' };
+        }
+        return { errorMessage: err?.message || 'TRANSFER_FAILED' };
+      }
+    }
+
     case 'editChatCreator': {
       const groupId = tgIdToGoGroupId(p?.chat?.id);
       const newOwnerUid = p?.user?.id ? tgIdToGoUserId(p.user.id) : undefined;
-      if (groupId && newOwnerUid) {
+      if (!groupId || !newOwnerUid) return false;
+      const password = String(p?.password || '');
+      try {
         await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/transfer-owner`, {
           method: 'POST',
-          body: JSON.stringify({ new_owner_uid: newOwnerUid }),
+          body: JSON.stringify({
+            new_owner_uid: newOwnerUid,
+            password,
+          }),
         });
+        const cached = fdbClient.groupsById.get(groupId);
+        if (cached) {
+          cached.owner_uid = newOwnerUid;
+          if (fdbClient.currentUser?.uid && cached.owner_uid !== fdbClient.currentUser.uid) {
+            cached.my_role = 'admin';
+          }
+          const { chat } = mapGoGroupToApiChat(cached, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+          fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
+        }
+        return true;
+      } catch (err: any) {
+        const errCode = String(err?.code || err?.data?.code || err?.data?.error || err?.message || '').toUpperCase();
+        if (errCode.includes('PASSWORD_MISSING') || errCode.includes('SESSION_PASSWORD_NEEDED')) {
+          fdbClient.emit({
+            '@type': 'error',
+            error: { message: '请先开启账号二步验证密码后再转让群主', isSlowMode: false },
+          });
+          return { error: 'PASSWORD_MISSING' };
+        }
+        if (errCode.includes('PASSWORD_HASH_INVALID')) {
+          fdbClient.emit({
+            '@type': 'error',
+            error: { message: '二步验证密码错误，请重新输入', isSlowMode: false },
+          });
+          return { error: 'PASSWORD_HASH_INVALID' };
+        }
+        fdbClient.emit({
+          '@type': 'error',
+          error: { message: err?.message || '转让群主失败', isSlowMode: false },
+        });
+        return { error: err?.message || 'TRANSFER_FAILED' };
       }
-      return true;
     }
 
     case 'toggleParticipantsHidden': {

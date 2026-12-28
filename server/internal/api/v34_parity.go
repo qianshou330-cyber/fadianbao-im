@@ -924,6 +924,10 @@ func (s *Server) handleDeleteParticipantReaction(w http.ResponseWriter, r *http.
 	if !ok {
 		return
 	}
+	if !models.IsAdminRole(claims.Role) && origMsg.IsRecalled {
+		writeErr(w, http.StatusForbidden, "已撤回的消息无法操作表情回应")
+		return
+	}
 	if targetUID != claims.UID && !models.IsAdminRole(claims.Role) {
 		if origMsg.ChannelType != models.ChannelTypeGroup || !s.hasGroupAdminRight(r.Context(), claims, origMsg.ChannelID, "delete_messages") {
 			writeErr(w, http.StatusForbidden, "无权移除他人回应")
@@ -1263,7 +1267,7 @@ func (s *Server) broadcastTodoUpdated(ctx context.Context, actorUID string, t *m
 			chanType = msg.ChannelType
 		}
 		var pm map[string]any
-		if json.Unmarshal([]byte(msg.PayloadJSON), &pm) == nil {
+		if json.Unmarshal([]byte(msg.PayloadJSON), &pm) == nil && pm != nil {
 			pm["todo"] = t
 			pm["text"] = "📋 " + t.Title
 			if updated, err := json.Marshal(pm); err == nil {

@@ -77,7 +77,7 @@ export function selectIsChatWithSelf<T extends GlobalState>(global: T, chatId: s
 
 export function selectCanSetVideoCover<T extends GlobalState>(global: T, chatId: string) {
   const chat = selectChat(global, chatId);
-  return selectIsChatWithSelf(global, chatId) || Boolean(chat && isChatChannel(chat))
+  return selectIsChatWithSelf(global, chatId) || Boolean(chat && (isChatChannel(chat) || isChatSuperGroup(chat)))
     || Boolean(selectIsChatWithBot(global, chatId));
 }
 
@@ -455,6 +455,8 @@ export function selectCanEditRank<T extends GlobalState>(global: T, {
   isAdmin?: boolean;
   isOwner?: boolean;
 }) {
+  if (!fdbFeatureFlags.isAllowed('allow_member_tags')) return false;
+
   const chat = selectChat(global, chatId);
   if (!chat || chat.isNotJoined || chat.isRestricted) return false;
 
@@ -471,6 +473,8 @@ export function selectCanEditRank<T extends GlobalState>(global: T, {
 }
 
 export function selectCanEditOwnRank<T extends GlobalState>(global: T, chatId: string) {
+  if (!fdbFeatureFlags.isAllowed('allow_member_tags')) return false;
+
   const chat = selectChat(global, chatId);
   if (!chat || chat.isNotJoined || chat.isRestricted) return false;
 

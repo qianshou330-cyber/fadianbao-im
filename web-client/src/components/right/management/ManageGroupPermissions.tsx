@@ -107,6 +107,8 @@ function getLangKeyForBannedRightKey(key: keyof ApiChatBannedRights) {
       return 'UserRestrictionsNoSendVideos';
     case 'sendPhotos':
       return 'UserRestrictionsNoSendPhotos';
+    case 'editRank':
+      return 'UserRestrictionsEditRank';
     default:
       return undefined;
   }

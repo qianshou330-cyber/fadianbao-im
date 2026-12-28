@@ -47,36 +47,68 @@ var (
 	rxCSSImport               = regexp.MustCompile(`(?i)(@import\s+)(["'])([^"']+)(["'])`)
 )
 
-// isSSRFBlockedIP reports whether ip belongs to loopback, private, link-local,
-// multicast, unspecified, CGNAT (100.64.0.0/10), or "this network" (0.0.0.0/8) ranges.
+// isSSRFBlockedIP reports whether ip belongs to any blocked IPv4 or IPv6 private, loopback,
+// link-local, multicast, unspecified, CGNAT, benchmark, reserved, or IPv6 transition/reserved ranges.
 func isSSRFBlockedIP(ip net.IP) bool {
-	if ip == nil {
+	if isBlockedIP(ip) {
 		return true
 	}
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-		if ip[0] == 0 {
-			return true
-		}
-		// RFC 6598 Carrier-Grade NAT 100.64.0.0/10
-		if ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 {
-			return true
-		}
+	if ip.To4() != nil {
+		return false
 	}
-	return ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified()
+	ip16 := ip.To16()
+	if len(ip16) != 16 {
+		return true
+	}
+	// IPv6 NAT64 64:ff9b::/96 & 64:ff9b:1::/48
+	if ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b {
+		return true
+	}
+	// IPv6 discard 100::/64
+	if ip16[0] == 0x01 && ip16[1] == 0x00 &&
+		ip16[2] == 0 && ip16[3] == 0 && ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 {
+		return true
+	}
+	// IPv6 6to4 2002::/16 (block deprecated 6to4 relay space outright)
+	if ip16[0] == 0x20 && ip16[1] == 0x02 {
+		return true
+	}
+	// IPv6 deprecated IPv4-compatible ::/96
+	if ip16[0] == 0 && ip16[1] == 0 && ip16[2] == 0 && ip16[3] == 0 &&
+		ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
+		ip16[8] == 0 && ip16[9] == 0 && ip16[10] == 0 && ip16[11] == 0 {
+		return true
+	}
+	// IPv6 SIIT IPv4-translated ::ffff:0:0/96
+	if ip16[0] == 0 && ip16[1] == 0 && ip16[2] == 0 && ip16[3] == 0 &&
+		ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
+		ip16[8] == 0xff && ip16[9] == 0xff && ip16[10] == 0 && ip16[11] == 0 {
+		return true
+	}
+	// IPv6 deprecated site-local fec0::/10
+	if ip16[0] == 0xfe && (ip16[1]&0xc0) == 0xc0 {
+		return true
+	}
+	// IPv6 Teredo 2001:0000::/32 & Documentation 2001:db8::/32
+	if ip16[0] == 0x20 && ip16[1] == 0x01 && ((ip16[2] == 0x00 && ip16[3] == 0x00) || (ip16[2] == 0x0d && ip16[3] == 0xb8)) {
+		return true
+	}
+	return false
 }
 
 func isSSRFBlockedHostname(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
+	h = strings.Trim(h, "[]")
+	if h == "" || strings.ContainsRune(h, '%') {
+		return true
+	}
+	h = strings.TrimRight(h, ".")
 	if h == "" || h == "localhost" ||
 		strings.HasSuffix(h, ".localhost") ||
 		strings.HasSuffix(h, ".local") ||
-		strings.HasSuffix(h, ".internal") {
+		strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".lan") ||
+		strings.HasSuffix(h, ".home.arpa") {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {

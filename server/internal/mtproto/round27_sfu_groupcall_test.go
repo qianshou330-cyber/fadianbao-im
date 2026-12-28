@@ -125,8 +125,8 @@ func TestRound27SFUGroupCallPinnedPTVideoEndpointAndDecoupledVideoJoined(t *test
 		t.Fatalf("PhoneCreateGroupCall: %v", err)
 	}
 	gcObj := createObj.(*tg.Updates).Updates[0].(*tg.UpdateGroupCall).Call.(*tg.GroupCall)
-	if gcObj.MessagesEnabled || gcObj.CanChangeMessagesEnabled {
-		t.Fatalf("expected MessagesEnabled=false and CanChangeMessagesEnabled=false, got %v / %v",
+	if !gcObj.MessagesEnabled || !gcObj.CanChangeMessagesEnabled {
+		t.Fatalf("expected MessagesEnabled=true (default AllowGroupCallComments=true) and CanChangeMessagesEnabled=true for creator, got %v / %v",
 			gcObj.MessagesEnabled, gcObj.CanChangeMessagesEnabled)
 	}
 	inCall := &tg.InputGroupCall{ID: gcObj.ID, AccessHash: gcObj.AccessHash}
@@ -590,8 +590,8 @@ func TestRound27SFUGroupCallRestartPersistenceVolumeAndPresentationPaused(t *tes
 		t.Fatalf("PhoneToggleGroupCallSettings: %v", err)
 	}
 	toggledCall := toggleObj.(*tg.Updates).Updates[0].(*tg.UpdateGroupCall).Call.(*tg.GroupCall)
-	if !toggledCall.JoinMuted || toggledCall.MessagesEnabled || toggledCall.CanChangeMessagesEnabled {
-		t.Fatalf("unexpected toggled call: joinMuted=%v msgsEnabled=%v canChange=%v",
+	if !toggledCall.JoinMuted || !toggledCall.MessagesEnabled || !toggledCall.CanChangeMessagesEnabled {
+		t.Fatalf("unexpected toggled call (allow_group_call_comments=true): joinMuted=%v msgsEnabled=%v canChange=%v",
 			toggledCall.JoinMuted, toggledCall.MessagesEnabled, toggledCall.CanChangeMessagesEnabled)
 	}
 
@@ -656,8 +656,8 @@ func TestRound27SFUGroupCallRestartPersistenceVolumeAndPresentationPaused(t *tes
 	if !hydratedCall.JoinMuted {
 		t.Fatalf("expected JoinMuted=true to survive restart")
 	}
-	if hydratedCall.MessagesEnabled || hydratedCall.CanChangeMessagesEnabled {
-		t.Fatalf("expected MessagesEnabled=false after restart, got %v / %v",
+	if !hydratedCall.MessagesEnabled || !hydratedCall.CanChangeMessagesEnabled {
+		t.Fatalf("expected MessagesEnabled=true and CanChangeMessagesEnabled=true to survive restart when allow_group_call_comments=true, got %v / %v",
 			hydratedCall.MessagesEnabled, hydratedCall.CanChangeMessagesEnabled)
 	}
 	if len(gotCall.Participants) != 2 {

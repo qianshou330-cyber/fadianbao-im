@@ -8,6 +8,7 @@ import type {
 } from '../../../api/types';
 import { ManagementScreens } from '../../../types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import {
   getHasAdminRight, getUserFullName, isChatBasicGroup, isChatChannel, isChatPublic, isUserBot,
 } from '../../../global/helpers';
@@ -106,6 +107,9 @@ const ManageGroupAdminRights = ({
   const [isReplaceBotOpen, openReplaceBot, closeReplaceBot] = useFlag();
   const [pendingGuardBotEnabled, setPendingGuardBotEnabled] = useState(false);
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowWelcomeMessages = fdbFlags.isAllowed('allow_welcome_messages');
+  const allowMemberTags = fdbFlags.isAllowed('allow_member_tags');
 
   const isChannel = isChatChannel(chat);
   const isForum = chat.isForum;
@@ -352,16 +356,18 @@ const ManageGroupAdminRights = ({
               onChange={handlePermissionChange}
             />
           </CheckboxRow>
-          <CheckboxRow dividerInset={RowDividerInset.WideRegular}>
-            <Checkbox
-              name="manageWelcomeMessages"
-              checked={getHasAdminRight(selectedAdminRights, 'manageWelcomeMessages')}
-              label={lang('EditAdminManageWelcomeMessages')}
-              blocking
-              disabled={getControlIsDisabled('manageWelcomeMessages')}
-              onChange={handlePermissionChange}
-            />
-          </CheckboxRow>
+          {allowWelcomeMessages && (
+            <CheckboxRow dividerInset={RowDividerInset.WideRegular}>
+              <Checkbox
+                name="manageWelcomeMessages"
+                checked={getHasAdminRight(selectedAdminRights, 'manageWelcomeMessages')}
+                label={lang('EditAdminManageWelcomeMessages')}
+                blocking
+                disabled={getControlIsDisabled('manageWelcomeMessages')}
+                onChange={handlePermissionChange}
+              />
+            </CheckboxRow>
+          )}
           {isChannel && (
             <CheckboxRow dividerInset={RowDividerInset.WideRegular}>
               <Checkbox
@@ -458,16 +464,18 @@ const ManageGroupAdminRights = ({
               onChange={handlePermissionChange}
             />
           </CheckboxRow>
-          <CheckboxRow dividerInset={RowDividerInset.WideRegular}>
-            <Checkbox
-              name="manageRanks"
-              checked={getHasAdminRight(selectedAdminRights, 'manageRanks')}
-              label={lang('EditAdminEditRank')}
-              blocking
-              disabled={getControlIsDisabled('manageRanks')}
-              onChange={handlePermissionChange}
-            />
-          </CheckboxRow>
+          {allowMemberTags && (
+            <CheckboxRow dividerInset={RowDividerInset.WideRegular}>
+              <Checkbox
+                name="manageRanks"
+                checked={getHasAdminRight(selectedAdminRights, 'manageRanks')}
+                label={lang('EditAdminEditRank')}
+                blocking
+                disabled={getControlIsDisabled('manageRanks')}
+                onChange={handlePermissionChange}
+              />
+            </CheckboxRow>
+          )}
           {!isChannel && (
             <CheckboxRow dividerInset={RowDividerInset.WideRegular}>
               <Checkbox
@@ -553,7 +561,7 @@ const ManageGroupAdminRights = ({
 
         {shouldRenderAdminActions && (
           <Island>
-            {!isChannel && (
+            {!isChannel && allowMemberTags && (
               <InputText
                 id="admin-title"
                 label={lang('EditAdminRank')}

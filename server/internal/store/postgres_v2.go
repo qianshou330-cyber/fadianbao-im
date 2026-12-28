@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"fadianbao/server/internal/models"
@@ -88,11 +89,16 @@ func (s *PostgresStore) CreatePoll(ctx context.Context, poll *models.Poll) error
 	if !poll.IsQuiz {
 		correctOpt = -1
 	}
+	optMetaJSON := strings.TrimSpace(poll.OptionMetaJSON)
+	if optMetaJSON == "" || optMetaJSON == "null" {
+		optMetaJSON = "{}"
+	}
+	poll.OptionMetaJSON = optMetaJSON
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO polls (poll_id, message_id, channel_id, channel_type, creator_uid, question, allow_multiple, is_anonymous, is_quiz, correct_option, solution, close_period, close_date)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		INSERT INTO polls (poll_id, message_id, channel_id, channel_type, creator_uid, question, description, allow_multiple, is_anonymous, is_quiz, open_answers, shuffle_answers, revoting_disabled, hide_results_until_close, option_meta_json, correct_option, solution, close_period, close_date)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
 		RETURNING created_at
-	`, poll.PollID, poll.MessageID, poll.ChannelID, poll.ChannelType, poll.CreatorUID, poll.Question, poll.AllowMultiple, poll.IsAnonymous, poll.IsQuiz, correctOpt, poll.Solution, poll.ClosePeriod, poll.CloseDate).Scan(&poll.CreatedAt); err != nil {
+	`, poll.PollID, poll.MessageID, poll.ChannelID, poll.ChannelType, poll.CreatorUID, poll.Question, poll.Description, poll.AllowMultiple, poll.IsAnonymous, poll.IsQuiz, poll.OpenAnswers, poll.ShuffleAnswers, poll.RevotingDisabled, poll.HideResultsUntilClose, optMetaJSON, correctOpt, poll.Solution, poll.ClosePeriod, poll.CloseDate).Scan(&poll.CreatedAt); err != nil {
 		return err
 	}
 	for i, opt := range poll.Options {
@@ -113,11 +119,17 @@ func (s *PostgresStore) CreatePoll(ctx context.Context, poll *models.Poll) error
 func (s *PostgresStore) GetPoll(ctx context.Context, pollID string) (*models.Poll, error) {
 	var p models.Poll
 	err := s.pool.QueryRow(ctx, `
-		SELECT poll_id, message_id, channel_id, channel_type, creator_uid, question, allow_multiple, is_anonymous, is_closed,
-		       COALESCE(is_quiz, FALSE), COALESCE(correct_option, -1), COALESCE(solution, ''), COALESCE(close_period, 0), close_date, created_at
+		SELECT poll_id, message_id, channel_id, channel_type, creator_uid, question, COALESCE(description, ''),
+		       allow_multiple, is_anonymous, is_closed,
+		       COALESCE(is_quiz, FALSE), COALESCE(open_answers, FALSE), COALESCE(shuffle_answers, FALSE),
+		       COALESCE(revoting_disabled, FALSE), COALESCE(hide_results_until_close, FALSE), COALESCE(option_meta_json, '{}'),
+		       COALESCE(correct_option, -1), COALESCE(solution, ''), COALESCE(close_period, 0), close_date, created_at
 		FROM polls WHERE poll_id = $1
-	`, pollID).Scan(&p.PollID, &p.MessageID, &p.ChannelID, &p.ChannelType, &p.CreatorUID, &p.Question, &p.AllowMultiple, &p.IsAnonymous, &p.IsClosed,
-		&p.IsQuiz, &p.CorrectOption, &p.Solution, &p.ClosePeriod, &p.CloseDate, &p.CreatedAt)
+	`, pollID).Scan(&p.PollID, &p.MessageID, &p.ChannelID, &p.ChannelType, &p.CreatorUID, &p.Question, &p.Description,
+		&p.AllowMultiple, &p.IsAnonymous, &p.IsClosed,
+		&p.IsQuiz, &p.OpenAnswers, &p.ShuffleAnswers,
+		&p.RevotingDisabled, &p.HideResultsUntilClose, &p.OptionMetaJSON,
+		&p.CorrectOption, &p.Solution, &p.ClosePeriod, &p.CloseDate, &p.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -143,9 +155,10 @@ func (s *PostgresStore) GetPoll(ctx context.Context, pollID string) (*models.Pol
 		p.Options = append(p.Options, opt)
 	}
 	optRows.Close()
+	applyPollOptionMeta(&p)
 
 	voteRows, err := s.pool.Query(ctx, `
-		SELECT user_uid, option_index FROM poll_votes WHERE poll_id = $1
+		SELECT user_uid, option_index, COALESCE(voted_at, NOW()) FROM poll_votes WHERE poll_id = $1 ORDER BY voted_at ASC
 	`, pollID)
 	if err != nil {
 		return nil, err
@@ -153,18 +166,29 @@ func (s *PostgresStore) GetPoll(ctx context.Context, pollID string) (*models.Pol
 	defer voteRows.Close()
 	voters := make(map[string]bool)
 	p.UserVotes = make(map[string][]int)
+	idxToPos := make(map[int]int, len(p.Options))
+	for pos, opt := range p.Options {
+		idxToPos[opt.Index] = pos
+	}
 	for voteRows.Next() {
 		var uid string
 		var idx int
-		if err := voteRows.Scan(&uid, &idx); err != nil {
+		var votedAt time.Time
+		if err := voteRows.Scan(&uid, &idx, &votedAt); err != nil {
 			return nil, err
 		}
 		voters[uid] = true
-		if idx >= 0 && idx < len(p.Options) {
+		if pos, ok := idxToPos[idx]; ok {
 			p.UserVotes[uid] = append(p.UserVotes[uid], idx)
-			p.Options[idx].VoteCount++
+			p.Options[pos].VoteCount++
 			if !p.IsAnonymous {
-				p.Options[idx].VoterUIDs = append(p.Options[idx].VoterUIDs, uid)
+				p.Options[pos].VoterUIDs = append(p.Options[pos].VoterUIDs, uid)
+				p.VoteRecords = append(p.VoteRecords, models.PollVoteRecord{
+					PollID:      pollID,
+					UserUID:     uid,
+					OptionIndex: idx,
+					VotedAt:     votedAt,
+				})
 			}
 		}
 	}
@@ -173,38 +197,82 @@ func (s *PostgresStore) GetPoll(ctx context.Context, pollID string) (*models.Pol
 }
 
 func (s *PostgresStore) VotePoll(ctx context.Context, pollID, userUID string, optionIndices []int) (*models.Poll, error) {
-	p, err := s.GetPoll(ctx, pollID)
-	if err != nil {
-		return nil, err
-	}
-	if p.IsClosed || (p.CloseDate != nil && !p.CloseDate.IsZero() && time.Now().After(*p.CloseDate)) {
-		return p, ErrPollClosed
-	}
-	if p.IsQuiz && len(p.UserVotes[userUID]) > 0 {
-		return p, ErrPollRevoteNotAllowed
-	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+
+	var (
+		isClosed         bool
+		closeDate        *time.Time
+		isQuiz           bool
+		revotingDisabled bool
+		allowMultiple    bool
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT is_closed, close_date, COALESCE(is_quiz, FALSE), COALESCE(revoting_disabled, FALSE), allow_multiple
+		FROM polls WHERE poll_id = $1 FOR UPDATE
+	`, pollID).Scan(&isClosed, &closeDate, &isQuiz, &revotingDisabled, &allowMultiple); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if isClosed || (closeDate != nil && !closeDate.IsZero() && time.Now().After(*closeDate)) {
+		_ = tx.Rollback(ctx)
+		p, _ := s.GetPoll(ctx, pollID)
+		return p, ErrPollClosed
+	}
+	if isQuiz || revotingDisabled {
+		var existingCount int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM poll_votes WHERE poll_id = $1 AND user_uid = $2`, pollID, userUID).Scan(&existingCount); err != nil {
+			return nil, err
+		}
+		if existingCount > 0 {
+			_ = tx.Rollback(ctx)
+			p, _ := s.GetPoll(ctx, pollID)
+			return p, ErrPollRevoteNotAllowed
+		}
+	}
+
+	optRows, err := tx.Query(ctx, `SELECT option_index FROM poll_options WHERE poll_id = $1`, pollID)
+	if err != nil {
+		return nil, err
+	}
+	validIndices := make(map[int]bool)
+	for optRows.Next() {
+		var idx int
+		if err := optRows.Scan(&idx); err != nil {
+			optRows.Close()
+			return nil, err
+		}
+		validIndices[idx] = true
+	}
+	if err := optRows.Err(); err != nil {
+		optRows.Close()
+		return nil, err
+	}
+	optRows.Close()
+
 	if _, err := tx.Exec(ctx, `DELETE FROM poll_votes WHERE poll_id = $1 AND user_uid = $2`, pollID, userUID); err != nil {
 		return nil, err
 	}
-	limit := len(optionIndices)
-	if !p.AllowMultiple && limit > 1 {
-		limit = 1
-	}
-	for i := 0; i < limit; i++ {
-		idx := optionIndices[i]
-		if idx < 0 || idx >= len(p.Options) {
+	seen := make(map[int]bool, len(optionIndices))
+	votedAt := time.Now().UTC()
+	for _, idx := range optionIndices {
+		if !validIndices[idx] || seen[idx] {
 			continue
 		}
+		seen[idx] = true
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO poll_votes (poll_id, user_uid, option_index) VALUES ($1, $2, $3)
+			INSERT INTO poll_votes (poll_id, user_uid, option_index, voted_at) VALUES ($1, $2, $3, $4)
 			ON CONFLICT DO NOTHING
-		`, pollID, userUID, idx); err != nil {
+		`, pollID, userUID, idx, votedAt); err != nil {
 			return nil, err
+		}
+		if !allowMultiple {
+			break
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -226,15 +294,15 @@ func (s *PostgresStore) ClosePoll(ctx context.Context, pollID, _ string) (*model
 
 func (s *PostgresStore) CreateScheduledMessage(ctx context.Context, sm *models.ScheduledMessage) error {
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO scheduled_messages (id, owner_uid, channel_id, channel_type, payload_json, send_at, status)
-		VALUES ($1, $2, $3, $4, $5, $6, 'pending')
+		INSERT INTO scheduled_messages (id, owner_uid, channel_id, channel_type, payload_json, send_at, repeat_period_sec, silent, status)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')
 		RETURNING created_at
-	`, sm.ID, sm.OwnerUID, sm.ChannelID, sm.ChannelType, sm.PayloadJSON, sm.SendAt).Scan(&sm.CreatedAt)
+	`, sm.ID, sm.OwnerUID, sm.ChannelID, sm.ChannelType, sm.PayloadJSON, sm.SendAt, sm.RepeatPeriodSec, sm.Silent).Scan(&sm.CreatedAt)
 }
 
 func (s *PostgresStore) ListScheduledMessages(ctx context.Context, ownerUID string) ([]models.ScheduledMessage, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, owner_uid, channel_id, channel_type, payload_json, send_at, status, error_message, created_at, sent_at
+		SELECT id, owner_uid, channel_id, channel_type, payload_json, send_at, COALESCE(repeat_period_sec, 0), COALESCE(silent, FALSE), status, error_message, created_at, sent_at
 		FROM scheduled_messages
 		WHERE owner_uid = $1 AND status = 'pending'
 		ORDER BY send_at ASC LIMIT 100
@@ -246,7 +314,7 @@ func (s *PostgresStore) ListScheduledMessages(ctx context.Context, ownerUID stri
 	out := make([]models.ScheduledMessage, 0)
 	for rows.Next() {
 		var sm models.ScheduledMessage
-		if err := rows.Scan(&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt); err != nil {
+		if err := rows.Scan(&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.RepeatPeriodSec, &sm.Silent, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt); err != nil {
 			return nil, err
 		}
 		out = append(out, sm)
@@ -272,7 +340,7 @@ func (s *PostgresStore) ListDueScheduledMessages(ctx context.Context, limit int)
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, owner_uid, channel_id, channel_type, payload_json, send_at, status, error_message, created_at, sent_at
+		SELECT id, owner_uid, channel_id, channel_type, payload_json, send_at, COALESCE(repeat_period_sec, 0), COALESCE(silent, FALSE), status, error_message, created_at, sent_at
 		FROM scheduled_messages
 		WHERE status = 'pending' AND send_at <= NOW()
 		ORDER BY send_at ASC LIMIT $1
@@ -284,7 +352,7 @@ func (s *PostgresStore) ListDueScheduledMessages(ctx context.Context, limit int)
 	out := make([]models.ScheduledMessage, 0)
 	for rows.Next() {
 		var sm models.ScheduledMessage
-		if err := rows.Scan(&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt); err != nil {
+		if err := rows.Scan(&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.RepeatPeriodSec, &sm.Silent, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt); err != nil {
 			return nil, err
 		}
 		out = append(out, sm)

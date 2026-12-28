@@ -2072,7 +2072,24 @@ type apiGranularBannedRights struct {
 	SendVoices      bool `json:"send_voices,omitempty"`
 	SendDocs        bool `json:"send_docs,omitempty"`
 	SendPlain       bool `json:"send_plain,omitempty"`
+	EditRank        bool `json:"edit_rank,omitempty"`
 	UntilDate       int  `json:"until_date,omitempty"`
+}
+
+func rawBannedRightsHasKey(raw json.RawMessage, rawStr *string, keys ...string) bool {
+	var m map[string]any
+	if len(raw) > 0 && string(raw) != "null" {
+		_ = json.Unmarshal(raw, &m)
+	}
+	if m == nil && rawStr != nil && strings.TrimSpace(*rawStr) != "" {
+		_ = json.Unmarshal([]byte(*rawStr), &m)
+	}
+	for _, k := range keys {
+		if _, ok := m[k]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeGranularBannedRights(raw json.RawMessage, rawStr *string, untilUnix *int64) (string, bool, *time.Time) {
@@ -2114,6 +2131,7 @@ func normalizeGranularBannedRights(raw json.RawMessage, rawStr *string, untilUni
 		SendVoices:      boolKey("send_voices", "sendVoices"),
 		SendDocs:        boolKey("send_docs", "sendDocs"),
 		SendPlain:       boolKey("send_plain", "sendPlain"),
+		EditRank:        boolKey("edit_rank", "editRank"),
 	}
 	var untilVal int64
 	if untilUnix != nil && *untilUnix > 0 {
@@ -2138,7 +2156,7 @@ func normalizeGranularBannedRights(raw json.RawMessage, rawStr *string, untilUni
 		s.SendGifs || s.SendGames || s.SendInline || s.EmbedLinks || s.SendPolls ||
 		s.ChangeInfo || s.InviteUsers || s.PinMessages || s.ManageTopics ||
 		s.SendPhotos || s.SendVideos || s.SendRoundvideos || s.SendAudios ||
-		s.SendVoices || s.SendDocs || s.SendPlain
+		s.SendVoices || s.SendDocs || s.SendPlain || s.EditRank
 	if !hasAny {
 		return "", false, nil
 	}
@@ -2155,6 +2173,10 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	isSysAdmin := models.IsAdminRole(claims.Role)
+	if !isSysAdmin && (!s.store.IsGroupMember(r.Context(), gid, claims.UID) || s.store.IsGroupBanned(r.Context(), gid, claims.UID)) {
+		writeErr(w, http.StatusForbidden, "only owner or admin can update group settings")
+		return
+	}
 	isOwner := grp.OwnerUID == claims.UID
 	if !isOwner && !isSysAdmin {
 		if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) {
@@ -2187,6 +2209,7 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 		ParticipantsHidden      *bool           `json:"participants_hidden"`
 		SignaturesEnabled       *bool           `json:"signatures_enabled"`
 		JoinRequestRequired     *bool           `json:"join_request_required"`
+		AllowMemberEditRank     *bool           `json:"allow_member_edit_rank"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -2261,6 +2284,20 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 	hasDefaultBannedPatch := (len(req.DefaultBannedRights) > 0 && string(req.DefaultBannedRights) != "null") || req.DefaultBannedRightsJSON != nil
 	if hasDefaultBannedPatch {
 		brJSON, mutedFromRights, _ := normalizeGranularBannedRights(req.DefaultBannedRights, req.DefaultBannedRightsJSON, nil)
+		// Preserve allow_member_edit_rank=false when caller patches unrelated default_banned_rights without specifying edit_rank/editRank.
+		if req.AllowMemberEditRank == nil && !grp.AllowMemberEditRank && !rawBannedRightsHasKey(req.DefaultBannedRights, req.DefaultBannedRightsJSON, "edit_rank", "editRank") {
+			brMap := map[string]any{}
+			if strings.TrimSpace(brJSON) != "" {
+				_ = json.Unmarshal([]byte(brJSON), &brMap)
+			}
+			if brMap == nil {
+				brMap = map[string]any{}
+			}
+			brMap["edit_rank"] = true
+			if b, mErr := json.Marshal(brMap); mErr == nil {
+				brJSON = string(b)
+			}
+		}
 		isMutedAll := mutedFromRights
 		if req.IsMutedAll != nil {
 			isMutedAll = *req.IsMutedAll || mutedFromRights
@@ -2341,6 +2378,11 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 	}
 	if req.ParticipantsHidden != nil || req.SignaturesEnabled != nil || req.JoinRequestRequired != nil {
 		if ex, err := s.store.UpdateGroupV33Flags(r.Context(), gid, req.ParticipantsHidden, req.SignaturesEnabled, req.JoinRequestRequired); err == nil {
+			updated = ex
+		}
+	}
+	if req.AllowMemberEditRank != nil {
+		if ex, err := s.store.SetGroupAllowMemberEditRank(r.Context(), gid, *req.AllowMemberEditRank); err == nil && ex != nil {
 			updated = ex
 		}
 	}
@@ -2501,6 +2543,7 @@ func (s *Server) handleJoinGroupByInvite(w http.ResponseWriter, r *http.Request)
 	}
 	s.hub.JoinGroupOnline(claims.UID, g.GroupID)
 	_ = s.hub.AddSubscribers(r.Context(), g.GroupID, models.ChannelTypeGroup, []string{claims.UID})
+	s.deliverGroupWelcomeMessages(r.Context(), g.GroupID, claims.UID)
 	updated, _ := s.store.GetGroup(r.Context(), g.GroupID)
 	sanitized := s.sanitizeGroupForViewer(r.Context(), claims, updated)
 	s.hydrateGroupMedia(sanitized)
@@ -2548,6 +2591,11 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		if !dissolved && newOwnerUID != "" {
+			nowPending := time.Now().UTC()
+			_ = s.store.SetGroupPendingCreator(r.Context(), gid, newOwnerUID, &nowPending)
+			s.emitGroupCreatorServiceMessage(r.Context(), gid, targetUID, newOwnerUID, "new_creator_pending")
 		}
 	} else {
 		_ = s.store.RemoveGroupMember(r.Context(), gid, targetUID)

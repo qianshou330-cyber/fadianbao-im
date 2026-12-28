@@ -4,6 +4,7 @@ import { getActions, withGlobal } from '../../../global';
 import type { ApiChat, ApiUser } from '../../../api/types';
 import type { TabState } from '../../../global/types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { getUserFirstOrLastName } from '../../../global/helpers';
 import { getPeerTitle } from '../../../global/helpers/peers';
 import { selectCanEditRank, selectChat, selectUser } from '../../../global/selectors';
@@ -43,10 +44,18 @@ const EditRankModal = ({
   const { closeEditRankModal, editChatParticipantRank } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowMemberTags = fdbFlags.isAllowed('allow_member_tags');
 
-  const isOpen = Boolean(modal);
+  const isOpen = Boolean(modal) && allowMemberTags;
   const renderingModal = useCurrentOrPrev(modal);
   const [rank, setRank] = useState('');
+
+  useEffect(() => {
+    if (modal && !allowMemberTags) {
+      closeEditRankModal();
+    }
+  }, [modal, allowMemberTags, closeEditRankModal]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -66,7 +75,7 @@ const EditRankModal = ({
   } = renderingModal || {};
   const initialRank = (renderingModal?.rank || '').slice(0, MAX_RANK_LENGTH);
   const shouldShowBadge = Boolean(rank || isAdmin || isOwner);
-  const isSubmitDisabled = !canEditRank || rank === initialRank;
+  const isSubmitDisabled = !allowMemberTags || !canEditRank || rank === initialRank;
 
   const handleSubmit = useLastCallback(() => {
     if (isSubmitDisabled) return;

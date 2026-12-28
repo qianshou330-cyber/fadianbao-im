@@ -79,6 +79,13 @@ export interface FdbFeatureFlags {
   allow_custom_proxy: boolean;
   allow_cloud_drafts: boolean;
   allow_channel_comments: boolean;
+  // v4.6.21 (Round 29 -> 70 total boolean flags + 2 policies = 72 keys)
+  allow_welcome_messages: boolean;
+  allow_member_tags: boolean;
+  allow_poll_extensions: boolean;
+  allow_repeat_scheduled: boolean;
+  allow_group_call_comments: boolean;
+  allow_ai_tools: boolean;
 }
 
 export interface FdbAvailableEffectConfig {
@@ -156,6 +163,12 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_custom_proxy: false,
   allow_cloud_drafts: true,
   allow_channel_comments: true,
+  allow_welcome_messages: true,
+  allow_member_tags: true,
+  allow_poll_extensions: true,
+  allow_repeat_scheduled: true,
+  allow_group_call_comments: true,
+  allow_ai_tools: false,
 };
 
 // Call & global policy flags are governed explicitly instead of generic admin_bypass_flags.
@@ -167,6 +180,7 @@ export const NO_ADMIN_BYPASS_FLAGS = new Set<keyof FdbFeatureFlags>([
   'enable_screenshot_notify',
   'allow_voice_transcription',
   'allow_custom_proxy',
+  'allow_ai_tools',
 ]);
 
 function normalizeVoiceCallPolicy(raw?: string): VoiceCallPolicy | undefined {
@@ -221,6 +235,8 @@ export interface FdbFeatureSnapshot {
   directUploadConcurrency: number;
   directUploadBaseUrl: string;
   availableEffects?: FdbAvailableEffectConfig[];
+  aiApiConfigured: boolean;
+  aiComposeEnabled: boolean;
 }
 
 export interface FdbFeatureSyncPayload extends FdbFeatureSnapshot {
@@ -258,6 +274,8 @@ class FdbFeatureFlagStore {
   private directUploadConcurrency = 4;
   private directUploadBaseUrl = '';
   private availableEffects?: FdbAvailableEffectConfig[];
+  private aiApiConfigured = false;
+  private aiComposeEnabled = false;
   private listeners = new Set<Listener>();
   private broadcastHandler?: BroadcastHandler;
 
@@ -292,6 +310,8 @@ class FdbFeatureFlagStore {
       directUploadConcurrency: this.directUploadConcurrency,
       directUploadBaseUrl: this.directUploadBaseUrl,
       availableEffects: this.availableEffects,
+      aiApiConfigured: this.aiApiConfigured,
+      aiComposeEnabled: this.isAiComposeEnabled(),
     };
   }
 
@@ -351,6 +371,14 @@ class FdbFeatureFlagStore {
     if (typeof snap.directUploadBaseUrl === 'string') this.directUploadBaseUrl = normalizeBaseUrl(snap.directUploadBaseUrl);
     if (Array.isArray(snap.availableEffects)) {
       this.availableEffects = snap.availableEffects;
+    }
+    if (typeof snap.aiApiConfigured === 'boolean') {
+      this.aiApiConfigured = snap.aiApiConfigured;
+    }
+    if (typeof snap.aiComposeEnabled === 'boolean') {
+      this.aiComposeEnabled = snap.aiComposeEnabled && this.isAllowed('allow_ai_tools');
+    } else if (!this.isAllowed('allow_ai_tools')) {
+      this.aiComposeEnabled = false;
     }
     setLocalCacheEnabled(!this.isAllowed('global_protect_content'));
     this.notify(!options?.fromBroadcast);
@@ -436,6 +464,10 @@ class FdbFeatureFlagStore {
     return this.isAllowed(key);
   }
 
+  public isAiComposeEnabled(): boolean {
+    return this.isAllowed('allow_ai_tools') && this.aiComposeEnabled;
+  }
+
   public setCurrentRole(role?: string) {
     const next = role || 'member';
     const hadServerIsAdmin = this.serverIsAdmin !== undefined;
@@ -482,6 +514,8 @@ class FdbFeatureFlagStore {
     direct_upload_base_url?: string;
     fdb_direct_upload_base_url?: string;
     available_effects?: FdbAvailableEffectConfig[];
+    ai_api_configured?: boolean;
+    ai_compose_enabled?: boolean;
   }) {
     if (!settings) return;
     if (settings.registration_mode) {
@@ -596,6 +630,16 @@ class FdbFeatureFlagStore {
     if (Array.isArray(settings.available_effects)) {
       this.availableEffects = settings.available_effects;
     }
+    if (typeof settings.ai_api_configured === 'boolean') {
+      this.aiApiConfigured = settings.ai_api_configured;
+    }
+    if (typeof settings.ai_compose_enabled === 'boolean') {
+      this.aiComposeEnabled = settings.ai_compose_enabled && this.isAllowed('allow_ai_tools');
+    } else if (!this.isAllowed('allow_ai_tools')) {
+      this.aiComposeEnabled = false;
+    } else if (typeof settings.ai_api_configured === 'boolean' || settings.features?.allow_ai_tools !== undefined) {
+      this.aiComposeEnabled = this.isAllowed('allow_ai_tools') && this.aiApiConfigured;
+    }
     // Automatically disable & wipe IndexedDB local cache when high-security anti-leak mode is active!
     setLocalCacheEnabled(!this.isAllowed('global_protect_content'));
     this.notify(true);
@@ -659,6 +703,8 @@ class FdbFeatureFlagStore {
         direct_upload_base_url?: string;
         fdb_direct_upload_base_url?: string;
         available_effects?: FdbAvailableEffectConfig[];
+        ai_api_configured?: boolean;
+        ai_compose_enabled?: boolean;
       } = {
         ...(data?.settings && typeof data.settings === 'object' ? data.settings : {}),
       };
@@ -756,6 +802,12 @@ class FdbFeatureFlagStore {
       } else if (typeof data?.cdn_base_url === 'string') {
         merged.cdn_base_url = data.cdn_base_url;
       }
+      if (typeof data?.ai_api_configured === 'boolean') {
+        merged.ai_api_configured = data.ai_api_configured;
+      }
+      if (typeof data?.ai_compose_enabled === 'boolean') {
+        merged.ai_compose_enabled = data.ai_compose_enabled;
+      }
       if (Object.keys(merged).length > 0) {
         this.applyServerSettings(merged);
       }
@@ -804,6 +856,7 @@ export function useFdbFeatureFlags() {
   const canAcceptIncomingVoiceCall = (): boolean => fdbFeatureFlags.canAcceptIncomingVoiceCall();
   const shouldHideMemberRevoke = (): boolean => fdbFeatureFlags.shouldHideMemberRevoke();
   const isCurrentUserAdmin = (): boolean => fdbFeatureFlags.isCurrentUserAdmin();
+  const isAiComposeEnabled = (): boolean => fdbFeatureFlags.isAiComposeEnabled();
 
   return {
     flags: snap.flags,
@@ -826,11 +879,14 @@ export function useFdbFeatureFlags() {
     storyArchiveRetentionDays: snap.storyArchiveRetentionDays,
     storyDefaultNoForwards: snap.storyDefaultNoForwards,
     availableEffects: snap.availableEffects,
+    aiApiConfigured: snap.aiApiConfigured,
+    aiComposeEnabled: snap.aiComposeEnabled,
     isAllowed,
     isEnabled: isAllowed,
     isCurrentUserAdmin,
     canAcceptIncomingVoiceCall,
     shouldHideMemberRevoke,
+    isAiComposeEnabled,
   };
 }
 

@@ -543,6 +543,34 @@ func (g *Gateway) mapServiceAuditMessage(ctx context.Context, audit *models.Audi
 		action = &tg.MessageActionSetChatTheme{
 			Theme: &tg.ChatTheme{Emoticon: strings.TrimSpace(emo)},
 		}
+	case "change_creator":
+		newCreatorUID, _ := payload["new_creator_uid"].(string)
+		newCreatorTGID := g.idMap.UserID(ctx, g.store, newCreatorUID)
+		if newCreatorUID != "" {
+			if u, err := g.store.GetUserByUID(ctx, newCreatorUID); err == nil && u != nil {
+				users = append(users, g.mapUser(ctx, u, viewerUID, u.UID == viewerUID))
+			}
+		}
+		action = &tg.MessageActionChangeCreator{NewCreatorID: newCreatorTGID}
+	case "new_creator_pending":
+		newCreatorUID, _ := payload["new_creator_uid"].(string)
+		newCreatorTGID := g.idMap.UserID(ctx, g.store, newCreatorUID)
+		if newCreatorUID != "" {
+			if u, err := g.store.GetUserByUID(ctx, newCreatorUID); err == nil && u != nil {
+				users = append(users, g.mapUser(ctx, u, viewerUID, u.UID == viewerUID))
+			}
+		}
+		action = &tg.MessageActionNewCreatorPending{NewCreatorID: newCreatorTGID}
+	case "suggest_birthday":
+		bday := tg.Birthday{}
+		if bm, ok := payload["birthday"].(map[string]any); ok {
+			bday.Day = int(asFloat(bm["day"]))
+			bday.Month = int(asFloat(bm["month"]))
+			if y := int(asFloat(bm["year"])); y > 0 {
+				bday.SetYear(y)
+			}
+		}
+		action = &tg.MessageActionSuggestBirthday{Birthday: bday}
 	case "chat_edit_photo":
 		var photo tg.PhotoClass = &tg.PhotoEmpty{ID: 0}
 		avatarURLStr, _ := payload["avatar_url"].(string)
@@ -1100,6 +1128,9 @@ func (g *Gateway) handleChannelsInviteToChannel(
 		for _, u := range addUIDs {
 			g.hub.JoinGroupOnline(u, gid)
 		}
+	}
+	for _, u := range addUIDs {
+		g.deliverWelcomeMessagesOnJoin(ctx, gid, u)
 	}
 
 	svcMsgID := uuid.NewString()

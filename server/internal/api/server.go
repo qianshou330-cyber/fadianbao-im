@@ -148,6 +148,12 @@ type Server struct {
 	ossDeadQuarantine      map[string]time.Time
 	sfuMu                  sync.RWMutex
 	sfuClient              *sfu.Client
+	aiRateMu               sync.Mutex
+	aiRateMap              map[string][]time.Time
+	groupCallCommentRateMu sync.Mutex
+	groupCallCommentRate   map[string][]time.Time
+	round29HookMu          sync.RWMutex
+	round29Hooks           Round29MTProtoHooks
 }
 
 func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
@@ -573,6 +579,8 @@ func (s *Server) routes() chi.Router {
 		s.mountV34Routes(pr)
 		// v4.1 (Round 5) user profile privacy & 1v1 protect_content routes
 		s.mountV41UserRoutes(pr)
+		// v4.6.21 (Round 29) blog parity & private AI routes
+		s.mountRound29Routes(pr)
 
 		// Standalone Admin Panel routes
 		pr.Group(func(ar chi.Router) {
@@ -619,6 +627,7 @@ func (s *Server) routes() chi.Router {
 			s.mountAdminV3Routes(ar)
 			s.mountAdminV33Routes(ar)
 			s.mountAdminV41Routes(ar)
+			s.mountAdminRound29Routes(ar)
 		})
 	})
 
@@ -925,11 +934,16 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		"story_max_video_sec":            pubSettings.StoryMaxVideoSec,
 		"story_archive_retention_days":   pubSettings.StoryArchiveRetentionDays,
 		"story_default_noforwards":       pubSettings.StoryDefaultNoForwards,
-		"translate_api_configured":       strings.TrimSpace(settings.TranslateAPIURL) != "",
-		"vapid_public_key":               s.ensureVAPIDPublicKey(r.Context()),
-		"login_logo_tgs_url":             resolvedLogoURL,
-		"fdb_miniapp_insecure_hosts":     CollectMiniAppInsecureHosts(r.Context(), s.store),
-		"available_effects":              models.BuiltinMessageEffectsIfEnabled(effectiveFeatures.AllowMessageEffects),
+		"translate_api_configured":         strings.TrimSpace(settings.TranslateAPIURL) != "",
+		"ai_api_configured":                models.HasEffectiveAIConfig(settings),
+		"ai_compose_enabled":               effectiveFeatures.AllowAITools && models.HasEffectiveAIConfig(settings),
+		"poll_answers_max":                 MaxPollOptions,
+		"chat_participant_rank_length_max": models.MaxMemberRankRunes,
+		"welcome_messages_max":             models.MaxWelcomeMessagesPerGroup,
+		"vapid_public_key":                 s.ensureVAPIDPublicKey(r.Context()),
+		"login_logo_tgs_url":               resolvedLogoURL,
+		"fdb_miniapp_insecure_hosts":       CollectMiniAppInsecureHosts(r.Context(), s.store),
+		"available_effects":                models.BuiltinMessageEffectsIfEnabled(effectiveFeatures.AllowMessageEffects),
 	})
 }
 
@@ -1725,6 +1739,7 @@ func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, uid := range allowedUIDs {
 		s.hub.JoinGroupOnline(uid, groupID)
+		s.deliverGroupWelcomeMessages(r.Context(), groupID, uid)
 	}
 	g, err = s.store.GetGroup(r.Context(), groupID)
 	if err != nil {
@@ -3194,6 +3209,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			realNickname = u.Nickname
 		}
 		sanitizeClientMessagePayload(req.Payload, realNickname)
+		if msgType != models.MsgTypePoll {
+			delete(req.Payload, "poll")
+			delete(req.Payload, "poll_id")
+		}
 		req.Payload["from_uid"] = claims.UID
 		if req.TopicID != "" {
 			req.Payload["topic_id"] = req.TopicID
@@ -3226,6 +3245,12 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if msgType == models.MsgTypePoll {
+		writeErr(w, http.StatusBadRequest, "请使用 /api/v1/polls 创建投票")
+		return
+	}
+	delete(req.Payload, "poll")
+	delete(req.Payload, "poll_id")
 	if schedWhenOnline {
 		// Peer is already online (or self/group chat): deliver immediately and clear pending marker.
 		delete(req.Payload, "schedule_when_online")
@@ -3862,6 +3887,11 @@ func findBareDomainURL(text string) string {
 	return ""
 }
 
+// TextOrEntitiesContainURL reports whether text or any entity map contains a URL/link.
+func TextOrEntitiesContainURL(text string, entities any) bool {
+	return textOrEntitiesContainURL(text, entities)
+}
+
 func textOrEntitiesContainURL(text string, entities any) bool {
 	lower := strings.ToLower(text)
 	if strings.Contains(lower, "http://") || strings.Contains(lower, "https://") || strings.Contains(lower, "www.") {
@@ -3874,13 +3904,19 @@ func textOrEntitiesContainURL(text string, entities any) bool {
 		if em == nil {
 			return false
 		}
-		et := strings.ToLower(strings.TrimSpace(firstStringField(em, "type")))
-		switch et {
-		case "url", "text_link", "texturl", "text_url", "messageentityurl", "messageentitytexturl":
-			return true
-		}
-		if strings.TrimSpace(firstStringField(em, "url", "href")) != "" {
-			return true
+		for k, v := range em {
+			if strings.EqualFold(k, "type") || strings.EqualFold(k, "t") {
+				if s, ok := v.(string); ok {
+					switch strings.ToLower(strings.TrimSpace(s)) {
+					case "url", "text_link", "texturl", "text_url", "messageentityurl", "messageentitytexturl":
+						return true
+					}
+				}
+			} else if strings.EqualFold(k, "url") || strings.EqualFold(k, "href") {
+				if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+					return true
+				}
+			}
 		}
 		return false
 	}
@@ -7749,6 +7785,13 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		EnableScreenshotNotify      *bool           `json:"enable_screenshot_notify"`
 		DirectOSSUploadEnabled      *bool           `json:"direct_oss_upload_enabled"`
 		OSSUploadEndpoint           *string         `json:"oss_upload_endpoint"`
+		AIAPIURL                    *string         `json:"ai_api_url"`
+		AIAPIKey                    *string         `json:"ai_api_key"`
+		AIAPIKeyClear               bool            `json:"ai_api_key_clear"`
+		AIModel                     *string         `json:"ai_model"`
+		AIFallbackToTranslate       *bool           `json:"ai_fallback_to_translate"`
+		AIDailyLimit                *int            `json:"ai_daily_limit"`
+		AIRPMLimit                  *int            `json:"ai_rpm_limit"`
 	}
 	if err := json.Unmarshal(rawBody, &patch); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -7890,6 +7933,35 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		cur.OSSUploadEndpoint = validated
+	}
+	if patch.AIAPIURL != nil {
+		u, err := s.validateAdminExternalURL(*patch.AIAPIURL, "AI 大模型 API 地址")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cur.AIAPIURL = u
+	}
+	if patch.AIAPIKeyClear {
+		cur.AIAPIKey = ""
+	} else if patch.AIAPIKey != nil {
+		trimmedKey := strings.TrimSpace(*patch.AIAPIKey)
+		if trimmedKey != "" && !strings.Contains(trimmedKey, "***") {
+			cur.AIAPIKey = trimmedKey
+		}
+	}
+	if patch.AIModel != nil {
+		cur.AIModel = strings.TrimSpace(*patch.AIModel)
+	}
+	if patch.AIFallbackToTranslate != nil {
+		v := *patch.AIFallbackToTranslate
+		cur.AIFallbackToTranslate = &v
+	}
+	if patch.AIDailyLimit != nil {
+		cur.AIDailyLimit = models.ClampAIDailyLimit(*patch.AIDailyLimit)
+	}
+	if patch.AIRPMLimit != nil {
+		cur.AIRPMLimit = models.ClampAIRPMLimit(*patch.AIRPMLimit)
 	}
 	if patch.StoryDailyLimit != nil {
 		cur.StoryDailyLimit = models.ClampStoryDailyLimit(*patch.StoryDailyLimit)

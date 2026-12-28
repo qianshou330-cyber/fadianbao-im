@@ -7,6 +7,7 @@ import type { MethodArgs, Methods } from '../../api/gramjs/methods/types';
 import type { ApiInitialArgs, ApiOnProgress } from '../../api/types';
 import type { GlobalState } from '../../global/types';
 
+import { createMessageStore } from '../../global/reducers/messages';
 import { selectTabState } from '../../global/selectors';
 import {
   fdbFeatureFlags,
@@ -252,6 +253,86 @@ export function subscribeToMultitabBroadcastChannel() {
   localDbChannel.addEventListener('message', handleLocalDbMessage);
 }
 
+export function mergeGlobalDiff(oldGlobal: GlobalState, diff: any): GlobalState {
+  const merged = deepMerge(oldGlobal, diff);
+  const diffByChatId = diff?.messages?.byChatId;
+  if (!diffByChatId || typeof diffByChatId !== 'object' || !merged?.messages?.byChatId) {
+    return merged;
+  }
+
+  let nextByChatId = merged.messages.byChatId;
+  let didMutateByChatId = false;
+
+  for (const chatId of Object.keys(diffByChatId)) {
+    const chatDiff = diffByChatId[chatId];
+    if (!chatDiff || chatDiff.__delete || chatDiff.__deleteAllChildren) continue;
+
+    const store = nextByChatId[chatId];
+    if (!store || typeof store !== 'object') continue;
+
+    const base = createMessageStore();
+    let nextStore = store;
+    let storeChanged = false;
+
+    if (
+      !store.byId || !store.ephemeralById || !store.anchoredById
+      || !store.threadsById || !store.summaryById
+    ) {
+      nextStore = {
+        ...base,
+        ...store,
+        byId: store.byId || base.byId,
+        ephemeralById: store.ephemeralById || base.ephemeralById,
+        anchoredById: store.anchoredById || base.anchoredById,
+        threadsById: store.threadsById || base.threadsById,
+        summaryById: store.summaryById || base.summaryById,
+      };
+      storeChanged = true;
+    }
+
+    for (const mapKey of ['byId', 'ephemeralById', 'anchoredById'] as const) {
+      const diffMap = chatDiff[mapKey];
+      const currentMap = nextStore[mapKey];
+      if (!diffMap || typeof diffMap !== 'object' || !currentMap) continue;
+
+      let sanitizedMap: Record<number, any> | undefined;
+      for (const msgIdKey of Object.keys(diffMap)) {
+        const msg = (currentMap as Record<string, any>)[msgIdKey];
+        if (msg && (msg.id === undefined || !msg.content)) {
+          if (!sanitizedMap) {
+            sanitizedMap = { ...currentMap };
+          }
+          delete (sanitizedMap as Record<string, any>)[msgIdKey];
+        }
+      }
+      if (sanitizedMap) {
+        nextStore = { ...nextStore, [mapKey]: sanitizedMap };
+        storeChanged = true;
+      }
+    }
+
+    if (storeChanged) {
+      if (!didMutateByChatId) {
+        nextByChatId = { ...nextByChatId };
+        didMutateByChatId = true;
+      }
+      nextByChatId[chatId] = nextStore;
+    }
+  }
+
+  if (!didMutateByChatId) {
+    return merged;
+  }
+
+  return {
+    ...merged,
+    messages: {
+      ...merged.messages,
+      byChatId: nextByChatId,
+    },
+  };
+}
+
 export function handleMessage({ data }: { data: BroadcastChannelMessage }) {
   if (!data) return;
 
@@ -271,7 +352,7 @@ export function handleMessage({ data }: { data: BroadcastChannelMessage }) {
       if (!isFirstGlobalResolved) return;
       const { diff } = data;
       const oldGlobal = getGlobal();
-      const global = deepMerge(oldGlobal, diff);
+      const global = mergeGlobalDiff(oldGlobal, diff);
 
       // @ts-ignore
       global.DEBUG_randomId = oldGlobal.DEBUG_randomId;

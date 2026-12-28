@@ -1043,11 +1043,9 @@ addActionHandler('openQuickChatPicker', (global, actions, payload): ActionReturn
 
 addTabStateResetterAction('closeQuickChatPicker', 'isQuickChatPickerOpen');
 
-addActionHandler('openCocoonModal', (global, actions, payload): ActionReturnType => {
-  const { tabId = getCurrentTabId() } = payload || {};
-  return updateTabState(global, {
-    isCocoonModalOpen: true,
-  }, tabId);
+addActionHandler('openCocoonModal', (): ActionReturnType => {
+  // Neutralized on FaDianBao private server (zero official Telegram / Cocoon links)
+  return undefined;
 });
 
 addTabStateResetterAction('closeCocoonModal', 'isCocoonModalOpen');

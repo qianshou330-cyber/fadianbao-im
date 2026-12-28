@@ -8,7 +8,7 @@ import { MAIN_THREAD_ID } from '../../api/types';
 import { ManagementScreens } from '../../types';
 
 import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
-import { COCOON_EMOJI_ID, SERVICE_NOTIFICATIONS_USER_ID } from '../../config';
+import { SERVICE_NOTIFICATIONS_USER_ID } from '../../config';
 import { requestMeasure, requestNextMutation } from '../../lib/fasterdom/fasterdom';
 import {
   getHasAdminRight,
@@ -134,7 +134,6 @@ const HeaderActions = ({
     setSettingOption,
     setViewForumAsMessages,
     openFrozenAccountModal,
-    openCocoonModal,
   } = getActions();
   const menuButtonRef = useRef<HTMLButtonElement>();
 
@@ -231,10 +230,6 @@ const HeaderActions = ({
 
   const handleChangeLanguage = useLastCallback(() => {
     openChatLanguageModal({ chatId });
-  });
-
-  const handleCocoonClick = useLastCallback(() => {
-    openCocoonModal();
   });
 
   const handleDoNotTranslate = useLastCallback(() => {

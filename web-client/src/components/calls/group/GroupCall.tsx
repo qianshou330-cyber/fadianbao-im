@@ -10,7 +10,9 @@ import type {
 } from '../../../lib/vibecalls';
 import type { VideoParticipant } from './hooks/useGroupCallVideoLayout';
 
+import { fdbClient, type GroupCallCommentItem } from '../../../api/fadianbao/client';
 import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
+import { dispatchFdbMethod } from '../../../api/fadianbao/methods';
 import { IS_SCREENSHARE_SUPPORTED } from '../../../lib/vibecalls';
 import { selectChat, selectTabState } from '../../../global/selectors';
 import {
@@ -136,6 +138,14 @@ const GroupCall = ({
   const allowGroupCall = fdbFlags.isAllowed('allow_group_call');
   const allowVideoCall = fdbFlags.isAllowed('allow_video_call');
   const allowScreenShare = fdbFlags.isAllowed('allow_screen_share');
+  const allowGroupCallComments = fdbFlags.isAllowed('allow_group_call_comments');
+
+  const [isCommentsOpen, setIsCommentsOpen] = useState(false);
+  const [commentDraft, setCommentDraft] = useState('');
+  const [isSendingComment, setIsSendingComment] = useState(false);
+  const [comments, setComments] = useState<GroupCallCommentItem[]>(() => (
+    allowGroupCallComments ? fdbClient.getGroupCallComments(groupCallId) : []
+  ));
 
   const hasVideo = meParticipant?.hasVideoStream;
   const hasPresentation = meParticipant?.hasPresentationStream;
@@ -143,6 +153,33 @@ const GroupCall = ({
   const isConnecting = connectionState !== 'connected';
   const canSelfUnmute = meParticipant?.canSelfUnmute;
   const canRequestToSpeak = !canSelfUnmute && !hasAudioStream;
+
+  useEffect(() => {
+    if (!allowGroupCallComments || !groupCallId) {
+      setIsCommentsOpen(false);
+      setCommentDraft('');
+      setComments([]);
+      return undefined;
+    }
+    let cancelled = false;
+    setComments(fdbClient.getGroupCallComments(groupCallId));
+    const unsubscribe = fdbClient.subscribeGroupCallComments((updatedCallId, nextComments) => {
+      if (!cancelled && updatedCallId === groupCallId) {
+        setComments(nextComments);
+      }
+    });
+    void dispatchFdbMethod('fetchGroupCallComments', [{ callId: groupCallId, limit: 60 }])
+      .then(() => {
+        if (!cancelled) {
+          setComments(fdbClient.getGroupCallComments(groupCallId));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [allowGroupCallComments, groupCallId]);
 
   useEffect(() => {
     if (!allowGroupCall) {
@@ -231,6 +268,43 @@ const GroupCall = ({
   const handleToggleGroupCallPresentation = useLastCallback(() => {
     if (!hasPresentation && !allowScreenShare) return;
     toggleGroupCallPresentation();
+  });
+
+  const handleToggleComments = useLastCallback(() => {
+    if (!allowGroupCallComments) return;
+    setIsCommentsOpen((prev) => !prev);
+  });
+
+  const handleSendCommentText = useLastCallback(async (rawText: string) => {
+    if (!allowGroupCallComments || isSendingComment) return;
+    const text = rawText.trim();
+    if (!text) return;
+    setIsSendingComment(true);
+    try {
+      await dispatchFdbMethod('sendGroupCallMessage', [{
+        call: { id: groupCallId },
+        message: { text },
+      }]);
+      if (rawText === commentDraft) {
+        setCommentDraft('');
+      }
+    } finally {
+      setIsSendingComment(false);
+    }
+  });
+
+  const handleCommentSubmit = useLastCallback((e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    void handleSendCommentText(commentDraft);
+  });
+
+  const handleDeleteComment = useLastCallback((commentId: string, commentFromUid?: string) => {
+    const isOwnComment = Boolean(fdbClient.currentUser?.uid) && commentFromUid === fdbClient.currentUser?.uid;
+    if (!isAdmin && !isOwnComment) return;
+    void dispatchFdbMethod('deleteGroupCallMessages', [{
+      call: { id: groupCallId },
+      messageIds: [commentId],
+    }]);
   });
 
   const canPinVideo = videoParticipants.length > 1 && !isMobile;
@@ -477,6 +551,82 @@ const GroupCall = ({
         })}
       </div>
 
+      {allowGroupCallComments && isCommentsOpen && (
+        <div className={styles.commentsOverlay}>
+          <div className={styles.commentsHeader}>
+            <span className={styles.commentsTitle}>实时弹幕 ({comments.length})</span>
+            <Button
+              round
+              size="tiny"
+              color="translucent"
+              iconName="close"
+              ariaLabel={lang('Close')}
+              onClick={handleToggleComments}
+            />
+          </div>
+          <div className={buildClassName(styles.commentsList, 'custom-scroll')}>
+            {comments.length === 0 ? (
+              <div className={styles.commentsEmpty}>发送一条弹幕或快捷表情互动吧</div>
+            ) : comments.map((comment) => (
+              <div key={comment.id} className={styles.commentItem}>
+                <div className={styles.commentBody}>
+                  <span className={styles.commentAuthor}>
+                    {comment.fromName}
+                    {comment.fromAdmin ? ' · 管理员' : ''}
+                  </span>
+                  <span className={buildClassName(styles.commentText, comment.isEmojiOnly && styles.commentEmoji)}>
+                    {comment.text}
+                  </span>
+                </div>
+                {(isAdmin || (Boolean(fdbClient.currentUser?.uid) && comment.fromUid === fdbClient.currentUser?.uid)) && (
+                  <Button
+                    round
+                    size="tiny"
+                    color="translucent"
+                    iconName="delete"
+                    ariaLabel="删除弹幕"
+                    onClick={() => handleDeleteComment(comment.id, comment.fromUid)}
+                  />
+                )}
+              </div>
+            ))}
+          </div>
+          <div className={styles.commentQuickEmojis}>
+            {['👏', '🔥', '❤️', '😂', '👍'].map((emoji) => (
+              <button
+                key={emoji}
+                type="button"
+                className={styles.commentQuickEmojiButton}
+                disabled={isSendingComment}
+                onClick={() => handleSendCommentText(emoji)}
+              >
+                {emoji}
+              </button>
+            ))}
+          </div>
+          <form className={styles.commentForm} onSubmit={handleCommentSubmit}>
+            <input
+              type="text"
+              className={styles.commentInput}
+              placeholder="发送实时弹幕..."
+              maxLength={200}
+              value={commentDraft}
+              onInput={(e) => setCommentDraft((e.target as HTMLInputElement).value)}
+              disabled={isSendingComment}
+            />
+            <Button
+              round
+              size="tiny"
+              color="primary"
+              type="submit"
+              iconName="send"
+              ariaLabel="发送弹幕"
+              disabled={isSendingComment || !commentDraft.trim()}
+            />
+          </form>
+        </div>
+      )}
+
       <div className={styles.actions}>
         {allowVideoCall && (
           <Button
@@ -514,19 +664,20 @@ const GroupCall = ({
 
         <MicrophoneButton className={styles.actionButton} />
 
-        <Button
-          round
-          size="default"
-          ripple
-          className={buildClassName(
-            styles.actionButton,
-            !hasAudioStream && styles.muted,
-            canRequestToSpeak && styles.canRequestToSpeak,
-          )}
-          ariaLabel={lang('Settings')}
-          disabled
-          iconName="settings-filled"
-        />
+        {allowGroupCallComments && (
+          <Button
+            round
+            size="default"
+            ripple
+            className={buildClassName(
+              styles.actionButton,
+              isCommentsOpen && styles.commentsActiveButton,
+            )}
+            onClick={handleToggleComments}
+            ariaLabel="实时弹幕"
+            iconName="comments"
+          />
+        )}
 
         <Button
           round

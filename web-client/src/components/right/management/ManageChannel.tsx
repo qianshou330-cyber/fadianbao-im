@@ -8,6 +8,7 @@ import type {
 } from '../../../api/types';
 import { ManagementProgress, ManagementScreens } from '../../../types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import {
   getChatAvatarHash, getHasAdminRight, isChatChannel, isChatPublic,
 } from '../../../global/helpers';
@@ -29,6 +30,7 @@ import ConfirmDialog from '../../ui/ConfirmDialog';
 import FloatingActionButton from '../../ui/FloatingActionButton';
 import InputText from '../../ui/InputText';
 import TextArea from '../../ui/TextArea';
+import WelcomeMessagesModal from './WelcomeMessagesModal';
 
 import './Management.scss';
 
@@ -87,6 +89,7 @@ const ManageChannel = ({
   const hasLinkedChat = Boolean(chatFullInfo?.linkedChatId);
 
   const [isDeleteDialogOpen, openDeleteDialog, closeDeleteDialog] = useFlag();
+  const [isWelcomeModalOpen, openWelcomeModal, closeWelcomeModal] = useFlag();
   const [isProfileFieldsTouched, setIsProfileFieldsTouched] = useState(false);
   const [title, setTitle] = useState(currentTitle);
   const [about, setAbout] = useState(currentAbout);
@@ -94,6 +97,11 @@ const ManageChannel = ({
   const [error, setError] = useState<string | undefined>();
   const imageHash = chat && getChatAvatarHash(chat);
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowWelcomeMessages = fdbFlags.isAllowed('allow_welcome_messages');
+  const canManageWelcome = Boolean(
+    chat.isOwner || getHasAdminRight(chat, 'manageWelcomeMessages') || canChangeInfo,
+  );
 
   const hasAutoTranslationAvailable = chat && isChatChannel(chat);
 
@@ -291,6 +299,15 @@ const ManageChannel = ({
               onClick={handleClickRequests}
             />
           )}
+          {allowWelcomeMessages && canManageWelcome && (
+            <Row
+              before={<RowIcon name="message" />}
+              title={lang('EditAdminManageWelcomeMessages')}
+              subtitle="配置新成员加入欢迎语"
+              dividerInset={RowDividerInset.IconRegular}
+              onClick={openWelcomeModal}
+            />
+          )}
           <Row
             before={<RowIcon name="heart-outline" />}
             title={lang('Reactions')}
@@ -368,6 +385,11 @@ const ManageChannel = ({
         confirmLabel={chat.isOwner ? lang('ChannelDelete') : lang('ChannelLeave')}
         confirmHandler={handleDeleteChannel}
         confirmIsDestructive
+      />
+      <WelcomeMessagesModal
+        isOpen={isWelcomeModalOpen}
+        chatId={chat.id}
+        onClose={closeWelcomeModal}
       />
     </div>
   );

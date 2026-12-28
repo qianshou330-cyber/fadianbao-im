@@ -14,6 +14,7 @@ import type {
   GoContact,
   GoForumTopic,
   GoGroup,
+  GoGroupCallComment,
   GoUploadedMedia,
   GoUser,
   GoWSEvent,
@@ -80,9 +81,11 @@ import {
   mapGoTodoToApiMediaTodo,
   mapGoUserToApiUser,
   mapGoUserToPrivateChat,
+  mapGoWelcomeMessageToEphemeralApiMessage,
   mapServerPhoneCallToApiPhoneCall,
   markKnownContact,
   parseGoReactionKey,
+  parseServerUnixTimestamp,
   serializeApiReactionToGoKey,
   serverEntitiesToApiEntities,
   setKnownCloseFriends,
@@ -361,6 +364,17 @@ export interface AuthCredentials {
   serverUrl?: string;
 }
 
+export interface GroupCallCommentItem {
+  id: string;
+  callId: string;
+  fromUid: string;
+  fromName: string;
+  fromAdmin?: boolean;
+  text: string;
+  date: number;
+  isEmojiOnly?: boolean;
+}
+
 class FdbClient {
   private onUpdate?: OnApiUpdate;
   private ws?: WebSocket;
@@ -409,6 +423,121 @@ class FdbClient {
   public messagesByChatTgId = new Map<string, Map<number, ApiMessage>>();
   public rawMessagesByGoId = new Map<string, GoAuditMessage>();
   public typingTimers = new Map<string, number>();
+
+  private groupCallCommentsByCallId = new Map<string, GroupCallCommentItem[]>();
+  private groupCallCommentListeners = new Set<(callId: string, comments: GroupCallCommentItem[]) => void>();
+
+  public getGroupCallComments(callId: string): GroupCallCommentItem[] {
+    if (!callId || !fdbFeatureFlags.isAllowed('allow_group_call_comments')) return [];
+    return this.groupCallCommentsByCallId.get(callId) || [];
+  }
+
+  public subscribeGroupCallComments(
+    listener: (callId: string, comments: GroupCallCommentItem[]) => void,
+  ): () => void {
+    this.groupCallCommentListeners.add(listener);
+    return () => {
+      this.groupCallCommentListeners.delete(listener);
+    };
+  }
+
+  private notifyGroupCallComments(callId: string) {
+    const list = this.getGroupCallComments(callId);
+    this.groupCallCommentListeners.forEach((fn) => {
+      try {
+        fn(callId, list);
+      } catch {
+        // ignore listener errors
+      }
+    });
+  }
+
+  private normalizeGroupCallCommentItem(
+    raw: Partial<GoGroupCallComment> & Record<string, any>,
+    fallbackCallId?: string,
+  ): GroupCallCommentItem | undefined {
+    const callId = String(raw.call_id || raw.callId || fallbackCallId || '').trim();
+    const text = String(raw.message_text || raw.text || raw.message || '').trim();
+    if (!callId || !text) return undefined;
+    const rawId = raw.id ?? raw.comment_id ?? raw.message_id;
+    const id = (rawId !== undefined && rawId !== null && String(rawId).trim() !== '')
+      ? String(rawId).trim()
+      : `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const fromUid = String(raw.from_uid || raw.fromUid || raw.uid || '').trim();
+    const cachedUser = fromUid ? this.usersByUid.get(fromUid) : undefined;
+    const fromName = String(
+      raw.from_name || raw.fromName || cachedUser?.nickname || cachedUser?.username || fromUid || '成员',
+    ).trim();
+    const fromAdmin = Boolean(raw.from_admin ?? raw.fromAdmin);
+    const date = parseServerUnixTimestamp(raw.date ?? raw.created_at, Math.floor(Date.now() / 1000));
+    const isEmojiOnly = /^[\p{Extended_Pictographic}\uFE0F\u200D\s]{1,8}$/u.test(text);
+    return {
+      id,
+      callId,
+      fromUid,
+      fromName,
+      fromAdmin,
+      text,
+      date,
+      isEmojiOnly,
+    };
+  }
+
+  public pushGroupCallComment(raw: Partial<GoGroupCallComment> & Record<string, any>) {
+    if (!fdbFeatureFlags.isAllowed('allow_group_call_comments')) return;
+    const item = this.normalizeGroupCallCommentItem(raw);
+    if (!item) return;
+    const existing = this.groupCallCommentsByCallId.get(item.callId) || [];
+    if (existing.some((c) => c.id === item.id)) return;
+    const next = [...existing, item].slice(-60);
+    this.groupCallCommentsByCallId.set(item.callId, next);
+    this.notifyGroupCallComments(item.callId);
+  }
+
+  public hydrateGroupCallComments(
+    callId: string,
+    rawList: Array<Partial<GoGroupCallComment> & Record<string, any>>,
+  ) {
+    const cleanCallId = String(callId || '').trim();
+    if (!cleanCallId || !fdbFeatureFlags.isAllowed('allow_group_call_comments')) return;
+    const byId = new Map<string, GroupCallCommentItem>();
+    const existing = this.groupCallCommentsByCallId.get(cleanCallId) || [];
+    for (const item of existing) {
+      byId.set(item.id, item);
+    }
+    for (const raw of rawList) {
+      const normalized = this.normalizeGroupCallCommentItem(raw, cleanCallId);
+      if (normalized) {
+        byId.set(normalized.id, normalized);
+      }
+    }
+    const merged = Array.from(byId.values())
+      .sort((a, b) => (a.date - b.date) || ((Number(a.id) || 0) - (Number(b.id) || 0)))
+      .slice(-60);
+    this.groupCallCommentsByCallId.set(cleanCallId, merged);
+    this.notifyGroupCallComments(cleanCallId);
+  }
+
+  public removeGroupCallComments(callId: string, ids: Array<string | number>) {
+    if (!callId || !ids.length) return;
+    const removeSet = new Set(ids.map((v) => String(v)));
+    const existing = this.groupCallCommentsByCallId.get(callId);
+    if (!existing) return;
+    const next = existing.filter((c) => !removeSet.has(String(c.id)));
+    this.groupCallCommentsByCallId.set(callId, next);
+    this.notifyGroupCallComments(callId);
+  }
+
+  public clearGroupCallComments(callId?: string) {
+    if (callId) {
+      this.groupCallCommentsByCallId.delete(callId);
+      this.notifyGroupCallComments(callId);
+      return;
+    }
+    const keys = Array.from(this.groupCallCommentsByCallId.keys());
+    this.groupCallCommentsByCallId.clear();
+    keys.forEach((k) => this.notifyGroupCallComments(k));
+  }
 
   private static readonly LOCAL_DRAFT_ECHO_TTL_MS = 5000;
   private static readonly MAX_LOCAL_DRAFT_WRITES_PER_CHAT = 16;
@@ -3556,6 +3685,24 @@ class FdbClient {
           if (allowMiniApps !== prevAllowMiniApps) {
             this.enqueueEmit({ '@type': 'updateAttachMenuBots' });
           }
+          if (!fdbFeatureFlags.isAllowed('allow_group_call_comments')) {
+            this.clearGroupCallComments();
+          }
+          try {
+            const actions = getActions();
+            const tabId = getCurrentTabId();
+            if (!fdbFeatureFlags.isAiComposeEnabled()) {
+              if ('closeAiMessageEditorModal' in actions) actions.closeAiMessageEditorModal({ tabId });
+              if ('closeAiToneEditorModal' in actions) actions.closeAiToneEditorModal({ tabId });
+              if ('closeAiTonePreview' in actions) actions.closeAiTonePreview({ tabId });
+            }
+            if (!fdbFeatureFlags.isAllowed('allow_member_tags')) {
+              if ('closeEditRankModal' in actions) actions.closeEditRankModal({ tabId });
+              if ('closeRankModal' in actions) actions.closeRankModal({ tabId });
+            }
+          } catch {
+            // ignore when global/actions uninitialized in tests
+          }
 
           this.enqueueEmit({ '@type': 'updateConfig' });
         }
@@ -4564,6 +4711,118 @@ class FdbClient {
             ...(evt.payload.call_id ? {} : (evtCallId ? { call_id: evtCallId } : {})),
           };
           void groupCallMesh.handleSignal(signalMsg);
+        }
+        break;
+      }
+
+      case 'group_call.comment': {
+        if (evt.payload && fdbFeatureFlags.isAllowed('allow_group_call_comments')) {
+          const comment = evt.payload.comment && typeof evt.payload.comment === 'object'
+            ? { ...evt.payload, ...evt.payload.comment }
+            : evt.payload;
+          this.pushGroupCallComment({
+            ...comment,
+            call_id: comment.call_id || evt.payload.call_id || (evt as any).call_id || '',
+            from_uid: comment.from_uid || evt.from_uid || '',
+          });
+        }
+        break;
+      }
+
+      case 'group_call.comment_deleted': {
+        const callId = String(evt.payload?.call_id || (evt as any).call_id || '').trim();
+        const rawIds: Array<string | number> = [];
+        if (Array.isArray(evt.payload?.comment_ids)) rawIds.push(...evt.payload.comment_ids);
+        if (Array.isArray(evt.payload?.message_ids)) rawIds.push(...evt.payload.message_ids);
+        if (Array.isArray(evt.payload?.ids)) rawIds.push(...evt.payload.ids);
+        if (evt.payload?.comment_id !== undefined) rawIds.push(evt.payload.comment_id);
+        if (evt.payload?.id !== undefined) rawIds.push(evt.payload.id);
+        if (callId && rawIds.length > 0) {
+          this.removeGroupCallComments(callId, rawIds);
+        }
+        break;
+      }
+
+      case 'ephemeral.message': {
+        if (!fdbFeatureFlags.isAllowed('allow_welcome_messages')) break;
+        const pay = evt.payload || {};
+        const groupId = String(pay.group_id || pay.channel_id || evt.channel_id || '').trim();
+        if (!groupId) break;
+        const tgChatId = goGroupIdToTgId(groupId);
+        const items: any[] = Array.isArray(pay.messages)
+          ? pay.messages
+          : [pay.message && typeof pay.message === 'object' ? { ...pay, ...pay.message } : pay];
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue;
+          const ephemeralMsg = mapGoWelcomeMessageToEphemeralApiMessage(item, tgChatId, this.currentUser?.uid);
+          this.emit({
+            '@type': 'newEphemeralMessage',
+            message: ephemeralMsg,
+          });
+        }
+        break;
+      }
+
+      case 'group.member_updated': {
+        const pay = evt.payload || {};
+        const groupId = String(pay.group_id || pay.channel_id || evt.channel_id || '').trim();
+        const targetUid = String(pay.uid || pay.user_uid || evt.target_uid || evt.from_uid || '').trim();
+        if (!groupId) break;
+        const tgChatId = goGroupIdToTgId(groupId);
+        const cached = this.groupsById.get(groupId);
+        const rankRaw = pay.custom_rank ?? pay.custom_title ?? pay.rank ?? pay.title;
+        const hasRank = typeof rankRaw === 'string';
+        const nextRank = hasRank && fdbFeatureFlags.isAllowed('allow_member_tags') ? rankRaw.trim() : '';
+        if (cached) {
+          if (typeof pay.allow_member_edit_rank === 'boolean') {
+            cached.allow_member_edit_rank = pay.allow_member_edit_rank;
+          }
+          if (targetUid && hasRank) {
+            cached.member_titles = { ...(cached.member_titles || {}) };
+            if (nextRank) {
+              cached.member_titles[targetUid] = nextRank;
+            } else {
+              delete cached.member_titles[targetUid];
+            }
+          }
+          const remapped = mapGoGroupToApiChat(cached, this.currentUser?.uid, this.currentUser?.role);
+          this.enqueueEmit({
+            '@type': 'updateChat',
+            id: tgChatId,
+            chat: {
+              defaultBannedRights: remapped.chat.defaultBannedRights,
+              adminRights: remapped.chat.adminRights,
+            },
+            noTopChatsRequest: true,
+          });
+        }
+        if (targetUid && hasRank) {
+          const targetTgId = goUserIdToTgId(targetUid);
+          try {
+            const global = getGlobal();
+            const fullInfo = global?.chats?.fullInfoById?.[tgChatId];
+            if (fullInfo) {
+              const updatedMembers = fullInfo.members?.map((m) => (
+                m.userId === targetTgId ? { ...m, rank: nextRank || undefined } : m
+              ));
+              const updatedAdmins = fullInfo.adminMembersById?.[targetTgId]
+                ? {
+                  ...fullInfo.adminMembersById,
+                  [targetTgId]: { ...fullInfo.adminMembersById[targetTgId], rank: nextRank || undefined },
+                }
+                : fullInfo.adminMembersById;
+              this.enqueueEmit({
+                '@type': 'updateChatFullInfo',
+                id: tgChatId,
+                fullInfo: {
+                  ...(updatedMembers ? { members: updatedMembers } : {}),
+                  ...(updatedAdmins ? { adminMembersById: updatedAdmins } : {}),
+                },
+              });
+            }
+          } catch {
+            // ignore when global uninitialized in unit tests
+          }
         }
         break;
       }

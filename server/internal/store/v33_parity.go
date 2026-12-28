@@ -98,6 +98,8 @@ func (m *MemoryStore) TransferGroupOwner(_ context.Context, groupID, oldOwnerUID
 		return ErrNotFound
 	}
 	g.OwnerUID = newOwnerUID
+	g.PendingCreatorUID = ""
+	g.PendingCreatorAt = nil
 	if m.groupMemberRoles[groupID] == nil {
 		m.groupMemberRoles[groupID] = make(map[string]string)
 	}
@@ -956,7 +958,8 @@ func (s *PostgresStore) SetGroupAdmin(ctx context.Context, groupID, targetUID, p
 		SET role = $3,
 		    admin_rights_json = $4,
 		    promoted_by = $5,
-		    custom_title = CASE WHEN $6 <> '' OR $3 = 'member' THEN $6 ELSE custom_title END
+		    custom_title = CASE WHEN $6 <> '' OR $3 = 'member' THEN $6 ELSE custom_title END,
+		    custom_rank = CASE WHEN $6 <> '' OR $3 = 'member' THEN $6 ELSE custom_rank END
 		WHERE group_id = $1 AND user_uid = $2
 	`, groupID, targetUID, role, string(rightsBytes), promotedBy, customTitle)
 	if err != nil {
@@ -990,7 +993,7 @@ func (s *PostgresStore) TransferGroupOwner(ctx context.Context, groupID, oldOwne
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM group_members WHERE group_id = $1 AND user_uid = $2)`, groupID, newOwnerUID).Scan(&exists); err != nil || !exists {
 		return ErrNotFound
 	}
-	if _, err := tx.Exec(ctx, `UPDATE groups SET owner_uid = $2 WHERE group_id = $1`, groupID, newOwnerUID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE groups SET owner_uid = $2, pending_creator_uid = '', pending_creator_at = NULL WHERE group_id = $1`, groupID, newOwnerUID); err != nil {
 		return err
 	}
 	if oldOwnerUID != "" {
@@ -1465,6 +1468,7 @@ func (s *PostgresStore) ListCommonGroups(ctx context.Context, uidA, uidB string,
 		SELECT g.group_id, g.name, COALESCE(g.kind,'group'), COALESCE(g.description,''), COALESCE(g.avatar_url,''),
 		       g.owner_uid, COALESCE(g.announcement,''), COALESCE(g.invite_slug,''), g.slow_mode_sec,
 		       g.is_muted_all, g.protect_content, g.participants_hidden, g.signatures_enabled, g.join_request_required,
+		       COALESCE(g.default_banned_rights_json, ''), COALESCE(g.allow_member_edit_rank, TRUE), COALESCE(g.pending_creator_uid, ''), g.pending_creator_at,
 		       (SELECT count(*) FROM group_members gm WHERE gm.group_id = g.group_id) AS member_count,
 		       g.created_at
 		FROM groups g
@@ -1483,6 +1487,7 @@ func (s *PostgresStore) ListCommonGroups(ctx context.Context, uidA, uidB string,
 		if err := rows.Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL,
 			&g.OwnerUID, &g.Announcement, &g.InviteSlug, &g.SlowModeSec,
 			&g.IsMutedAll, &g.ProtectContent, &g.ParticipantsHidden, &g.SignaturesEnabled, &g.JoinRequestRequired,
+			&g.DefaultBannedRightsJSON, &g.AllowMemberEditRank, &g.PendingCreatorUID, &g.PendingCreatorAt,
 			&g.MemberCount, &g.CreatedAt); err != nil {
 			return nil, err
 		}

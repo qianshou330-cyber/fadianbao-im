@@ -390,6 +390,24 @@ export function isoToUnixSec(iso?: string, fallback = 0): number {
   return Number.isNaN(ms) || ms <= 0 ? fallback : Math.floor(ms / 1000);
 }
 
+export function parseServerUnixTimestamp(value: unknown, fallback = 0): number {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return fallback;
+    return value > 1e12 ? Math.floor(value / 1000) : Math.floor(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return fallback;
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (!Number.isFinite(num) || num <= 0) return fallback;
+      return num > 1e12 ? Math.floor(num / 1000) : Math.floor(num);
+    }
+    return isoToUnixSec(trimmed, fallback);
+  }
+  return fallback;
+}
+
 export interface ServerEntityDTO {
   type: string;
   offset: number;
@@ -399,6 +417,13 @@ export interface ServerEntityDTO {
   document_id?: string;
   user_id?: string;
   collapsed?: boolean;
+  date?: number;
+  relative?: boolean;
+  short_time?: boolean;
+  long_time?: boolean;
+  short_date?: boolean;
+  long_date?: boolean;
+  day_of_week?: boolean;
 }
 
 const API_TO_SERVER_ENTITY: Record<string, string> = {
@@ -419,6 +444,7 @@ const API_TO_SERVER_ENTITY: Record<string, string> = {
   [ApiMessageEntityTypes.BotCommand]: 'bot_command',
   [ApiMessageEntityTypes.CustomEmoji]: 'custom_emoji',
   [ApiMessageEntityTypes.MentionName]: 'mention_name',
+  [ApiMessageEntityTypes.FormattedDate]: 'formatted_date',
 };
 
 const SERVER_TO_API_ENTITY: Record<string, ApiMessageEntityTypes> = {
@@ -461,6 +487,9 @@ const SERVER_TO_API_ENTITY: Record<string, ApiMessageEntityTypes> = {
   mention_name: ApiMessageEntityTypes.MentionName,
   mentionname: ApiMessageEntityTypes.MentionName,
   messageentitymentionname: ApiMessageEntityTypes.MentionName,
+  formatted_date: ApiMessageEntityTypes.FormattedDate,
+  formatteddate: ApiMessageEntityTypes.FormattedDate,
+  messageentityformatteddate: ApiMessageEntityTypes.FormattedDate,
 };
 
 export function apiEntitiesToServerEntities(entities?: ApiMessageEntity[]): ServerEntityDTO[] {
@@ -486,6 +515,18 @@ export function apiEntitiesToServerEntities(entities?: ApiMessageEntity[]): Serv
       )
     ) {
       dto.collapsed = true;
+    }
+    if (ent.type === ApiMessageEntityTypes.FormattedDate && 'date' in ent) {
+      const rawDate = Number(ent.date);
+      if (Number.isFinite(rawDate)) {
+        dto.date = Math.floor(rawDate);
+      }
+      if (ent.relative) dto.relative = true;
+      if (ent.shortTime) dto.short_time = true;
+      if (ent.longTime) dto.long_time = true;
+      if (ent.shortDate) dto.short_date = true;
+      if (ent.longDate) dto.long_date = true;
+      if (ent.dayOfWeek) dto.day_of_week = true;
     }
     out.push(dto);
   }
@@ -546,6 +587,21 @@ export function serverEntitiesToApiEntities(raw?: any[]): ApiMessageEntity[] | u
         offset,
         length,
         ...(ent.collapsed || ent.can_collapse || ent.canCollapse ? { canCollapse: true } : {}),
+      });
+    } else if (apiType === ApiMessageEntityTypes.FormattedDate) {
+      const rawDate = Number(ent.date ?? ent.timestamp ?? ent.unix_time ?? 0);
+      if (!Number.isFinite(rawDate) || rawDate <= 0) continue;
+      out.push({
+        type: ApiMessageEntityTypes.FormattedDate,
+        offset,
+        length,
+        date: Math.floor(rawDate),
+        ...(ent.relative ? { relative: true as const } : {}),
+        ...(ent.short_time || ent.shortTime ? { shortTime: true as const } : {}),
+        ...(ent.long_time || ent.longTime ? { longTime: true as const } : {}),
+        ...(ent.short_date || ent.shortDate ? { shortDate: true as const } : {}),
+        ...(ent.long_date || ent.longDate ? { longDate: true as const } : {}),
+        ...(ent.day_of_week || ent.dayOfWeek ? { dayOfWeek: true as const } : {}),
       });
     } else {
       out.push({
@@ -821,6 +877,8 @@ export function parseServerBannedRights(
   const sendAudios = mutedAll || pick('send_audios', 'sendAudios');
   const sendVoices = mutedAll || pick('send_voices', 'sendVoices');
   const sendDocs = mutedAll || pick('send_docs', 'sendDocs');
+  const sendReactions = pick('send_reactions', 'sendReactions');
+  const editRank = pick('edit_rank', 'editRank');
   const viewMessages = pick('view_messages', 'viewMessages');
 
   const rights: ApiChatBannedRights = {};
@@ -844,6 +902,8 @@ export function parseServerBannedRights(
   if (sendVoices) rights.sendVoices = true;
   if (sendDocs) rights.sendDocs = true;
   if (sendPlain) rights.sendPlain = true;
+  if (sendReactions) rights.sendReactions = true;
+  if (editRank) rights.editRank = true;
 
   if (Object.keys(rights).length === 0) {
     return undefined;
@@ -888,6 +948,7 @@ export function parseServerAdminRights(raw: unknown): ApiChatAdminRights | undef
   if (pick('delete_stories', 'deleteStories')) rights.deleteStories = true;
   if (pick('manage_direct_messages', 'manageDirectMessages')) rights.manageDirectMessages = true;
   if (pick('manage_ranks', 'manageRanks')) rights.manageRanks = true;
+  if (pick('manage_welcome_messages', 'manageWelcomeMessages')) rights.manageWelcomeMessages = true;
   if (pick('other', 'other')) rights.other = true;
 
   return Object.keys(rights).length > 0 ? rights : undefined;
@@ -904,6 +965,8 @@ const FULL_GROUP_ADMIN_RIGHTS: ApiChatAdminRights = {
   addAdmins: true,
   manageTopics: true,
   manageCall: true,
+  manageRanks: true,
+  manageWelcomeMessages: true,
 };
 
 const DEFAULT_DELEGATED_ADMIN_RIGHTS: ApiChatAdminRights = {
@@ -916,6 +979,8 @@ const DEFAULT_DELEGATED_ADMIN_RIGHTS: ApiChatAdminRights = {
   pinMessages: true,
   manageTopics: true,
   manageCall: true,
+  manageRanks: true,
+  manageWelcomeMessages: true,
 };
 
 export function mapGoGroupToApiChat(
@@ -957,10 +1022,19 @@ export function mapGoGroupToApiChat(
     : (uidLen > 0 ? uidLen : 1);
   const pubUser = (g.public_username || '').trim();
   const creationDateSec = isoToUnixSec(g.created_at, 0);
-  const defaultBannedRights = parseServerBannedRights(
+  const parsedDefaultBannedRights = parseServerBannedRights(
     g.default_banned_rights ?? g.default_banned_rights_json,
     g.is_muted_all,
   );
+  // ChatBannedRights.editRank is inverted: true = restricted, undefined = allowed (allow_member_edit_rank=true)
+  let defaultBannedRights = parsedDefaultBannedRights;
+  if (g.allow_member_edit_rank === false) {
+    defaultBannedRights = { ...(defaultBannedRights || {}), editRank: true };
+  } else if (g.allow_member_edit_rank === true && defaultBannedRights?.editRank) {
+    const rest = { ...defaultBannedRights };
+    delete rest.editRank;
+    defaultBannedRights = Object.keys(rest).length > 0 ? rest : undefined;
+  }
   const currentUserBannedRights = !isAdmin
     ? parseServerBannedRights(
       g.my_banned_rights ?? g.my_banned_rights_json,
@@ -991,12 +1065,13 @@ export function mapGoGroupToApiChat(
   };
 
   const allowViewMembers = fdbFeatureFlags.isAllowed('allow_view_group_members');
+  const allowMemberTags = fdbFeatureFlags.isAllowed('allow_member_tags');
   const members: ApiChatMember[] | undefined = allowViewMembers
     ? (g.member_uids || []).map((uid) => ({
       userId: goUserIdToTgId(uid),
       isOwner: uid === g.owner_uid ? true : undefined,
       isAdmin: uid === g.owner_uid ? true : undefined,
-      rank: g.member_titles?.[uid],
+      rank: allowMemberTags ? g.member_titles?.[uid] : undefined,
     }))
     : undefined;
 
@@ -1075,7 +1150,25 @@ export function mapGoPollToApiPoll(
     correctSet.add(String(rawCorrectOpt));
   }
 
-  const answers = (p.options || []).map((opt) => {
+  let optionMetaMap: Record<string, any> = {};
+  if (p.option_meta && typeof p.option_meta === 'object') {
+    optionMetaMap = p.option_meta;
+  } else if (typeof p.option_meta_json === 'string' && p.option_meta_json.trim()) {
+    try {
+      const parsed = JSON.parse(p.option_meta_json);
+      if (parsed && typeof parsed === 'object') optionMetaMap = parsed;
+    } catch {
+      // ignore malformed option_meta_json
+    }
+  }
+
+  const myVotesSet = new Set<number>(
+    Array.isArray((p as any).my_votes)
+      ? (p as any).my_votes.map((v: unknown) => Number(v)).filter((n: number) => Number.isFinite(n))
+      : [],
+  );
+
+  const answers = (p.options || []).slice(0, 12).map((opt) => {
     const key = String(opt.index);
     const voters = opt.voter_uids || [];
     voters.forEach((uid) => {
@@ -1083,7 +1176,11 @@ export function mapGoPollToApiPoll(
     });
     const count = Math.max(opt.vote_count || 0, voters.length);
     fallbackSum += count;
-    const isChosen = Boolean(currentUid && voters.includes(currentUid));
+    const isChosen = Boolean(
+      (opt as any).is_chosen
+      || myVotesSet.has(Number(opt.index))
+      || (currentUid && voters.includes(currentUid)),
+    );
     const isCorrect = correctSet.has(key);
     resultByOption[key] = {
       option: key,
@@ -1091,26 +1188,45 @@ export function mapGoPollToApiPoll(
       isChosen: isChosen ? true : undefined,
       isCorrect: isCorrect ? true : undefined,
     };
+    const meta = opt.meta || optionMetaMap[key] || {};
+    const optEntities = serverEntitiesToApiEntities(meta.entities);
+    const addedByUid = String(opt.added_by || meta.added_by || '').trim();
+    const rawOptDate = parseServerUnixTimestamp(
+      (opt as any).added_at ?? opt.date ?? meta.added_at ?? meta.date,
+      0,
+    );
     return {
       option: key,
-      text: { text: opt.text || '' },
+      text: optEntities ? { text: opt.text || '', entities: optEntities } : { text: opt.text || '' },
+      ...(addedByUid ? { addedByPeerId: goUserIdToTgId(addedByUid) } : {}),
+      ...(rawOptDate > 0 ? { date: rawOptDate } : {}),
     };
   });
 
+  const allowPollExtensions = fdbFeatureFlags.isAllowed('allow_poll_extensions');
   const isClosed = Boolean((p as any).is_closed ?? p.closed);
   const isAnonymous = Boolean((p as any).is_anonymous ?? p.anonymous);
   const isMultiple = Boolean((p as any).allow_multiple ?? p.multi_select);
   const isQuiz = Boolean((p as any).is_quiz ?? (p as any).quiz ?? correctSet.size > 0);
+  const canAddAnswers = allowPollExtensions && Boolean(p.open_answers ?? (p as any).openAnswers);
+  const isRevoteDisabled = allowPollExtensions && Boolean(p.revoting_disabled ?? (p as any).revotingDisabled);
+  const shouldShuffleAnswers = allowPollExtensions && Boolean(p.shuffle_answers ?? (p as any).shuffleAnswers);
+  const shouldHideResultsUntilClose = allowPollExtensions
+    && Boolean(p.hide_results_until_close ?? (p as any).hideResultsUntilClose);
   const rawClosePeriod = Number((p as any).close_period ?? (p as any).closePeriod ?? 0);
   const closePeriod = Number.isFinite(rawClosePeriod) && rawClosePeriod > 0 ? Math.round(rawClosePeriod) : undefined;
-  const rawCloseDate = Number((p as any).close_date ?? (p as any).closeDate ?? 0);
-  const closeDate = Number.isFinite(rawCloseDate) && rawCloseDate > 0
-    ? Math.round(rawCloseDate)
-    : ((p as any).close_at ? isoToUnixSec((p as any).close_at) : undefined);
+  const parsedCloseDate = parseServerUnixTimestamp(
+    (p as any).close_date ?? (p as any).closeDate ?? (p as any).close_at,
+    0,
+  );
+  const closeDate = parsedCloseDate > 0 ? parsedCloseDate : undefined;
   const rawSolution = (p as any).solution;
   const solution = typeof rawSolution === 'string' && rawSolution.trim() ? rawSolution.trim() : undefined;
 
-  const totalVoters = uniqueVoters.size > 0 ? uniqueVoters.size : fallbackSum;
+  const serverTotalVoters = Number((p as any).total_voters ?? (p as any).totalVoters);
+  const totalVoters = Number.isFinite(serverTotalVoters) && serverTotalVoters >= 0
+    ? Math.floor(serverTotalVoters)
+    : (uniqueVoters.size > 0 ? uniqueVoters.size : fallbackSum);
   const recentVoterIds = !isAnonymous && uniqueVoters.size > 0
     ? Array.from(uniqueVoters).slice(0, 3).map((uid) => goUserIdToTgId(uid))
     : undefined;
@@ -1126,6 +1242,10 @@ export function mapGoPollToApiPoll(
       isPublic: isAnonymous ? undefined : true,
       isMultipleChoice: isMultiple ? true : undefined,
       isQuiz: isQuiz ? true : undefined,
+      canAddAnswers: canAddAnswers ? true : undefined,
+      isRevoteDisabled: isRevoteDisabled ? true : undefined,
+      shouldShuffleAnswers: shouldShuffleAnswers ? true : undefined,
+      shouldHideResultsUntilClose: shouldHideResultsUntilClose ? true : undefined,
       isCreator: isCreator || undefined,
       ...(closePeriod ? { closePeriod } : {}),
       ...(closeDate ? { closeDate } : {}),
@@ -1702,9 +1822,17 @@ export function mapGoAuditMessageToApiMessage(
     || String(payload.kind || '').toLowerCase() === 'video_note',
   );
 
-  if (msgType === 13) {
-    // Standard centered group/channel/DM system notification (channel_create / chat_add_user / screenshot_taken / chat_edit_photo / chat_delete_photo)
-    const serviceAction = String(payload.service_action || '').trim();
+  const serviceActionName = String(payload.service_action || '').trim();
+  const isKnownServiceAction = serviceActionName === 'change_creator'
+    || serviceActionName === 'changeCreator'
+    || serviceActionName === 'new_creator_pending'
+    || serviceActionName === 'newCreatorPending'
+    || serviceActionName === 'suggest_birthday'
+    || serviceActionName === 'suggestBirthday';
+
+  if (msgType === 13 || isKnownServiceAction) {
+    // Standard centered group/channel/DM system notification
+    const serviceAction = serviceActionName;
     if (serviceAction === 'channel_create') {
       content.action = {
         mediaType: 'action',
@@ -1731,6 +1859,44 @@ export function mapGoAuditMessageToApiMessage(
         mediaType: 'action',
         type: 'screenshotTaken',
       };
+    } else if (serviceAction === 'change_creator' || serviceAction === 'changeCreator') {
+      const newCreatorUid = String(
+        payload.new_creator_uid || payload.new_owner_uid || payload.newCreatorUid || payload.newCreatorId || '',
+      ).trim();
+      if (newCreatorUid) {
+        content.action = {
+          mediaType: 'action',
+          type: 'changeCreator',
+          newCreatorId: goUserIdToTgId(newCreatorUid),
+        };
+      }
+    } else if (serviceAction === 'new_creator_pending' || serviceAction === 'newCreatorPending') {
+      const pendingUid = String(
+        payload.new_creator_uid || payload.pending_creator_uid || payload.newCreatorUid || payload.newCreatorId || '',
+      ).trim();
+      if (pendingUid) {
+        content.action = {
+          mediaType: 'action',
+          type: 'newCreatorPending',
+          newCreatorId: goUserIdToTgId(pendingUid),
+        };
+      }
+    } else if (serviceAction === 'suggest_birthday' || serviceAction === 'suggestBirthday') {
+      const bday = payload.birthday || payload;
+      const day = Number(bday?.day || 0);
+      const month = Number(bday?.month || 0);
+      const year = Number(bday?.year || 0);
+      if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
+        content.action = {
+          mediaType: 'action',
+          type: 'suggestBirthday',
+          birthday: {
+            day,
+            month,
+            ...(Number.isFinite(year) && year > 0 ? { year } : {}),
+          },
+        };
+      }
     } else if (serviceAction === 'chat_edit_photo') {
       const rawAvatarUrl = String(payload.avatar_url || payload.url || '').trim();
       const rawFileId = String(payload.file_id || payload.media_id || '').trim();
@@ -1822,6 +1988,12 @@ export function mapGoAuditMessageToApiMessage(
   } else if (msgType === 5 && payload.poll?.poll_id) {
     // Native Interactive Poll
     content.pollId = String(payload.poll.poll_id);
+    // NEVER fall back to rawText ("[投票] " + question preview placeholder from server_v2.go:1640)
+    const pollDesc = String(payload.poll?.description || payload.description || '').trim();
+    if (pollDesc) {
+      const descEntities = serverEntitiesToApiEntities(payload.entities);
+      content.text = descEntities ? { text: pollDesc, entities: descEntities } : { text: pollDesc };
+    }
   } else if (isTtlRead && (mediaTtlSeconds || msgType === 2 || msgType === 4 || msgType === 9 || isRoundVideo)) {
     content.action = {
       mediaType: 'action',
@@ -2216,7 +2388,22 @@ export function mapGoAuditMessageToApiMessage(
   const effectId = rawEffectId !== undefined && rawEffectId !== null && String(rawEffectId).trim()
     ? String(rawEffectId).trim()
     : undefined;
-  const isSilent = Boolean(payload.is_silent || payload.isSilent);
+  const isSilent = Boolean(payload.silent || payload.is_silent || payload.isSilent);
+  const rawRepeatSec = Number(payload.repeat_period_sec ?? payload.schedule_repeat_period ?? payload.scheduleRepeatPeriod ?? 0);
+  const scheduleRepeatPeriod = Number.isFinite(rawRepeatSec) && rawRepeatSec >= 86400
+    ? Math.round(rawRepeatSec)
+    : undefined;
+  const rawFromRank = String(
+    payload.from_rank || payload.fromRank || payload.sender_rank || payload.custom_rank || (msg as any).from_rank || '',
+  ).trim();
+  const fromRank = (fdbFeatureFlags.isAllowed('allow_member_tags') && rawFromRank)
+    ? rawFromRank
+    : undefined;
+  const rawSummaryLang = String(
+    payload.summary_from_language || payload.summaryFromLanguage || (msg as any).summary_from_language || '',
+  ).trim();
+  const summaryLanguageCode = rawSummaryLang
+    || (fdbFeatureFlags.isAiComposeEnabled() && msgType === 1 && !content.action && rawText.length >= 200 ? 'zh' : undefined);
 
   const apiMessage: ApiMessage = {
     id: tgMsgId,
@@ -2230,6 +2417,9 @@ export function mapGoAuditMessageToApiMessage(
     isProtected: isMsgProtected || undefined,
     isForwardingAllowed: !isMsgProtected,
     isSilent: isSilent || undefined,
+    ...(scheduleRepeatPeriod ? { scheduleRepeatPeriod } : {}),
+    ...(fromRank ? { fromRank } : {}),
+    ...(summaryLanguageCode ? { summaryLanguageCode } : {}),
     effectId,
     viewsCount: msg.views_count || undefined,
     replyInfo,
@@ -2243,6 +2433,47 @@ export function mapGoAuditMessageToApiMessage(
   };
 
   return apiMessage;
+}
+
+export function mapGoWelcomeMessageToEphemeralApiMessage(
+  raw: Record<string, any>,
+  tgChatId: string,
+  currentUid?: string,
+): ApiMessage {
+  let payload: Record<string, any> = {};
+  if (raw.payload && typeof raw.payload === 'object') {
+    payload = raw.payload;
+  } else if (typeof raw.payload_json === 'string' && raw.payload_json.trim()) {
+    try {
+      payload = JSON.parse(raw.payload_json) || {};
+    } catch {
+      payload = { text: raw.payload_json };
+    }
+  } else {
+    payload = raw;
+  }
+  const text = String(payload.text || raw.text || raw.message || '').trim() || '欢迎加入！';
+  const entities = serverEntitiesToApiEntities(payload.entities || raw.entities);
+  const seq = Number(raw.msg_seq ?? raw.seq ?? raw.id ?? 1);
+  const ephemeralId = Number.isFinite(seq) && seq > 0 ? Math.floor(seq) : 1;
+  const date = typeof raw.date === 'number' && Number.isFinite(raw.date) && raw.date > 0
+    ? Math.floor(raw.date)
+    : isoToUnixSec(raw.updated_at || raw.created_at, Math.floor(Date.now() / 1000));
+  const fromUid = String(raw.from_uid || raw.created_by || '').trim();
+  const receiverUid = String(raw.receiver_uid || currentUid || '').trim();
+  return {
+    id: ephemeralId,
+    ephemeralId,
+    isEphemeral: true,
+    chatId: tgChatId,
+    content: {
+      text: entities ? { text, entities } : { text },
+    },
+    date,
+    isOutgoing: false,
+    senderId: fromUid ? goUserIdToTgId(fromUid) : tgChatId,
+    ephemeralReceiverId: receiverUid ? goUserIdToTgId(receiverUid) : undefined,
+  };
 }
 
 export function decodeBase64OrBytes(raw: unknown): number[] | undefined {

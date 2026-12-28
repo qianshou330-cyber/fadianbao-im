@@ -68,7 +68,7 @@ func IsSystemUser(uid, role string) bool {
 // (never bypassed by admin_bypass_flags). Call, voice-transcription, and custom-proxy toggles apply globally to everyone.
 func IsGlobalNonBypassFlag(flagKey string) bool {
 	switch flagKey {
-	case "allow_voice_call", "allow_video_call", "allow_group_call", "allow_voice_transcription", "allow_custom_proxy":
+	case "allow_voice_call", "allow_video_call", "allow_group_call", "allow_voice_transcription", "allow_custom_proxy", "allow_ai_tools":
 		return true
 	default:
 		return false
@@ -265,13 +265,20 @@ type FeatureFlags struct {
 	AllowChatThemes         bool   `json:"allow_chat_themes"`
 	AllowQRLogin            bool   `json:"allow_qr_login"`
 	// v4.6.18 (Round 27): Full 64-Flag Enterprise Matrix (+5 -> Total 64 boolean + 2 policies = 66 keys)
-	AllowLocationShare   bool   `json:"allow_location_share"`
-	AllowContactShare    bool   `json:"allow_contact_share"`
-	AllowCustomProxy     bool   `json:"allow_custom_proxy"`
-	AllowCloudDrafts     bool   `json:"allow_cloud_drafts"`
-	AllowChannelComments bool   `json:"allow_channel_comments"`
-	VoiceCallPolicy      string `json:"voice_call_policy,omitempty"`
-	AntiRecallMode       string `json:"anti_recall_mode,omitempty"`
+	AllowLocationShare   bool `json:"allow_location_share"`
+	AllowContactShare    bool `json:"allow_contact_share"`
+	AllowCustomProxy     bool `json:"allow_custom_proxy"`
+	AllowCloudDrafts     bool `json:"allow_cloud_drafts"`
+	AllowChannelComments bool `json:"allow_channel_comments"`
+	// v4.6.21 (Round 29): Full 70-Flag Enterprise Matrix (+6 -> Total 70 boolean + 2 policies = 72 keys)
+	AllowWelcomeMessages   bool   `json:"allow_welcome_messages"`
+	AllowMemberTags        bool   `json:"allow_member_tags"`
+	AllowPollExtensions    bool   `json:"allow_poll_extensions"`
+	AllowRepeatScheduled   bool   `json:"allow_repeat_scheduled"`
+	AllowGroupCallComments bool   `json:"allow_group_call_comments"`
+	AllowAITools           bool   `json:"allow_ai_tools"`
+	VoiceCallPolicy        string `json:"voice_call_policy,omitempty"`
+	AntiRecallMode         string `json:"anti_recall_mode,omitempty"`
 }
 
 func DefaultFeatureFlags() FeatureFlags {
@@ -340,6 +347,12 @@ func DefaultFeatureFlags() FeatureFlags {
 		AllowCustomProxy:        false,
 		AllowCloudDrafts:        true,
 		AllowChannelComments:    true,
+		AllowWelcomeMessages:    true,
+		AllowMemberTags:         true,
+		AllowPollExtensions:     true,
+		AllowRepeatScheduled:    true,
+		AllowGroupCallComments:  true,
+		AllowAITools:            false,
 		VoiceCallPolicy:         VoiceCallPolicyAdminToMember,
 		AntiRecallMode:          AntiRecallModeHideMemberRevoke,
 	}
@@ -435,6 +448,12 @@ func EffectiveFeatureFlagsForRole(s SystemSettings, role string) FeatureFlags {
 	// AllowCustomProxy is a global non-bypass flag (never overridden by admin_bypass_flags).
 	f.AllowCloudDrafts = flagBool(f.AllowCloudDrafts)
 	f.AllowChannelComments = flagBool(f.AllowChannelComments)
+	f.AllowWelcomeMessages = flagBool(f.AllowWelcomeMessages)
+	f.AllowMemberTags = flagBool(f.AllowMemberTags)
+	f.AllowPollExtensions = flagBool(f.AllowPollExtensions)
+	f.AllowRepeatScheduled = flagBool(f.AllowRepeatScheduled)
+	f.AllowGroupCallComments = flagBool(f.AllowGroupCallComments)
+	// AllowAITools is a global non-bypass flag (never overridden by admin_bypass_flags).
 	f.VoiceCallPolicy = EffectiveVoiceCallPolicy(s)
 	f.AntiRecallMode = EffectiveAntiRecallMode(s)
 	return f
@@ -570,6 +589,18 @@ func (f FeatureFlags) IsEnabled(key string) bool {
 		return f.AllowCloudDrafts
 	case "allow_channel_comments":
 		return f.AllowChannelComments
+	case "allow_welcome_messages":
+		return f.AllowWelcomeMessages
+	case "allow_member_tags":
+		return f.AllowMemberTags
+	case "allow_poll_extensions":
+		return f.AllowPollExtensions
+	case "allow_repeat_scheduled":
+		return f.AllowRepeatScheduled
+	case "allow_group_call_comments":
+		return f.AllowGroupCallComments
+	case "allow_ai_tools":
+		return f.AllowAITools
 	default:
 		return true
 	}
@@ -609,6 +640,13 @@ type SystemSettings struct {
 	EnableScreenshotNotify      *bool        `json:"enable_screenshot_notify"`
 	DirectOSSUploadEnabled      *bool        `json:"direct_oss_upload_enabled,omitempty"`
 	OSSUploadEndpoint           string       `json:"oss_upload_endpoint,omitempty"`
+	AIAPIURL                    string       `json:"ai_api_url,omitempty"`
+	AIAPIKey                    string       `json:"ai_api_key,omitempty"`
+	AIAPIKeyConfigured          bool         `json:"ai_api_key_configured,omitempty"`
+	AIModel                     string       `json:"ai_model,omitempty"`
+	AIFallbackToTranslate       *bool        `json:"ai_fallback_to_translate,omitempty"`
+	AIDailyLimit                int          `json:"ai_daily_limit,omitempty"`
+	AIRPMLimit                  int          `json:"ai_rpm_limit,omitempty"`
 }
 
 func EffectiveDirectOSSUploadEnabled(s SystemSettings) bool {
@@ -762,6 +800,9 @@ type Group struct {
 	JoinToSend              bool              `json:"join_to_send"`
 	ViewForumAsMessages     bool              `json:"view_forum_as_messages"`
 	DefaultBannedRightsJSON string            `json:"default_banned_rights_json,omitempty"`
+	AllowMemberEditRank     bool              `json:"allow_member_edit_rank"`
+	PendingCreatorUID       string            `json:"pending_creator_uid,omitempty"`
+	PendingCreatorAt        *time.Time        `json:"pending_creator_at,omitempty"`
 	MyIsMuted               bool              `json:"my_is_muted,omitempty"`
 	MyBannedRights          string            `json:"my_banned_rights,omitempty"`
 	MyRole                  string            `json:"my_role,omitempty"`
@@ -784,6 +825,7 @@ type GroupMemberInfo struct {
 	PromotedBy       string          `json:"promoted_by,omitempty"`
 	AdminRights      map[string]bool `json:"admin_rights,omitempty"`
 	CustomTitle      string          `json:"custom_title,omitempty"`
+	CustomRank       string          `json:"custom_rank,omitempty"`
 	IsMuted          bool            `json:"is_muted"`
 	BannedRightsJSON string          `json:"banned_rights_json,omitempty"`
 	BannedUntil      *time.Time      `json:"banned_until,omitempty"`
@@ -1038,45 +1080,60 @@ type PinnedMessage struct {
 }
 
 type PollOption struct {
-	Index     int      `json:"index"`
-	Text      string   `json:"text"`
-	VoterUIDs []string `json:"voter_uids"`
-	VoteCount int      `json:"vote_count"`
+	Index     int        `json:"index"`
+	Text      string     `json:"text"`
+	VoterUIDs []string   `json:"voter_uids"`
+	VoteCount int        `json:"vote_count"`
+	IsChosen  bool       `json:"is_chosen,omitempty"`
+	AddedBy   string     `json:"added_by,omitempty"`
+	AddedAt   *time.Time `json:"added_at,omitempty"`
+	MediaJSON string     `json:"media_json,omitempty"`
+	LinkURL   string     `json:"link_url,omitempty"`
 }
 
 type Poll struct {
-	PollID         string           `json:"poll_id"`
-	MessageID      string           `json:"message_id"`
-	ChannelID      string           `json:"channel_id"`
-	ChannelType    uint8            `json:"channel_type"`
-	CreatorUID     string           `json:"creator_uid"`
-	Question       string           `json:"question"`
-	AllowMultiple  bool             `json:"allow_multiple"`
-	IsAnonymous    bool             `json:"is_anonymous"`
-	IsClosed       bool             `json:"is_closed"`
-	IsQuiz         bool             `json:"is_quiz,omitempty"`
-	CorrectOption  int              `json:"correct_option,omitempty"`
-	CorrectAnswers []int            `json:"correct_answers,omitempty"`
-	Solution       string           `json:"solution,omitempty"`
-	ClosePeriod    int              `json:"close_period,omitempty"`
-	CloseDate      *time.Time       `json:"close_date,omitempty"`
-	Options        []PollOption     `json:"options"`
-	TotalVoters    int              `json:"total_voters"`
-	UserVotes      map[string][]int `json:"-"`
-	CreatedAt      time.Time        `json:"created_at"`
+	PollID                string           `json:"poll_id"`
+	MessageID             string           `json:"message_id"`
+	ChannelID             string           `json:"channel_id"`
+	ChannelType           uint8            `json:"channel_type"`
+	CreatorUID            string           `json:"creator_uid"`
+	Question              string           `json:"question"`
+	Description           string           `json:"description,omitempty"`
+	AllowMultiple         bool             `json:"allow_multiple"`
+	IsAnonymous           bool             `json:"is_anonymous"`
+	IsClosed              bool             `json:"is_closed"`
+	IsQuiz                bool             `json:"is_quiz,omitempty"`
+	OpenAnswers           bool             `json:"open_answers,omitempty"`
+	ShuffleAnswers        bool             `json:"shuffle_answers,omitempty"`
+	RevotingDisabled      bool             `json:"revoting_disabled,omitempty"`
+	HideResultsUntilClose bool             `json:"hide_results_until_close,omitempty"`
+	OptionMetaJSON        string           `json:"option_meta_json,omitempty"`
+	CorrectOption         int              `json:"correct_option,omitempty"`
+	CorrectAnswers        []int            `json:"correct_answers,omitempty"`
+	Solution              string           `json:"solution,omitempty"`
+	ClosePeriod           int              `json:"close_period,omitempty"`
+	CloseDate             *time.Time       `json:"close_date,omitempty"`
+	Options               []PollOption     `json:"options"`
+	TotalVoters           int              `json:"total_voters"`
+	MyVotes               []int            `json:"my_votes,omitempty"`
+	UserVotes             map[string][]int `json:"-"`
+	VoteRecords           []PollVoteRecord `json:"-"`
+	CreatedAt             time.Time        `json:"created_at"`
 }
 
 type ScheduledMessage struct {
-	ID           string     `json:"id"`
-	OwnerUID     string     `json:"owner_uid"`
-	ChannelID    string     `json:"channel_id"`
-	ChannelType  uint8      `json:"channel_type"`
-	PayloadJSON  string     `json:"payload_json"`
-	SendAt       time.Time  `json:"send_at"`
-	Status       string     `json:"status"`
-	ErrorMessage string     `json:"error_message,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
-	SentAt       *time.Time `json:"sent_at,omitempty"`
+	ID              string     `json:"id"`
+	OwnerUID        string     `json:"owner_uid"`
+	ChannelID       string     `json:"channel_id"`
+	ChannelType     uint8      `json:"channel_type"`
+	PayloadJSON     string     `json:"payload_json"`
+	SendAt          time.Time  `json:"send_at"`
+	RepeatPeriodSec int        `json:"repeat_period_sec,omitempty"`
+	Silent          bool       `json:"silent,omitempty"`
+	Status          string     `json:"status"`
+	ErrorMessage    string     `json:"error_message,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	SentAt          *time.Time `json:"sent_at,omitempty"`
 }
 
 type ChannelPref struct {

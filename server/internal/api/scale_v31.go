@@ -88,7 +88,7 @@ func (s *Server) requireFeature(w http.ResponseWriter, r *http.Request, flagKey 
 func (s *Server) isGlobalProtectContentActive(ctx context.Context, claims *Claims) bool {
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
-		return false
+		return true
 	}
 	if settings.AdminBypassFlags && claims != nil && models.IsAdminRole(claims.Role) {
 		return false
@@ -337,17 +337,96 @@ func (s *Server) handleUpdateGroupMember(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, "群组不存在")
 		return
 	}
+	var req struct {
+		CustomTitle      *string         `json:"custom_title"`
+		CustomRank       *string         `json:"custom_rank"`
+		IsMuted          *bool           `json:"is_muted"`
+		BannedRights     json.RawMessage `json:"banned_rights"`
+		BannedRightsJSON *string         `json:"banned_rights_json"`
+		UntilDate        *int64          `json:"until_date"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	// Unify custom_rank and custom_title patch fields
+	rankPatch := req.CustomRank
+	if rankPatch == nil {
+		rankPatch = req.CustomTitle
+	}
+	hasBannedPatch := (len(req.BannedRights) > 0 && string(req.BannedRights) != "null") || req.BannedRightsJSON != nil || req.UntilDate != nil
+	rankOnlyPatch := rankPatch != nil && req.IsMuted == nil && !hasBannedPatch
+
 	isSysAdmin := models.IsAdminRole(claims.Role)
+	if !isSysAdmin && (!s.store.IsGroupMember(r.Context(), gid, claims.UID) || s.store.IsGroupBanned(r.Context(), gid, claims.UID)) {
+		writeErr(w, http.StatusForbidden, "您不是该群组活跃成员")
+		return
+	}
 	isOwner := g.OwnerUID == claims.UID
-	canManage := isOwner || isSysAdmin
-	if !canManage {
+	canManageBan := isOwner || isSysAdmin
+	canManageRanks := isOwner || isSysAdmin
+	if !canManageBan || !canManageRanks {
 		if mi, mErr := s.store.GetGroupMemberInfo(r.Context(), gid, claims.UID); mErr == nil && mi != nil {
-			if mi.Role == "owner" || (mi.Role == "admin" && (len(mi.AdminRights) == 0 || mi.AdminRights["ban_users"])) {
-				canManage = true
+			if mi.Role == "owner" {
+				canManageBan = true
+				canManageRanks = true
+			} else if mi.Role == "admin" {
+				if len(mi.AdminRights) == 0 || mi.AdminRights["ban_users"] {
+					canManageBan = true
+				}
+				if len(mi.AdminRights) == 0 || mi.AdminRights["manage_ranks"] || mi.AdminRights["change_info"] || mi.AdminRights["add_admins"] {
+					canManageRanks = true
+				}
 			}
 		}
 	}
-	if !canManage {
+
+	if rankOnlyPatch {
+		if !s.requireFeature(w, r, "allow_member_tags") {
+			return
+		}
+		isSelf := targetUID == claims.UID
+		if isSelf {
+			if !canManageRanks {
+				if !g.AllowMemberEditRank {
+					writeErr(w, http.StatusForbidden, "群管理员已禁止普通成员自定义标签")
+					return
+				}
+				if mi, mErr := s.store.GetGroupMemberInfo(r.Context(), gid, claims.UID); mErr == nil && mi != nil && isMemberEditRankRestricted(mi) {
+					writeErr(w, http.StatusForbidden, "您当前已被限制修改群标签")
+					return
+				}
+			}
+		} else {
+			if !canManageRanks {
+				writeErr(w, http.StatusForbidden, "仅群主或具标签管理权限的管理员可修改他人标签")
+				return
+			}
+			if !isOwner && !isSysAdmin && targetUID == g.OwnerUID {
+				writeErr(w, http.StatusForbidden, "普通管理员无权修改群主标签")
+				return
+			}
+		}
+		cleanRank, rErr := SanitizeMemberRank(*rankPatch)
+		if rErr != nil {
+			writeErr(w, http.StatusBadRequest, rErr.Error())
+			return
+		}
+		if err := s.store.SetGroupMemberRank(r.Context(), gid, targetUID, cleanRank); err != nil {
+			writeErr(w, http.StatusNotFound, "成员不存在")
+			return
+		}
+		s.broadcastGroupMemberRankUpdated(r.Context(), g, claims.UID, targetUID, cleanRank)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"uid":          targetUID,
+			"custom_title": cleanRank,
+			"custom_rank":  cleanRank,
+		})
+		return
+	}
+
+	if !canManageBan {
 		writeErr(w, http.StatusForbidden, "仅群主或具封禁权限的管理员可操作")
 		return
 	}
@@ -361,24 +440,39 @@ func (s *Server) handleUpdateGroupMember(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	var req struct {
-		CustomTitle      *string         `json:"custom_title"`
-		IsMuted          *bool           `json:"is_muted"`
-		BannedRights     json.RawMessage `json:"banned_rights"`
-		BannedRightsJSON *string         `json:"banned_rights_json"`
-		UntilDate        *int64          `json:"until_date"`
+	var cleanRankPtr *string
+	if rankPatch != nil {
+		if targetUID != claims.UID {
+			if !canManageRanks {
+				writeErr(w, http.StatusForbidden, "仅群主或具标签管理权限的管理员可修改他人标签")
+				return
+			}
+		} else if !canManageRanks {
+			if !g.AllowMemberEditRank {
+				writeErr(w, http.StatusForbidden, "群管理员已禁止普通成员自定义标签")
+				return
+			}
+			if mi, mErr := s.store.GetGroupMemberInfo(r.Context(), gid, claims.UID); mErr == nil && mi != nil && isMemberEditRankRestricted(mi) {
+				writeErr(w, http.StatusForbidden, "您当前已被限制修改群标签")
+				return
+			}
+		}
+		if !s.requireFeature(w, r, "allow_member_tags") {
+			return
+		}
+		cleanRank, rErr := SanitizeMemberRank(*rankPatch)
+		if rErr != nil {
+			writeErr(w, http.StatusBadRequest, rErr.Error())
+			return
+		}
+		cleanRankPtr = &cleanRank
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json")
-		return
-	}
-	if req.CustomTitle != nil || req.IsMuted != nil {
-		if err := s.store.UpdateGroupMember(r.Context(), gid, targetUID, req.CustomTitle, req.IsMuted); err != nil {
+	if cleanRankPtr != nil || req.IsMuted != nil {
+		if err := s.store.UpdateGroupMember(r.Context(), gid, targetUID, cleanRankPtr, req.IsMuted); err != nil {
 			writeErr(w, http.StatusNotFound, "成员不存在")
 			return
 		}
 	}
-	hasBannedPatch := (len(req.BannedRights) > 0 && string(req.BannedRights) != "null") || req.BannedRightsJSON != nil || req.UntilDate != nil
 	if hasBannedPatch {
 		brJSON, mutedFromRights, untilTime := normalizeGranularBannedRights(req.BannedRights, req.BannedRightsJSON, req.UntilDate)
 		isMuted := mutedFromRights
@@ -398,6 +492,9 @@ func (s *Server) handleUpdateGroupMember(w http.ResponseWriter, r *http.Request)
 		})
 	}
 	if updated, gErr := s.store.GetGroup(r.Context(), gid); gErr == nil && updated != nil {
+		if cleanRankPtr != nil {
+			s.broadcastGroupMemberRankUpdated(r.Context(), updated, claims.UID, targetUID, *cleanRankPtr)
+		}
 		s.broadcastGroupUpdatedForTarget(r.Context(), updated, targetUID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1092,8 +1189,13 @@ func (s *Server) handleRescheduleMessage(w http.ResponseWriter, r *http.Request)
 	claims := getClaims(r.Context())
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
 	var req struct {
-		SendAt  string         `json:"send_at"`
-		Payload map[string]any `json:"payload"`
+		SendAt               string         `json:"send_at"`
+		Payload              map[string]any `json:"payload"`
+		RepeatPeriodSec      *int           `json:"repeat_period_sec"`
+		ScheduleRepeatPeriod *int           `json:"schedule_repeat_period"`
+		Silent               *bool          `json:"silent"`
+		IsSilent             *bool          `json:"is_silent"`
+		SendWhenOnline       *bool          `json:"send_when_online"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -1117,16 +1219,51 @@ func (s *Server) handleRescheduleMessage(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "仅待发送的定时消息可修改")
 		return
 	}
-	if req.Payload != nil {
-		var newSendAt *time.Time
-		if strings.TrimSpace(req.SendAt) != "" {
-			ts, pErr := time.Parse(time.RFC3339, strings.TrimSpace(req.SendAt))
-			if pErr != nil {
-				writeErr(w, http.StatusBadRequest, "invalid send_at")
+
+	repeatPtr := req.RepeatPeriodSec
+	if repeatPtr == nil {
+		repeatPtr = req.ScheduleRepeatPeriod
+	}
+	silentPtr := req.Silent
+	if silentPtr == nil {
+		silentPtr = req.IsSilent
+	}
+	if repeatPtr != nil && *repeatPtr != 0 {
+		if !s.requireFeature(w, r, "allow_repeat_scheduled") {
+			return
+		}
+		if !models.IsAllowedRepeatPeriod(*repeatPtr) {
+			writeErr(w, http.StatusBadRequest, "周期重复定时仅支持每天/每周/每两周/每月/每年（>=24小时）")
+			return
+		}
+		if sm.RepeatPeriodSec == 0 {
+			cnt, cErr := s.store.CountActiveRepeatingScheduledMessages(r.Context(), sm.OwnerUID)
+			if cErr != nil {
+				writeErr(w, http.StatusInternalServerError, cErr.Error())
 				return
 			}
-			newSendAt = &ts
+			if cnt >= models.MaxActiveRepeatSchedulesPerUser {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("每人最多同时拥有 %d 个周期重复定时消息", models.MaxActiveRepeatSchedulesPerUser))
+				return
+			}
 		}
+	}
+
+	var newSendAt *time.Time
+	if strings.TrimSpace(req.SendAt) != "" {
+		ts, pErr := time.Parse(time.RFC3339, strings.TrimSpace(req.SendAt))
+		if pErr != nil {
+			writeErr(w, http.StatusBadRequest, "invalid send_at")
+			return
+		}
+		newSendAt = &ts
+	}
+	if req.Payload == nil && newSendAt == nil && repeatPtr == nil && silentPtr == nil {
+		writeErr(w, http.StatusBadRequest, "invalid send_at")
+		return
+	}
+
+	if req.Payload != nil {
 		var existing map[string]any
 		_ = json.Unmarshal([]byte(sm.PayloadJSON), &existing)
 		if existing == nil {
@@ -1203,6 +1340,15 @@ func (s *Server) handleRescheduleMessage(w http.ResponseWriter, r *http.Request)
 				delete(existing, "entities")
 			}
 		}
+		if silentPtr != nil {
+			if *silentPtr {
+				existing["silent"] = true
+				existing["is_silent"] = true
+			} else {
+				delete(existing, "silent")
+				delete(existing, "is_silent")
+			}
+		}
 		if code, errMsg := s.authorizePayloadMediaRefsForScheduled(r.Context(), claims, existing, sm.ID); code != 0 {
 			writeErr(w, code, errMsg)
 			return
@@ -1230,7 +1376,7 @@ func (s *Server) handleRescheduleMessage(w http.ResponseWriter, r *http.Request)
 			}
 		}
 		newBytes, _ := json.Marshal(existing)
-		updated, uErr := s.store.UpdateScheduledMessage(r.Context(), sm.ID, sm.OwnerUID, string(newBytes), newSendAt)
+		updated, uErr := s.store.UpdateScheduledMessageOptions(r.Context(), sm.ID, sm.OwnerUID, string(newBytes), newSendAt, repeatPtr, silentPtr)
 		if uErr != nil {
 			if errors.Is(uErr, store.ErrNotFound) {
 				writeErr(w, http.StatusBadRequest, "仅待发送的定时消息可修改")
@@ -1243,12 +1389,25 @@ func (s *Server) handleRescheduleMessage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	ts, err := time.Parse(time.RFC3339, strings.TrimSpace(req.SendAt))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid send_at")
-		return
+	newPayloadJSON := ""
+	if silentPtr != nil {
+		var existing map[string]any
+		_ = json.Unmarshal([]byte(sm.PayloadJSON), &existing)
+		if existing == nil {
+			existing = map[string]any{"type": models.MsgTypeText}
+		}
+		if *silentPtr {
+			existing["silent"] = true
+			existing["is_silent"] = true
+		} else {
+			delete(existing, "silent")
+			delete(existing, "is_silent")
+		}
+		if b, mErr := json.Marshal(existing); mErr == nil {
+			newPayloadJSON = string(b)
+		}
 	}
-	updated, err := s.store.UpdateScheduledMessage(r.Context(), sm.ID, sm.OwnerUID, "", &ts)
+	updated, err := s.store.UpdateScheduledMessageOptions(r.Context(), sm.ID, sm.OwnerUID, newPayloadJSON, newSendAt, repeatPtr, silentPtr)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusBadRequest, "仅待发送的定时消息可修改")

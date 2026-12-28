@@ -1,11 +1,18 @@
 // FaDianBao v3.4.0 Complete P0 + P1 Official Parity Dispatcher
 import type {
+  ApiAiComposeTone,
+  ApiAiComposeToneDefault,
+  ApiAiComposeToneExample,
+  ApiAiComposeToneType,
   ApiChat,
   ApiChatFolder,
+  ApiFormattedText,
+  ApiInputAiComposeTone,
   ApiMessage,
   ApiOnProgress,
   ApiPeerStories,
   ApiPrivacySettings,
+  ApiRichMessage,
   ApiStory,
   ApiUser,
   ApiWebPageFull,
@@ -46,10 +53,125 @@ import {
   registerAvatarUrls,
   registerMediaUrl,
   serializeApiReactionToGoKey,
+  serverEntitiesToApiEntities,
   setDefaultQuickReactionKey,
   setKnownCloseFriends,
   setKnownStoriesHiddenUids,
 } from './mappers';
+
+function mapServerAiToneToApi(raw: any): ApiAiComposeToneType | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const rawToneKey = String(raw.tone || raw.slug || '').trim();
+  const rawId = raw.id !== undefined && raw.id !== null ? String(raw.id).trim() : '';
+  if (raw.is_default || raw.type === 'default' || (!rawId && rawToneKey)) {
+    const defaultTone: ApiAiComposeToneDefault = {
+      tone: rawToneKey || 'formal',
+      title: String(raw.title || rawToneKey || '风格'),
+      emojiId: String(raw.emoji_id ?? raw.emojiId ?? '0'),
+    };
+    return defaultTone;
+  }
+  if (!rawId) return undefined;
+  const authorUid = String(raw.author_uid || raw.owner_uid || '').trim();
+  const displayAuthor = Boolean(raw.display_author ?? raw.shouldDisplayAuthor);
+  const customTone: ApiAiComposeTone = {
+    id: rawId,
+    accessHash: String(raw.access_hash ?? raw.accessHash ?? rawId),
+    slug: String(raw.slug || `tone_${rawId}`),
+    title: String(raw.title || '自定义风格'),
+    prompt: String(raw.prompt || ''),
+    emojiId: String(raw.emoji_id ?? raw.emojiId ?? '0'),
+    isCreator: Boolean(raw.is_creator ?? raw.isCreator ?? (fdbClient.currentUser?.uid && raw.owner_uid === fdbClient.currentUser.uid))
+      ? true
+      : undefined,
+    ...(displayAuthor && authorUid ? { authorId: goUserIdToTgId(authorUid) } : {}),
+    installsCount: Number(raw.installs_count ?? raw.installsCount ?? 0) || undefined,
+  };
+  return customTone;
+}
+
+function serializeInputAiToneForChatStyle(tone?: ApiInputAiComposeTone): Record<string, any> | undefined {
+  if (!tone) return undefined;
+  if (tone.type === 'default') return { type: 'default', tone: tone.tone, slug: tone.tone };
+  if (tone.type === 'id') return { type: 'id', id: tone.id };
+  if (tone.type === 'slug') return { type: 'slug', slug: tone.slug };
+  if (tone.type === 'singleUse') return { type: 'single_use', prompt: tone.customPrompt };
+  return undefined;
+}
+
+function serializeInputAiToneFieldsForCompose(
+  tone?: ApiInputAiComposeTone,
+): { tone?: string; tone_id?: number; tone_slug?: string; custom_prompt?: string } {
+  if (!tone) return {};
+  if (tone.type === 'default') {
+    const key = String(tone.tone || '').trim();
+    return key ? { tone: key } : {};
+  }
+  if (tone.type === 'id') {
+    const rawId = String(tone.id || '').trim();
+    const numId = Number(rawId);
+    if (Number.isSafeInteger(numId) && numId > 0) {
+      return { tone_id: numId };
+    }
+    return rawId ? { tone_slug: rawId } : {};
+  }
+  if (tone.type === 'slug') {
+    const slug = String(tone.slug || '').trim();
+    return slug ? { tone_slug: slug } : {};
+  }
+  if (tone.type === 'singleUse') {
+    const prompt = String(tone.customPrompt || '').trim();
+    return prompt ? { custom_prompt: prompt } : {};
+  }
+  return {};
+}
+
+function resolveAiToneIdentifier(tone?: ApiInputAiComposeTone | string | number): string {
+  if (typeof tone === 'string' || typeof tone === 'number') return String(tone).trim();
+  if (!tone || typeof tone !== 'object') return '';
+  if (tone.type === 'id') return String(tone.id || '').trim();
+  if (tone.type === 'slug') return String(tone.slug || '').trim();
+  if (tone.type === 'default') return String(tone.tone || '').trim();
+  return '';
+}
+
+function extractPlainTextFromRichMessage(rich?: any): string {
+  if (!rich || !Array.isArray(rich.blocks)) return '';
+  const parts: string[] = [];
+  const visit = (node: any) => {
+    if (!node) return;
+    if (typeof node === 'string') {
+      if (node.trim()) parts.push(node);
+      return;
+    }
+    if (typeof node.text === 'string' && node.text.trim()) {
+      parts.push(node.text);
+    } else if (node.text && typeof node.text === 'object') {
+      visit(node.text);
+    }
+    if (Array.isArray(node.blocks)) node.blocks.forEach(visit);
+    if (Array.isArray(node.items)) node.items.forEach(visit);
+    if (Array.isArray(node.rows)) node.rows.forEach(visit);
+    if (Array.isArray(node.cells)) node.cells.forEach(visit);
+  };
+  rich.blocks.forEach(visit);
+  return parts.join('\n').trim();
+}
+
+function mapAiHttpError(err: any): 'floodPremium' | 'aiError' | 'toneInvalid' | 'generic' {
+  const status = Number(err?.status || 0);
+  const code = String(err?.code || err?.data?.code || err?.message || '').toUpperCase();
+  if (status === 429 || code.includes('FLOOD') || code.includes('RATE_LIMIT') || code.includes('DAILY_LIMIT')) {
+    return 'floodPremium';
+  }
+  if (code.includes('TONE_INVALID') || code.includes('TONE_NOT_FOUND')) {
+    return 'toneInvalid';
+  }
+  if (status >= 500 || code.includes('AI_ERROR') || code.includes('UPSTREAM')) {
+    return 'aiError';
+  }
+  return 'generic';
+}
 
 const AVAILABLE_REACTION_EMOJIS = ['👍', '❤️', '🔥', '🎉', '😂', '😮', '😢', '🙏', '👏', '🤝'];
 
@@ -1221,6 +1343,21 @@ export async function dispatchFdbV34Method(
           `/api/v1/messages/${encodeURIComponent(goMsgId)}/reactions/${encodeURIComponent(targetUid)}`,
           { method: 'DELETE' },
         ).catch(() => undefined);
+      }
+      return { handled: true, value: true };
+    }
+
+    case 'deleteParticipantReactions': {
+      const chat: ApiChat = p?.chat;
+      const groupId = tgIdToGoGroupId(chat?.id || p?.chatId);
+      const targetUid = p?.peer?.id
+        ? tgIdToGoUserId(p.peer.id)
+        : (p?.user?.id ? tgIdToGoUserId(p.user.id) : undefined);
+      if (groupId && targetUid) {
+        await fdbClient.apiFetch(
+          `/api/v1/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(targetUid)}/reactions`,
+          { method: 'DELETE' },
+        );
       }
       return { handled: true, value: true };
     }
@@ -2620,6 +2757,391 @@ export async function dispatchFdbV34Method(
       const callId = String(p?.call?.id || '');
       const origin = typeof window !== 'undefined' ? window.location.origin : '';
       return { handled: true, value: `${origin}/#call/${callId}` };
+    }
+
+    // ==================== 11B. GAP-08 Group Call Comments ====================
+    case 'fetchGroupCallComments': {
+      if (!fdbFeatureFlags.isAllowed('allow_group_call_comments')) {
+        return { handled: true, value: [] };
+      }
+      const callId = String(p?.call?.id || p?.callId || '').trim();
+      if (!callId) {
+        return { handled: true, value: [] };
+      }
+      const rawLimit = Number(p?.limit || 60);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.floor(rawLimit)) : 60;
+      const res = await fdbClient.apiFetch<{ comments?: any[] }>(
+        `/api/v1/group-calls/${encodeURIComponent(callId)}/comments?limit=${limit}`,
+      ).catch(() => ({ comments: [] }));
+      if (Array.isArray(res?.comments)) {
+        fdbClient.hydrateGroupCallComments(callId, res.comments);
+      }
+      return { handled: true, value: fdbClient.getGroupCallComments(callId) };
+    }
+
+    case 'sendGroupCallMessage': {
+      if (!fdbFeatureFlags.isAllowed('allow_group_call_comments')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已关闭群通话实时弹幕功能', isSlowMode: false } });
+        return { handled: true, value: false };
+      }
+      const callId = String(p?.call?.id || p?.callId || '').trim();
+      const text = typeof p?.message === 'string'
+        ? p.message.trim()
+        : String(p?.message?.text ?? p?.text ?? '').trim();
+      if (!callId || !text) {
+        return { handled: true, value: false };
+      }
+      const entities = typeof p?.message === 'object'
+        ? apiEntitiesToServerEntities(p.message?.entities)
+        : apiEntitiesToServerEntities(p?.entities);
+      const res = await fdbClient.apiFetch<{ comment?: any }>(
+        `/api/v1/group-calls/${encodeURIComponent(callId)}/comments`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            text,
+            message: text,
+            ...(entities.length > 0 ? { entities } : {}),
+          }),
+        },
+      );
+      if (res?.comment) {
+        fdbClient.pushGroupCallComment({ ...res.comment, call_id: res.comment.call_id || callId });
+      }
+      return { handled: true, value: res?.comment || true };
+    }
+
+    case 'deleteGroupCallMessages': {
+      const callId = String(p?.call?.id || p?.callId || '').trim();
+      const rawIds: Array<string | number> = Array.isArray(p?.messageIds)
+        ? p.messageIds
+        : (Array.isArray(p?.ids) ? p.ids : (p?.commentId !== undefined ? [p.commentId] : []));
+      if (!callId || rawIds.length === 0) {
+        return { handled: true, value: false };
+      }
+      for (const id of rawIds) {
+        await fdbClient.apiFetch(
+          `/api/v1/group-calls/${encodeURIComponent(callId)}/comments/${encodeURIComponent(String(id))}`,
+          { method: 'DELETE' },
+        );
+      }
+      fdbClient.removeGroupCallComments(callId, rawIds);
+      return { handled: true, value: true };
+    }
+
+    // ==================== 11C. GAP-09 Suggest Birthday ====================
+    case 'suggestBirthday': {
+      const targetUid = p?.user?.id ? tgIdToGoUserId(p.user.id) : (p?.userId ? tgIdToGoUserId(p.userId) : undefined);
+      const bday = p?.birthday;
+      const day = Number(bday?.day || 0);
+      const month = Number(bday?.month || 0);
+      const year = Number(bday?.year || 0);
+      if (!targetUid || day < 1 || day > 31 || month < 1 || month > 12) {
+        return { handled: true, value: false };
+      }
+      await fdbClient.apiFetch(
+        `/api/v1/users/${encodeURIComponent(targetUid)}/suggest-birthday`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            day,
+            month,
+            ...(Number.isFinite(year) && year > 0 ? { year } : {}),
+          }),
+        },
+      );
+      return { handled: true, value: true };
+    }
+
+    // ==================== 11D. GAP-17 Private OpenAI-Compatible AI ====================
+    case 'fetchMessageSummary': {
+      if (!fdbFeatureFlags.isAiComposeEnabled()) {
+        return { handled: true, value: undefined };
+      }
+      const chat: ApiChat | undefined = p?.chat;
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      const goMsgId = chat?.id && p?.id ? tgMsgNumToGoId(chat.id, Number(p.id)) : undefined;
+      const cachedMsg = chat?.id && p?.id
+        ? fdbClient.messagesByChatTgId.get(chat.id)?.get(Number(p.id))
+        : undefined;
+      const targetText = String(p?.text || cachedMsg?.content?.text?.text || '').trim();
+      try {
+        const res = await fdbClient.apiFetch<{
+          summary?: string | { text?: string; entities?: any[] };
+          text?: string;
+          entities?: any[];
+        }>('/api/v1/ai/summarize', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...(peer ? { channel_id: peer.channelId, channel_type: peer.channelType } : {}),
+            ...(goMsgId ? { message_id: goMsgId } : {}),
+            ...(targetText ? { text: targetText } : {}),
+            ...(p?.toLanguageCode ? { to_lang: String(p.toLanguageCode) } : {}),
+            ...(p?.tone ? { tone: String(p.tone) } : {}),
+          }),
+        });
+        const summaryText = typeof res?.summary === 'string'
+          ? res.summary
+          : String(res?.summary?.text || res?.text || '').trim();
+        if (!summaryText) return { handled: true, value: undefined };
+        const rawEntities = typeof res?.summary === 'object' ? res.summary?.entities : res?.entities;
+        const entities = serverEntitiesToApiEntities(rawEntities);
+        const formatted: ApiFormattedText = entities ? { text: summaryText, entities } : { text: summaryText };
+        return { handled: true, value: formatted };
+      } catch {
+        return { handled: true, value: undefined };
+      }
+    }
+
+    case 'composeMessageWithAI': {
+      if (!fdbFeatureFlags.isAiComposeEnabled()) {
+        return { handled: true, value: { error: 'aiError' } };
+      }
+      const textObj: ApiFormattedText | undefined = p?.text;
+      const rawText = typeof textObj === 'string' ? textObj : String(textObj?.text || '');
+      const entities = typeof textObj === 'object' ? apiEntitiesToServerEntities(textObj?.entities) : [];
+      try {
+        const res = await fdbClient.apiFetch<{
+          result_text?: string | { text?: string; entities?: any[] };
+          diff_text?: string | { text?: string; entities?: any[] };
+          text?: string;
+          entities?: any[];
+        }>('/api/v1/ai/compose', {
+          method: 'POST',
+          body: JSON.stringify({
+            text: rawText,
+            ...(entities.length > 0 ? { entities } : {}),
+            proofread: Boolean(p?.shouldProofread),
+            emojify: Boolean(p?.isEmojify),
+            ...(p?.translateToLang ? { translate_to_lang: String(p.translateToLang) } : {}),
+            ...serializeInputAiToneFieldsForCompose(p?.tone),
+          }),
+        });
+        const outText = typeof res?.result_text === 'string'
+          ? res.result_text
+          : String(res?.result_text?.text || res?.text || '').trim();
+        if (!outText) return { handled: true, value: { error: 'generic' } };
+        const outEntities = serverEntitiesToApiEntities(
+          typeof res?.result_text === 'object' ? res.result_text?.entities : res?.entities,
+        );
+        const resultText: ApiFormattedText = outEntities ? { text: outText, entities: outEntities } : { text: outText };
+        const diffRaw = typeof res?.diff_text === 'string'
+          ? res.diff_text
+          : String(res?.diff_text?.text || '').trim();
+        const diffEntities = typeof res?.diff_text === 'object'
+          ? serverEntitiesToApiEntities(res.diff_text?.entities)
+          : undefined;
+        const diffText: ApiFormattedText | undefined = diffRaw
+          ? (diffEntities ? { text: diffRaw, entities: diffEntities } : { text: diffRaw })
+          : undefined;
+        return {
+          handled: true,
+          value: {
+            result: {
+              resultText,
+              ...(diffText ? { diffText } : {}),
+            },
+          },
+        };
+      } catch (err: any) {
+        return { handled: true, value: { error: mapAiHttpError(err) } };
+      }
+    }
+
+    case 'composeRichMessageWithAI': {
+      if (!fdbFeatureFlags.isAiComposeEnabled()) {
+        return { handled: true, value: { error: 'aiError' } };
+      }
+      const plainText = extractPlainTextFromRichMessage(p?.text);
+      try {
+        const res = await fdbClient.apiFetch<{
+          result_text?: string | { text?: string };
+          text?: string;
+        }>('/api/v1/ai/compose', {
+          method: 'POST',
+          body: JSON.stringify({
+            text: plainText,
+            proofread: Boolean(p?.shouldProofread),
+            emojify: Boolean(p?.isEmojify),
+            ...(p?.translateToLang ? { translate_to_lang: String(p.translateToLang) } : {}),
+            ...serializeInputAiToneFieldsForCompose(p?.tone),
+          }),
+        });
+        const outText = typeof res?.result_text === 'string'
+          ? res.result_text
+          : String(res?.result_text?.text || res?.text || '').trim();
+        if (!outText) return { handled: true, value: { error: 'generic' } };
+        const richResult: ApiRichMessage = {
+          blocks: [{
+            type: 'paragraph',
+            text: { type: 'plain', text: outText },
+          }],
+        };
+        return { handled: true, value: { result: richResult } };
+      } catch (err: any) {
+        return { handled: true, value: { error: mapAiHttpError(err) } };
+      }
+    }
+
+    case 'fetchAiComposeTones': {
+      if (!fdbFeatureFlags.isAiComposeEnabled()) {
+        return { handled: true, value: { tones: [], hash: '0' } };
+      }
+      const res = await fdbClient.apiFetch<{ tones?: any[]; hash?: string | number }>('/api/v1/ai/tones')
+        .catch(() => ({ tones: [], hash: '0' }));
+      const tones = (Array.isArray(res?.tones) ? res.tones : [])
+        .map(mapServerAiToneToApi)
+        .filter((t): t is ApiAiComposeToneType => Boolean(t));
+      return {
+        handled: true,
+        value: {
+          tones,
+          hash: String(res?.hash ?? tones.length),
+        },
+      };
+    }
+
+    case 'createAiTone': {
+      if (!fdbFeatureFlags.isAiComposeEnabled()) {
+        return { handled: true, value: undefined };
+      }
+      const res = await fdbClient.apiFetch<{ tone?: any }>('/api/v1/ai/tones', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: String(p?.title || '').trim(),
+          prompt: String(p?.prompt || '').trim(),
+          emoji_id: Number(p?.emojiId || 0) || 0,
+          display_author: Boolean(p?.shouldDisplayAuthor),
+        }),
+      });
+      return { handled: true, value: mapServerAiToneToApi(res?.tone || res) };
+    }
+
+    case 'updateAiTone': {
+      if (!fdbFeatureFlags.isAiComposeEnabled()) {
+        return { handled: true, value: undefined };
+      }
+      const toneId = resolveAiToneIdentifier(p?.tone ?? p?.id);
+      if (!toneId) return { handled: true, value: undefined };
+      const res = await fdbClient.apiFetch<{ tone?: any }>(`/api/v1/ai/tones/${encodeURIComponent(toneId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          ...(p?.title !== undefined ? { title: String(p.title).trim() } : {}),
+          ...(p?.prompt !== undefined ? { prompt: String(p.prompt).trim() } : {}),
+          ...(p?.emojiId !== undefined ? { emoji_id: Number(p.emojiId || 0) || 0 } : {}),
+          ...(p?.shouldDisplayAuthor !== undefined ? { display_author: Boolean(p.shouldDisplayAuthor) } : {}),
+        }),
+      });
+      return { handled: true, value: mapServerAiToneToApi(res?.tone || res) };
+    }
+
+    case 'deleteAiTone': {
+      if (!fdbFeatureFlags.isAiComposeEnabled()) {
+        return { handled: true, value: false };
+      }
+      const toneId = resolveAiToneIdentifier(p?.tone ?? p?.id);
+      if (!toneId) return { handled: true, value: false };
+      await fdbClient.apiFetch(`/api/v1/ai/tones/${encodeURIComponent(toneId)}`, {
+        method: 'DELETE',
+      });
+      return { handled: true, value: true };
+    }
+
+    case 'fetchAiTone': {
+      if (!fdbFeatureFlags.isAiComposeEnabled()) {
+        return { handled: true, value: { tones: [] } };
+      }
+      const toneId = resolveAiToneIdentifier(p?.tone ?? p?.id ?? p?.slug);
+      const queryPath = toneId && p?.tone?.type === 'slug'
+        ? `/api/v1/ai/tones?slug=${encodeURIComponent(toneId)}`
+        : '/api/v1/ai/tones';
+      const res = await fdbClient.apiFetch<{ tones?: any[]; tone?: any }>(queryPath)
+        .catch((): { tones?: any[]; tone?: any } => ({ tones: [] }));
+      const all = (Array.isArray(res?.tones) ? res.tones : (res?.tone ? [res.tone] : []))
+        .map(mapServerAiToneToApi)
+        .filter((t): t is ApiAiComposeToneType => Boolean(t));
+      const matched = toneId
+        ? all.filter((t) => ('id' in t ? (t.id === toneId || t.slug === toneId) : t.tone === toneId))
+        : all;
+      return { handled: true, value: { tones: matched } };
+    }
+
+    case 'fetchAiToneExample': {
+      if (!fdbFeatureFlags.isAiComposeEnabled()) {
+        return { handled: true, value: undefined };
+      }
+      const toneId = resolveAiToneIdentifier(p?.tone ?? p?.id);
+      if (!toneId) return { handled: true, value: undefined };
+      const num = Number(p?.num || 0) || 0;
+      const res = await fdbClient.apiFetch<{
+        from?: string | { text?: string; entities?: any[] };
+        to?: string | { text?: string; entities?: any[] };
+        before?: string | { text?: string; entities?: any[] };
+        after?: string | { text?: string; entities?: any[] };
+        example?: { from?: any; to?: any; before?: any; after?: any };
+      }>(`/api/v1/ai/tones/${encodeURIComponent(toneId)}/example?num=${num}`).catch(() => undefined);
+      const src = res?.example || res;
+      if (!src) return { handled: true, value: undefined };
+      const rawFrom = src.from ?? src.before;
+      const rawTo = src.to ?? src.after;
+      const fromText = typeof rawFrom === 'string' ? rawFrom : String(rawFrom?.text || '');
+      const toText = typeof rawTo === 'string' ? rawTo : String(rawTo?.text || '');
+      if (!fromText && !toText) return { handled: true, value: undefined };
+      const fromEntities = typeof rawFrom === 'object' ? serverEntitiesToApiEntities(rawFrom?.entities) : undefined;
+      const toEntities = typeof rawTo === 'object' ? serverEntitiesToApiEntities(rawTo?.entities) : undefined;
+      const example: ApiAiComposeToneExample = {
+        from: fromEntities ? { text: fromText, entities: fromEntities } : { text: fromText },
+        to: toEntities ? { text: toText, entities: toEntities } : { text: toText },
+      };
+      return { handled: true, value: example };
+    }
+
+    case 'saveAiTone': {
+      if (!fdbFeatureFlags.isAiComposeEnabled()) {
+        return { handled: true, value: false };
+      }
+      const toneId = resolveAiToneIdentifier(p?.tone ?? p?.id);
+      if (!toneId) return { handled: true, value: false };
+      try {
+        if (p?.unsave) {
+          await fdbClient.apiFetch(`/api/v1/ai/tones/${encodeURIComponent(toneId)}`, {
+            method: 'DELETE',
+          });
+        } else {
+          await fdbClient.apiFetch(`/api/v1/ai/tones/${encodeURIComponent(toneId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ save: true }),
+          });
+        }
+        return { handled: true, value: true };
+      } catch {
+        return { handled: true, value: false };
+      }
+    }
+
+    case 'setAiChatStyle': {
+      if (!fdbFeatureFlags.isAiComposeEnabled()) {
+        return { handled: true, value: false };
+      }
+      const peerObj = p?.peer || p?.chat;
+      const peer = peerObj?.id ? resolveGoPeer(peerObj.id) : undefined;
+      if (!peer) return { handled: true, value: false };
+      await fdbClient.apiFetch('/api/v1/ai/chat-style', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel_id: peer.channelId,
+          channel_type: peer.channelType,
+          style: p?.style
+            ? {
+              tone: serializeInputAiToneForChatStyle(p.style.tone),
+              translate_to_lang: p.style.translateToLang || '',
+              emojify: Boolean(p.style.isEmojify),
+              proofread: Boolean(p.style.shouldProofread),
+            }
+            : null,
+        }),
+      }).catch(() => undefined);
+      return { handled: true, value: true };
     }
 
     // ==================== 12. Offline Web Push (VAPID) ====================

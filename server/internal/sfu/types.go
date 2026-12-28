@@ -10,7 +10,7 @@ import (
 
 const (
 	// Version identifies the fadianbao-sfu sidecar protocol and build version.
-	Version = "4.6.20"
+	Version = "4.6.21"
 
 	// DefaultMaxVoicePerRoom is the locked default voice/total participant cap per room.
 	DefaultMaxVoicePerRoom = 30

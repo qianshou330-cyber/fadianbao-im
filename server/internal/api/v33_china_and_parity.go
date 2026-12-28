@@ -216,28 +216,73 @@ func (s *Server) handleTransferGroupOwner(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusNotFound, "群组不存在")
 		return
 	}
-	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+	if g.OwnerUID != claims.UID {
 		writeErr(w, http.StatusForbidden, "仅群主可转让群组所有权")
+		return
+	}
+	if !models.IsAdminRole(claims.Role) && s.store.IsGroupBanned(r.Context(), gid, claims.UID) {
+		writeErr(w, http.StatusForbidden, "您已被移出或封禁于该群组")
 		return
 	}
 	var req struct {
 		NewOwnerUID string `json:"new_owner_uid"`
+		Password    string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.NewOwnerUID) == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil || strings.TrimSpace(req.NewOwnerUID) == "" {
 		writeErr(w, http.StatusBadRequest, "new_owner_uid is required")
 		return
 	}
 	newOwnerUID := strings.TrimSpace(req.NewOwnerUID)
-	if err := s.store.TransferGroupOwner(r.Context(), gid, g.OwnerUID, newOwnerUID); err != nil {
+	if newOwnerUID == g.OwnerUID {
+		writeErr(w, http.StatusBadRequest, "目标用户已是当前群主")
+		return
+	}
+	if !s.store.IsGroupMember(r.Context(), gid, newOwnerUID) || s.store.IsGroupBanned(r.Context(), gid, newOwnerUID) {
+		writeErr(w, http.StatusBadRequest, "新群主必须是群内活跃非封禁成员")
+		return
+	}
+	// Round 29 (GAP-03 / Contract C): Strict 2FA verification matching MTProto editChatCreator.
+	pwRec, pwErr := s.store.GetUser2FAPassword(r.Context(), claims.UID)
+	if pwErr != nil && !errors.Is(pwErr, store.ErrNotFound) {
+		writeErr(w, http.StatusInternalServerError, "failed to load 2fa state")
+		return
+	}
+	if pwErr != nil || pwRec == nil || !pwRec.Enabled || len(pwRec.Verifier) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":   "PASSWORD_MISSING",
+			"code":    "PASSWORD_MISSING",
+			"message": "转让群主前必须先开启账号二步验证密码",
+		})
+		return
+	}
+	if strings.TrimSpace(req.Password) == "" || !models.VerifyTelegramSRPPlaintextPassword(pwRec, req.Password) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":   "PASSWORD_HASH_INVALID",
+			"code":    "PASSWORD_HASH_INVALID",
+			"message": "二步验证密码不正确",
+		})
+		return
+	}
+	oldOwnerUID := g.OwnerUID
+	if err := s.store.TransferGroupOwner(r.Context(), gid, oldOwnerUID, newOwnerUID); err != nil {
 		writeErr(w, http.StatusBadRequest, "新群主必须是群内成员")
 		return
 	}
+	_ = s.store.AppendChannelAdminLog(r.Context(), &models.ChannelAdminLog{
+		GroupID:   gid,
+		ActorUID:  claims.UID,
+		Action:    "change_creator",
+		TargetUID: newOwnerUID,
+		PrevValue: oldOwnerUID,
+		NewValue:  newOwnerUID,
+	})
 	updated, _ := s.store.GetGroup(r.Context(), gid)
 	if updated != nil {
 		s.hydrateGroupMedia(updated)
 		s.broadcastGroupUpdatedForTarget(r.Context(), updated, newOwnerUID)
 		s.attachGroupViewerRights(r.Context(), updated, claims.UID)
 	}
+	s.emitGroupCreatorServiceMessage(r.Context(), gid, claims.UID, newOwnerUID, "change_creator")
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
 }
 
@@ -296,6 +341,9 @@ func (s *Server) handleReviewJoinRequests(w http.ResponseWriter, r *http.Request
 			}
 			if len(uids) > 0 {
 				_ = s.hub.AddSubscribers(r.Context(), gid, models.ChannelTypeGroup, uids)
+				for _, uid := range uids {
+					s.deliverGroupWelcomeMessages(r.Context(), gid, uid)
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "processed": count})
@@ -310,6 +358,7 @@ func (s *Server) handleReviewJoinRequests(w http.ResponseWriter, r *http.Request
 	if req.Approve {
 		s.hub.JoinGroupOnline(targetUID, gid)
 		_ = s.hub.AddSubscribers(r.Context(), gid, models.ChannelTypeGroup, []string{targetUID})
+		s.deliverGroupWelcomeMessages(r.Context(), gid, targetUID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "approved": req.Approve})
 }

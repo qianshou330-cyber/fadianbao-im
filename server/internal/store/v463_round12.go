@@ -801,7 +801,7 @@ func (s *PostgresStore) ClaimDueScheduledMessages(ctx context.Context, limit int
 		SET status = 'sending'
 		FROM due
 		WHERE s.id = due.id
-		RETURNING s.id, s.owner_uid, s.channel_id, s.channel_type, s.payload_json, s.send_at, s.status, s.error_message, s.created_at, s.sent_at
+		RETURNING s.id, s.owner_uid, s.channel_id, s.channel_type, s.payload_json, s.send_at, COALESCE(s.repeat_period_sec, 0), COALESCE(s.silent, FALSE), s.status, s.error_message, s.created_at, s.sent_at
 	`, limit)
 	if err != nil {
 		return nil, err
@@ -810,7 +810,7 @@ func (s *PostgresStore) ClaimDueScheduledMessages(ctx context.Context, limit int
 	out := make([]models.ScheduledMessage, 0)
 	for rows.Next() {
 		var sm models.ScheduledMessage
-		if err := rows.Scan(&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt); err != nil {
+		if err := rows.Scan(&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.RepeatPeriodSec, &sm.Silent, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt); err != nil {
 			return nil, err
 		}
 		out = append(out, sm)
@@ -829,10 +829,10 @@ func (s *PostgresStore) ClaimScheduledMessageByID(ctx context.Context, ownerUID,
 		UPDATE scheduled_messages
 		SET status = 'sending'
 		WHERE id = $1 AND owner_uid = $2 AND status = 'pending'
-		RETURNING id, owner_uid, channel_id, channel_type, payload_json, send_at, status, error_message, created_at, sent_at
+		RETURNING id, owner_uid, channel_id, channel_type, payload_json, send_at, COALESCE(repeat_period_sec, 0), COALESCE(silent, FALSE), status, error_message, created_at, sent_at
 	`, schedID, ownerUID).Scan(
 		&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON,
-		&sm.SendAt, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt,
+		&sm.SendAt, &sm.RepeatPeriodSec, &sm.Silent, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound

@@ -2425,7 +2425,7 @@
   },
   "lng_ai_compose_title": {
     "plural": false,
-    "zh": "AI 编辑器"
+    "zh": "AI 智能写作"
   },
   "lng_ai_compose_to_language": {
     "plural": false,
@@ -7803,6 +7803,34 @@
     "plural": false,
     "zh": "已删除的动态"
   },
+  "lng_dialogs_batch_archive": {
+    "plural": false,
+    "zh": "归档"
+  },
+  "lng_dialogs_batch_delete": {
+    "plural": false,
+    "zh": "删除"
+  },
+  "lng_dialogs_batch_mute": {
+    "plural": false,
+    "zh": "静音"
+  },
+  "lng_dialogs_batch_unarchive": {
+    "plural": false,
+    "zh": "取消归档"
+  },
+  "lng_dialogs_batch_unmute": {
+    "plural": false,
+    "zh": "取消静音"
+  },
+  "lng_dialogs_select": {
+    "plural": false,
+    "zh": "选择会话"
+  },
+  "lng_dialogs_selected_count": {
+    "plural": true,
+    "zh": "已选 {count} 个会话"
+  },
   "lng_dialogs_suggestions_birthday_about": {
     "plural": false,
     "zh": "让您的联系人知道您的生日。"
@@ -9650,6 +9678,10 @@
   "lng_export_title": {
     "plural": false,
     "zh": "导出您的数据"
+  },
+  "lng_export_topic": {
+    "plural": false,
+    "zh": "导出话题记录"
   },
   "lng_export_total_amount": {
     "plural": false,
@@ -21519,6 +21551,10 @@
     "plural": false,
     "zh": "当笔记本电脑处于省电模式时，自动禁用所有动画效果。"
   },
+  "lng_settings_power_avatars": {
+    "plural": false,
+    "zh": "暂停动态头像"
+  },
   "lng_settings_power_calls": {
     "plural": false,
     "zh": "通话动画"
@@ -24385,7 +24421,7 @@
   },
   "lng_suggest_birthday": {
     "plural": false,
-    "zh": "建议设置出生日期"
+    "zh": "建议设置生日"
   },
   "lng_suggest_birthday_box_confirm": {
     "plural": false,

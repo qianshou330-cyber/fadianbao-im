@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"fadianbao/server/internal/models"
@@ -93,11 +94,34 @@ func (m *MemoryStore) CreatePoll(_ context.Context, poll *models.Poll) error {
 	if poll.IsQuiz && poll.CorrectOption >= 0 && len(poll.CorrectAnswers) == 0 {
 		poll.CorrectAnswers = []int{poll.CorrectOption}
 	}
+	optMetaJSON := strings.TrimSpace(poll.OptionMetaJSON)
+	if optMetaJSON == "" || optMetaJSON == "null" {
+		optMetaJSON = "{}"
+	}
+	poll.OptionMetaJSON = optMetaJSON
 	cp := *poll
-	cp.Options = append([]models.PollOption(nil), poll.Options...)
+	if poll.CloseDate != nil {
+		cd := *poll.CloseDate
+		cp.CloseDate = &cd
+	}
+	cp.Options = make([]models.PollOption, len(poll.Options))
+	for i, opt := range poll.Options {
+		var addedAt *time.Time
+		if opt.AddedAt != nil {
+			t := *opt.AddedAt
+			addedAt = &t
+		}
+		cp.Options[i] = opt
+		cp.Options[i].AddedAt = addedAt
+		cp.Options[i].VoterUIDs = append([]string{}, opt.VoterUIDs...)
+	}
 	cp.CorrectAnswers = append([]int(nil), poll.CorrectAnswers...)
 	m.polls[poll.PollID] = &cp
 	m.pollVotes[poll.PollID] = make(map[string][]int)
+	if m.pollVoteRecords == nil {
+		m.pollVoteRecords = make(map[string][]models.PollVoteRecord)
+	}
+	m.pollVoteRecords[poll.PollID] = nil
 	return nil
 }
 
@@ -107,33 +131,52 @@ func (m *MemoryStore) computePollLocked(pollID string) (*models.Poll, error) {
 		return nil, ErrNotFound
 	}
 	cp := *orig
+	if orig.CloseDate != nil {
+		cd := *orig.CloseDate
+		cp.CloseDate = &cd
+	}
 	if cp.IsQuiz && cp.CorrectOption >= 0 && len(cp.CorrectAnswers) == 0 {
 		cp.CorrectAnswers = []int{cp.CorrectOption}
 	} else {
 		cp.CorrectAnswers = append([]int(nil), orig.CorrectAnswers...)
 	}
 	cp.Options = make([]models.PollOption, len(orig.Options))
+	idxToPos := make(map[int]int, len(orig.Options))
 	for i, opt := range orig.Options {
+		var addedAt *time.Time
+		if opt.AddedAt != nil {
+			t := *opt.AddedAt
+			addedAt = &t
+		}
 		cp.Options[i] = models.PollOption{
 			Index:     opt.Index,
 			Text:      opt.Text,
 			VoterUIDs: []string{},
 			VoteCount: 0,
+			AddedBy:   opt.AddedBy,
+			AddedAt:   addedAt,
+			MediaJSON: opt.MediaJSON,
+			LinkURL:   opt.LinkURL,
 		}
+		idxToPos[opt.Index] = i
 	}
+	applyPollOptionMeta(&cp)
 	votesByUser := m.pollVotes[pollID]
 	cp.TotalVoters = len(votesByUser)
 	cp.UserVotes = make(map[string][]int, len(votesByUser))
 	for uid, indices := range votesByUser {
 		cp.UserVotes[uid] = append([]int(nil), indices...)
 		for _, idx := range indices {
-			if idx >= 0 && idx < len(cp.Options) {
-				cp.Options[idx].VoteCount++
+			if pos, ok := idxToPos[idx]; ok {
+				cp.Options[pos].VoteCount++
 				if !cp.IsAnonymous {
-					cp.Options[idx].VoterUIDs = append(cp.Options[idx].VoterUIDs, uid)
+					cp.Options[pos].VoterUIDs = append(cp.Options[pos].VoterUIDs, uid)
 				}
 			}
 		}
+	}
+	if !cp.IsAnonymous && m.pollVoteRecords != nil && len(m.pollVoteRecords[pollID]) > 0 {
+		cp.VoteRecords = append([]models.PollVoteRecord(nil), m.pollVoteRecords[pollID]...)
 	}
 	return &cp, nil
 }
@@ -158,23 +201,48 @@ func (m *MemoryStore) VotePoll(_ context.Context, pollID, userUID string, option
 	if m.pollVotes[pollID] == nil {
 		m.pollVotes[pollID] = make(map[string][]int)
 	}
-	if p.IsQuiz && len(m.pollVotes[pollID][userUID]) > 0 {
+	if m.pollVoteRecords == nil {
+		m.pollVoteRecords = make(map[string][]models.PollVoteRecord)
+	}
+	if (p.IsQuiz || p.RevotingDisabled) && len(m.pollVotes[pollID][userUID]) > 0 {
 		out, _ := m.computePollLocked(pollID)
 		return out, ErrPollRevoteNotAllowed
 	}
+	validIndices := make(map[int]bool, len(p.Options))
+	for _, opt := range p.Options {
+		validIndices[opt.Index] = true
+	}
+	// Remove previous vote records for userUID
+	kept := make([]models.PollVoteRecord, 0, len(m.pollVoteRecords[pollID]))
+	for _, rec := range m.pollVoteRecords[pollID] {
+		if rec.UserUID != userUID {
+			kept = append(kept, rec)
+		}
+	}
 	if len(optionIndices) == 0 {
 		delete(m.pollVotes[pollID], userUID)
+		m.pollVoteRecords[pollID] = kept
 	} else {
+		now := time.Now().UTC()
+		seen := make(map[int]bool, len(optionIndices))
 		clean := make([]int, 0, len(optionIndices))
 		for _, idx := range optionIndices {
-			if idx >= 0 && idx < len(p.Options) {
+			if validIndices[idx] && !seen[idx] {
+				seen[idx] = true
 				clean = append(clean, idx)
+				kept = append(kept, models.PollVoteRecord{
+					PollID:      pollID,
+					UserUID:     userUID,
+					OptionIndex: idx,
+					VotedAt:     now,
+				})
 				if !p.AllowMultiple {
 					break
 				}
 			}
 		}
 		m.pollVotes[pollID][userUID] = clean
+		m.pollVoteRecords[pollID] = kept
 	}
 	return m.computePollLocked(pollID)
 }

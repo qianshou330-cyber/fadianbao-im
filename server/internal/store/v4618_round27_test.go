@@ -20,14 +20,14 @@ import (
 )
 
 func TestRound27_Migration027VersionAndConfigLinkDomain(t *testing.T) {
-	if models.ServerVersion != "4.6.20" {
-		t.Fatalf("expected ServerVersion=4.6.20, got %q", models.ServerVersion)
+	if models.ServerVersion != "4.6.21" {
+		t.Fatalf("expected ServerVersion=4.6.21, got %q", models.ServerVersion)
 	}
-	if models.ServerVersionCode != 480 {
-		t.Fatalf("expected ServerVersionCode=480, got %d", models.ServerVersionCode)
+	if models.ServerVersionCode != 481 {
+		t.Fatalf("expected ServerVersionCode=481, got %d", models.ServerVersionCode)
 	}
-	if sfu.Version != "4.6.20" {
-		t.Fatalf("expected sfu.Version=4.6.20, got %q", sfu.Version)
+	if sfu.Version != "4.6.21" {
+		t.Fatalf("expected sfu.Version=4.6.21, got %q", sfu.Version)
 	}
 
 	sql := migrations.V4618Round27ParitySQL
@@ -109,24 +109,26 @@ func TestRound27_FeatureFlags64BooleanKeysDefaultsNonBypassAndLegacyMerge(t *tes
 			stringCount++
 		}
 	}
-	if boolCount != 64 || stringCount != 2 || rt.NumField() != 66 {
-		t.Fatalf("expected 64 bool + 2 policy = 66 FeatureFlags fields, got %d bool + %d string = %d", boolCount, stringCount, rt.NumField())
+	if boolCount != 70 || stringCount != 2 || rt.NumField() != 72 {
+		t.Fatalf("expected 70 bool + 2 policy = 72 FeatureFlags fields, got %d bool + %d string = %d", boolCount, stringCount, rt.NumField())
 	}
 
 	def := models.DefaultFeatureFlags()
-	if def.AllowLocationShare || def.AllowContactShare || def.AllowCustomProxy {
-		t.Fatalf("expected sensitive Round 27 flags to default false, got loc=%v contact=%v proxy=%v",
-			def.AllowLocationShare, def.AllowContactShare, def.AllowCustomProxy)
+	if def.AllowLocationShare || def.AllowContactShare || def.AllowCustomProxy || def.AllowAITools {
+		t.Fatalf("expected sensitive Round 27/29 flags to default false, got loc=%v contact=%v proxy=%v ai=%v",
+			def.AllowLocationShare, def.AllowContactShare, def.AllowCustomProxy, def.AllowAITools)
 	}
-	if !def.AllowCloudDrafts || !def.AllowChannelComments {
-		t.Fatalf("expected experience Round 27 flags to default true, got drafts=%v comments=%v",
-			def.AllowCloudDrafts, def.AllowChannelComments)
+	if !def.AllowCloudDrafts || !def.AllowChannelComments || !def.AllowWelcomeMessages || !def.AllowMemberTags || !def.AllowPollExtensions || !def.AllowRepeatScheduled || !def.AllowGroupCallComments {
+		t.Fatalf("expected experience Round 27/29 flags to default true")
 	}
-	if def.IsEnabled("allow_location_share") || def.IsEnabled("allow_contact_share") || def.IsEnabled("allow_custom_proxy") {
-		t.Fatalf("IsEnabled mismatch for default-false Round 27 flags")
+	if def.IsEnabled("allow_location_share") || def.IsEnabled("allow_contact_share") || def.IsEnabled("allow_custom_proxy") || def.IsEnabled("allow_ai_tools") {
+		t.Fatalf("IsEnabled mismatch for default-false Round 27/29 flags")
 	}
-	if !def.IsEnabled("allow_cloud_drafts") || !def.IsEnabled("allow_channel_comments") {
-		t.Fatalf("IsEnabled mismatch for default-true Round 27 flags")
+	if !def.IsEnabled("allow_cloud_drafts") || !def.IsEnabled("allow_channel_comments") || !def.IsEnabled("allow_welcome_messages") || !def.IsEnabled("allow_member_tags") || !def.IsEnabled("allow_poll_extensions") || !def.IsEnabled("allow_repeat_scheduled") || !def.IsEnabled("allow_group_call_comments") {
+		t.Fatalf("IsEnabled mismatch for default-true Round 27/29 flags")
+	}
+	if !models.IsGlobalNonBypassFlag("allow_ai_tools") {
+		t.Fatalf("expected allow_ai_tools to be registered as global non-bypass flag")
 	}
 
 	if !models.IsGlobalNonBypassFlag("allow_custom_proxy") {

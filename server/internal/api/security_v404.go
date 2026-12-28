@@ -19,6 +19,10 @@ import (
 func redactedSettings(s models.SystemSettings) models.SystemSettings {
 	out := s
 	out.TranslateAPIKey = ""
+	out.AIAPIKey = ""
+	out.AIAPIKeyConfigured = false
+	out.AIAPIURL = ""
+	out.AIModel = ""
 	out.SMSGatewayURL = ""
 	out.SMSStatusURL = ""
 	out.SMSCallURL = ""
@@ -31,6 +35,10 @@ func redactedSettings(s models.SystemSettings) models.SystemSettings {
 	out.OSSUploadEndpoint = ""
 	effDirect := models.EffectiveDirectOSSUploadEnabled(s)
 	out.DirectOSSUploadEnabled = &effDirect
+	effAIFallback := models.EffectiveAIFallbackToTranslate(s)
+	out.AIFallbackToTranslate = &effAIFallback
+	out.AIDailyLimit = models.EffectiveAIDailyLimit(s)
+	out.AIRPMLimit = models.EffectiveAIRPMLimit(s)
 	return out
 }
 
@@ -47,10 +55,16 @@ func maskSecretKey(raw string) string {
 
 // adminViewSettings prepares SystemSettings for the Admin Console, exposing non-secret
 // SMS fields (with env fallback visibility) while keeping SMSPassword write-only
-// and masking TranslateAPIKey.
+// and masking TranslateAPIKey and AIAPIKey.
 func (s *Server) adminViewSettings(cur models.SystemSettings) models.SystemSettings {
 	out := cur
 	out.TranslateAPIKey = maskSecretKey(cur.TranslateAPIKey)
+	out.AIAPIKeyConfigured = strings.TrimSpace(cur.AIAPIKey) != ""
+	out.AIAPIKey = maskSecretKey(cur.AIAPIKey)
+	effAIFallback := models.EffectiveAIFallbackToTranslate(cur)
+	out.AIFallbackToTranslate = &effAIFallback
+	out.AIDailyLimit = models.EffectiveAIDailyLimit(cur)
+	out.AIRPMLimit = models.EffectiveAIRPMLimit(cur)
 	resolved := resolveSMSConfig(cur, s.cfg)
 	out.SMSEnabled = resolved.Enabled
 	out.SMSGatewayURL = resolved.GatewayURL
@@ -160,7 +174,9 @@ func (s *Server) requireMessageAccess(w http.ResponseWriter, r *http.Request, me
 		writeErr(w, http.StatusNotFound, "消息不存在")
 		return nil, false
 	}
-	if !s.canAccessChannel(r.Context(), claims, msg.ChannelID, msg.ChannelType) || s.isMessageHiddenForViewer(r.Context(), claims, msg) {
+	if !s.canAccessChannel(r.Context(), claims, msg.ChannelID, msg.ChannelType) ||
+		(!models.IsAdminRole(claims.Role) && msg.ChannelType == models.ChannelTypeGroup && s.store.IsGroupBanned(r.Context(), msg.ChannelID, claims.UID)) ||
+		s.isMessageHiddenForViewer(r.Context(), claims, msg) {
 		writeErr(w, http.StatusForbidden, "无权访问此消息")
 		return nil, false
 	}
@@ -421,6 +437,7 @@ func (s *Server) handleJoinPublicGroup(w http.ResponseWriter, r *http.Request) {
 		_ = s.messenger.AddSubscribers(r.Context(), gid, models.ChannelTypeGroup, []string{claims.UID})
 	}
 	s.hub.JoinGroupOnline(claims.UID, gid)
+	s.deliverGroupWelcomeMessages(r.Context(), gid, claims.UID)
 	updated, _ := s.store.GetGroup(r.Context(), gid)
 	if updated == nil {
 		updated = g
@@ -513,6 +530,9 @@ func (s *Server) hasGroupAdminRight(ctx context.Context, claims *Claims, groupID
 	}
 	g, err := s.store.GetGroup(ctx, groupID)
 	if err != nil || g == nil {
+		return false
+	}
+	if s.store.IsGroupBanned(ctx, groupID, claims.UID) {
 		return false
 	}
 	if g.OwnerUID == claims.UID {

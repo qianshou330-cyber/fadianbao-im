@@ -37,6 +37,7 @@ import ConfirmDialog from '../../ui/ConfirmDialog';
 import FloatingActionButton from '../../ui/FloatingActionButton';
 import InputText from '../../ui/InputText';
 import TextArea from '../../ui/TextArea';
+import WelcomeMessagesModal from './WelcomeMessagesModal';
 
 import './Management.scss';
 
@@ -120,6 +121,7 @@ const ManageGroup = ({
   } = getActions();
 
   const [isDeleteDialogOpen, openDeleteDialog, closeDeleteDialog] = useFlag();
+  const [isWelcomeModalOpen, openWelcomeModal, closeWelcomeModal] = useFlag();
   const currentTitle = chat.title;
   const currentAbout = chatFullInfo?.about || '';
 
@@ -136,6 +138,10 @@ const ManageGroup = ({
   const allowForumTopics = isAllowed('allow_forum_topics');
   const allowInviteLinks = isAllowed('allow_group_invite_link');
   const allowJoinRequests = isAllowed('allow_group_join_requests');
+  const allowWelcomeMessages = isAllowed('allow_welcome_messages');
+  const canManageWelcome = Boolean(
+    chat.isOwner || getHasAdminRight(chat, 'manageWelcomeMessages') || canChangeInfo,
+  );
   const isPreHistoryHiddenCheckboxRef = useRef<HTMLDivElement>();
 
   useHistoryBack({
@@ -412,6 +418,15 @@ const ManageGroup = ({
               disabled={!exportedInvites}
             />
           )}
+          {allowWelcomeMessages && canManageWelcome && (
+            <Row
+              before={<RowIcon name="message" />}
+              title={lang('EditAdminManageWelcomeMessages')}
+              subtitle="配置新成员入群欢迎语"
+              dividerInset={RowDividerInset.IconRegular}
+              onClick={openWelcomeModal}
+            />
+          )}
           {allowJoinRequests && Boolean(chat.joinRequests?.length) && (
             <Row
               before={<RowIcon name="add-user-filled" />}
@@ -494,6 +509,11 @@ const ManageGroup = ({
         confirmLabel={isBasicGroup || !chat.isOwner ? lang('DeleteMega') : lang('DeleteGroupForAll')}
         confirmHandler={handleDeleteGroup}
         confirmIsDestructive
+      />
+      <WelcomeMessagesModal
+        isOpen={isWelcomeModalOpen}
+        chatId={chat.id}
+        onClose={closeWelcomeModal}
       />
     </div>
   );

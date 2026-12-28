@@ -30,7 +30,7 @@ const STICKER_SIZE = 96;
 type MonthIndex = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
 
 const SuggestedBirthday = ({ message, action, peer }: OwnProps & StateProps) => {
-  const { openBirthdaySetupModal } = getActions();
+  const { openBirthdaySetupModal, updateBirthday, showNotification } = getActions();
   const { isOutgoing } = message;
   const { birthday } = action;
 
@@ -42,6 +42,18 @@ const SuggestedBirthday = ({ message, action, peer }: OwnProps & StateProps) => 
 
     return translateWithYou(lang, 'ActionSuggestedBirthday', isOutgoing, { user: peerLink });
   }, [lang, isOutgoing, peer]);
+
+  const handleAccept = useLastCallback(() => {
+    updateBirthday({ birthday });
+    showNotification({ message: '已采纳好友建议的生日' });
+  });
+
+  const handleAcceptKeyDown = useLastCallback((e: React.KeyboardEvent) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      handleAccept();
+    }
+  });
 
   const handleView = useLastCallback(() => {
     openBirthdaySetupModal({
@@ -83,14 +95,25 @@ const SuggestedBirthday = ({ message, action, peer }: OwnProps & StateProps) => 
         )}
       </div>
       {!isOutgoing && (
-        <div
-          className={styles.actionButton}
-          tabIndex={0}
-          role="button"
-          onClick={handleView}
-          onKeyDown={handleViewKeyDown}
-        >
-          {lang('ActionViewButton')}
+        <div style="display: flex; gap: 0.5rem; justify-content: center;">
+          <div
+            className={styles.actionButton}
+            tabIndex={0}
+            role="button"
+            onClick={handleAccept}
+            onKeyDown={handleAcceptKeyDown}
+          >
+            一键采纳
+          </div>
+          <div
+            className={styles.actionButton}
+            tabIndex={0}
+            role="button"
+            onClick={handleView}
+            onKeyDown={handleViewKeyDown}
+          >
+            {lang('ActionViewButton')}
+          </div>
         </div>
       )}
     </div>

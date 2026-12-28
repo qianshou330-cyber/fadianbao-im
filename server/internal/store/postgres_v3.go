@@ -228,7 +228,8 @@ func (s *PostgresStore) ListAllGroups(ctx context.Context, query string, limit i
 	}
 	like := "%" + strings.TrimSpace(query) + "%"
 	rows, err := s.pool.Query(ctx, `
-		SELECT group_id, name, kind, description, avatar_url, owner_uid, announcement, invite_slug, slow_mode_sec, is_muted_all, protect_content, member_count, created_at
+		SELECT group_id, name, kind, description, avatar_url, owner_uid, announcement, invite_slug, slow_mode_sec, is_muted_all, protect_content,
+		       COALESCE(allow_member_edit_rank, TRUE), COALESCE(pending_creator_uid, ''), pending_creator_at, member_count, created_at
 		FROM groups
 		WHERE ($1 = '%%' OR name ILIKE $1 OR group_id ILIKE $1)
 		ORDER BY created_at DESC LIMIT $2
@@ -240,7 +241,8 @@ func (s *PostgresStore) ListAllGroups(ctx context.Context, query string, limit i
 	var out []models.Group
 	for rows.Next() {
 		var g models.Group
-		if err := rows.Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL, &g.OwnerUID, &g.Announcement, &g.InviteSlug, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent, &g.MemberCount, &g.CreatedAt); err != nil {
+		if err := rows.Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL, &g.OwnerUID, &g.Announcement, &g.InviteSlug, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent,
+			&g.AllowMemberEditRank, &g.PendingCreatorUID, &g.PendingCreatorAt, &g.MemberCount, &g.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, g)

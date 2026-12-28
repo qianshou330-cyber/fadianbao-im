@@ -1051,9 +1051,27 @@ func TestRound18GatekeeperFixesP0AndP1(t *testing.T) {
 		t.Fatalf("P1-1 REGRESSION: handleUpdateGroupMember target_uid=%q want %q", got, bob.UID)
 	}
 
-	// 3) handleTransferGroupOwner -> target_uid == carol.UID
+	// 3) handleTransferGroupOwner -> strict 2FA required (PASSWORD_MISSING -> enable 2FA -> PASSWORD_HASH_INVALID -> valid 200 -> target_uid == carol.UID)
 	if rec := doReq(t, h, http.MethodPost, "/api/v1/groups/"+privGrp.GroupID+"/transfer-owner", aliceTok, map[string]any{
 		"new_owner_uid": carol.UID,
+	}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "PASSWORD_MISSING") {
+		t.Fatalf("expected 400 PASSWORD_MISSING without 2FA, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/account/2fa", aliceTok, map[string]any{
+		"new_password": "Alice2FA#2026",
+		"hint":         "r18",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("enable alice 2FA failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/groups/"+privGrp.GroupID+"/transfer-owner", aliceTok, map[string]any{
+		"new_owner_uid": carol.UID,
+		"password":      "WrongPass",
+	}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "PASSWORD_HASH_INVALID") {
+		t.Fatalf("expected 400 PASSWORD_HASH_INVALID for wrong 2FA password, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/groups/"+privGrp.GroupID+"/transfer-owner", aliceTok, map[string]any{
+		"new_owner_uid": carol.UID,
+		"password":      "Alice2FA#2026",
 	}); rec.Code != http.StatusOK {
 		t.Fatalf("handleTransferGroupOwner failed: %d %s", rec.Code, rec.Body.String())
 	}

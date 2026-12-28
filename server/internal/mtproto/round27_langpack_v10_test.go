@@ -19,8 +19,8 @@ import (
 )
 
 func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
-	if fdbLangPackVersion != 11 {
-		t.Fatalf("expected fdbLangPackVersion == 11, got %d", fdbLangPackVersion)
+	if fdbLangPackVersion != 12 {
+		t.Fatalf("expected fdbLangPackVersion == 12, got %d", fdbLangPackVersion)
 	}
 
 	gw, _, _, _, _, _, cleanup := newTestGateway(t)
@@ -38,11 +38,11 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 	}
 	zhLang := langsVec.Elems[0]
 	enLang := langsVec.Elems[1]
-	if zhLang.LangCode != "zh-hans" || zhLang.StringsCount != 6511 || zhLang.TranslatedCount != zhLang.StringsCount {
-		t.Fatalf("unexpected zh-hans LangPackLanguage (expected exact 6511): %+v", zhLang)
+	if zhLang.LangCode != "zh-hans" || zhLang.StringsCount != 6520 || zhLang.TranslatedCount != zhLang.StringsCount {
+		t.Fatalf("unexpected zh-hans LangPackLanguage (expected exact 6520): %+v", zhLang)
 	}
-	if langPackZhCount != 6511 || len(langPackZhAll) != 6511 {
-		t.Fatalf("expected exact 1:1 langpack wire count 6511, got count=%d all=%d", langPackZhCount, len(langPackZhAll))
+	if langPackZhCount != 6520 || len(langPackZhAll) != 6520 {
+		t.Fatalf("expected exact 1:1 langpack wire count 6520, got count=%d all=%d", langPackZhCount, len(langPackZhAll))
 	}
 	if zhLang.TranslationsURL != "https://"+config.DefaultPublicLinkDomain+"/lang/zh-hans" {
 		t.Fatalf("unexpected zh-hans TranslationsURL: %q", zhLang.TranslationsURL)
@@ -81,11 +81,11 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected *tg.LangPackDifference, got %T", lpRes)
 	}
-	if lpDiff.Version != 11 || lpDiff.FromVersion != 0 || lpDiff.LangCode != "zh-hans" {
+	if lpDiff.Version != 12 || lpDiff.FromVersion != 0 || lpDiff.LangCode != "zh-hans" {
 		t.Fatalf("unexpected tdesktop getLangPack metadata: from=%d ver=%d code=%q", lpDiff.FromVersion, lpDiff.Version, lpDiff.LangCode)
 	}
-	if len(lpDiff.Strings) != 6511 {
-		t.Fatalf("expected exact 6511 strings in tdesktop v11 pack, got %d", len(lpDiff.Strings))
+	if len(lpDiff.Strings) != 6520 {
+		t.Fatalf("expected exact 6520 strings in tdesktop v12 pack, got %d", len(lpDiff.Strings))
 	}
 	pluralCount := 0
 	for _, item := range lpDiff.Strings {
@@ -97,8 +97,8 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 			}
 		}
 	}
-	if pluralCount != 376 {
-		t.Fatalf("expected exact 376 LangPackStringPluralized entries, got %d", pluralCount)
+	if pluralCount != 377 {
+		t.Fatalf("expected exact 377 LangPackStringPluralized entries, got %d", pluralCount)
 	}
 
 	for _, mobPack := range []string{"android", "ios"} {
@@ -110,8 +110,8 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 			t.Fatalf("langpack.getLangPack(%s) failed: %v", mobPack, err)
 		}
 		mobDiff := mobRes.(*tg.LangPackDifference)
-		if mobDiff.Version != 11 || len(mobDiff.Strings) != 0 {
-			t.Fatalf("expected %s getLangPack Version=11 Strings=0, got v=%d len=%d", mobPack, mobDiff.Version, len(mobDiff.Strings))
+		if mobDiff.Version != 12 || len(mobDiff.Strings) != 0 {
+			t.Fatalf("expected %s getLangPack Version=12 Strings=0, got v=%d len=%d", mobPack, mobDiff.Version, len(mobDiff.Strings))
 		}
 	}
 
@@ -219,8 +219,8 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 		t.Fatalf("langpack.getDifference(from=10) failed: %v", err)
 	}
 	diff10 := diff10Res.(*tg.LangPackDifference)
-	if diff10.FromVersion != 10 || diff10.Version != 11 || len(diff10.Strings) < 6511 {
-		t.Fatalf("expected from=10 -> v11 full pack (>=6511), got from=%d ver=%d len=%d", diff10.FromVersion, diff10.Version, len(diff10.Strings))
+	if diff10.FromVersion != 10 || diff10.Version != 12 || len(diff10.Strings) < 6520 {
+		t.Fatalf("expected from=10 -> v12 full pack (>=6520), got from=%d ver=%d len=%d", diff10.FromVersion, diff10.Version, len(diff10.Strings))
 	}
 	diff10Plurals := 0
 	for _, it := range diff10.Strings {
@@ -228,21 +228,21 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 			diff10Plurals++
 		}
 	}
-	if diff10Plurals < 376 {
-		t.Fatalf("expected >= 376 pluralized entries in v10->v11 diff, got %d", diff10Plurals)
+	if diff10Plurals < 377 {
+		t.Fatalf("expected >= 377 pluralized entries in v10->v12 diff, got %d", diff10Plurals)
 	}
 
-	diff11Res, err := callRPC(t, gw, s1, &tg.LangpackGetDifferenceRequest{
+	diff12Res, err := callRPC(t, gw, s1, &tg.LangpackGetDifferenceRequest{
 		LangPack:    "tdesktop",
 		LangCode:    "zh-hans",
-		FromVersion: 11,
+		FromVersion: 12,
 	})
 	if err != nil {
-		t.Fatalf("langpack.getDifference(from=11) failed: %v", err)
+		t.Fatalf("langpack.getDifference(from=12) failed: %v", err)
 	}
-	diff11 := diff11Res.(*tg.LangPackDifference)
-	if diff11.FromVersion != 11 || diff11.Version != 11 || len(diff11.Strings) != 0 {
-		t.Fatalf("expected from=11 -> v11 empty strings, got from=%d ver=%d len=%d", diff11.FromVersion, diff11.Version, len(diff11.Strings))
+	diff12 := diff12Res.(*tg.LangPackDifference)
+	if diff12.FromVersion != 12 || diff12.Version != 12 || len(diff12.Strings) != 0 {
+		t.Fatalf("expected from=12 -> v12 empty strings, got from=%d ver=%d len=%d", diff12.FromVersion, diff12.Version, len(diff12.Strings))
 	}
 
 	for _, mobPack := range []string{"android", "ios"} {
@@ -255,8 +255,8 @@ func TestRound27_LangPackV10_VersionAndRPCs(t *testing.T) {
 			t.Fatalf("langpack.getDifference(%s, from=10) failed: %v", mobPack, err)
 		}
 		mobDiff := mobDiffRes.(*tg.LangPackDifference)
-		if mobDiff.Version != 11 || len(mobDiff.Strings) != 0 {
-			t.Fatalf("expected %s diff Version=11 Strings=0, got v=%d len=%d", mobPack, mobDiff.Version, len(mobDiff.Strings))
+		if mobDiff.Version != 12 || len(mobDiff.Strings) != 0 {
+			t.Fatalf("expected %s diff Version=12 Strings=0, got v=%d len=%d", mobPack, mobDiff.Version, len(mobDiff.Strings))
 		}
 	}
 }
@@ -270,8 +270,8 @@ func TestRound27_LangPackV10_JSONIntegrityAndPlaceholders(t *testing.T) {
 	if err := json.Unmarshal(embeddedZhHansLangJSON, &parsed); err != nil {
 		t.Fatalf("failed to unmarshal embeddedZhHansLangJSON: %v", err)
 	}
-	if len(parsed) < 6496 || len(parsed) != 6511 {
-		t.Fatalf("expected exactly 6511 keys (>=6496 plan target), got %d", len(parsed))
+	if len(parsed) < 6496 || len(parsed) != 6520 {
+		t.Fatalf("expected exactly 6520 keys (>=6496 plan target), got %d", len(parsed))
 	}
 
 	phRe := regexp.MustCompile(`\{[a-zA-Z0-9_]+\}`)
@@ -290,8 +290,8 @@ func TestRound27_LangPackV10_JSONIntegrityAndPlaceholders(t *testing.T) {
 			pluralCount++
 		}
 	}
-	if pluralCount != 376 {
-		t.Fatalf("expected 376 plural keys in langpack_zh_hans.json, got %d", pluralCount)
+	if pluralCount != 377 {
+		t.Fatalf("expected 377 plural keys in langpack_zh_hans.json, got %d", pluralCount)
 	}
 
 	// Optional on-disk cross-check against Windows canonical lang.strings
@@ -1073,7 +1073,7 @@ func TestRound27_LangPackV10_DynamicLinkDomain(t *testing.T) {
 	runConcurrentWireGatewayProbe("concurrent-wire-custom-domain", "custom.example.org", "custom.example.org", config.DefaultPublicLinkDomain)
 
 	// Verify shared cache still holds DefaultPublicLinkDomain intact on ALL 11 domain-bearing keys
-	// AND all 376 pluralized entries remain intact and unmutated.
+	// AND all 377 pluralized entries remain intact and unmutated.
 	cacheDomainHits := 0
 	cachePluralHits := 0
 	domainKeySet := make(map[string]struct{}, len(allDomainKeys))
@@ -1099,7 +1099,7 @@ func TestRound27_LangPackV10_DynamicLinkDomain(t *testing.T) {
 	if cacheDomainHits != len(allDomainKeys) {
 		t.Fatalf("expected %d domain keys in shared langPackZhAll cache, found %d", len(allDomainKeys), cacheDomainHits)
 	}
-	if cachePluralHits < 376 {
-		t.Fatalf("expected >= 376 plural keys intact in shared langPackZhAll cache, found %d", cachePluralHits)
+	if cachePluralHits < 377 {
+		t.Fatalf("expected >= 377 plural keys intact in shared langPackZhAll cache, found %d", cachePluralHits)
 	}
 }

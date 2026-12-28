@@ -132,15 +132,9 @@ type AiEditorErrorMessageProps = {
 
 export const AiEditorErrorMessage = memo(({
   error,
-  isPremium,
   onRetry,
 }: AiEditorErrorMessageProps) => {
-  const { openPremiumModal } = getActions();
   const lang = useLang();
-
-  const handleOpenPremiumModal = useLastCallback(() => {
-    openPremiumModal({ initialSection: 'ai_compose' });
-  });
 
   if (!error) return undefined;
 
@@ -148,17 +142,9 @@ export const AiEditorErrorMessage = memo(({
 
   return (
     <div className={styles.errorMessage}>
-      {isFloodError ? (
-        isPremium
-          ? lang('AiMessageEditorDailyLimitReachedPremium')
-          : lang('AiMessageEditorDailyLimitReached', {
-            link: (
-              <Link isPrimary onClick={handleOpenPremiumModal}>
-                {lang('TelegramPremium')}
-              </Link>
-            ),
-          }, { withNodes: true })
-      ) : lang('AiMessageEditorGenericError')}
+      {isFloodError
+        ? lang('AiMessageEditorDailyLimitReachedPremium')
+        : lang('AiMessageEditorGenericError')}
       {!isFloodError && onRetry && (
         <>
           {' '}

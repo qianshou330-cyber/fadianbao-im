@@ -189,6 +189,9 @@ func mergeFolderFiltersJSON(existingJSON string, in folderFilterParityInput) (me
 	if strings.TrimSpace(existingJSON) != "" {
 		_ = json.Unmarshal([]byte(existingJSON), &merged)
 	}
+	if merged == nil {
+		merged = make(map[string]any)
+	}
 
 	applyObj := func(raw json.RawMessage) {
 		if obj, ok := decodeRawObjectOrStringJSON(raw); ok {

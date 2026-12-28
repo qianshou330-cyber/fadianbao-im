@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.20';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.21';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.20：收藏夹与会话超 10 项图+视频混发专项热修（保持多文件并发上传的同时串行有序提交消息防止相册撕裂、补齐发送失败红叹号点击重发与整组相册失败态展示、支持幂等重发与缓存失效友好提示）',
+          changelog: 'v4.6.21：Round 29 全栈能力追平升级（新成员入群欢迎消息、群成员自定义标签、群主安全转让与2FA校验、超级投票12选项/真实投票时间/禁止撤票与乱序、免付费重复与静音定时消息、群管理批量清除表情回应、动态本地化日期格式、群通话实时弹幕互动、建议好友生日一键采纳、私服OpenAI兼容AI摘要与写作工具默认全局关闭可控，并移植telegram-tt 13.0.7四项核心稳定性补丁）',
         }, null, 2),
       });
     },

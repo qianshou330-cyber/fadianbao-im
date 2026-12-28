@@ -16,7 +16,7 @@ import (
 //go:embed langpack_zh_hans.json
 var embeddedZhHansLangJSON []byte
 
-const fdbLangPackVersion = 11
+const fdbLangPackVersion = 12
 
 type langEntryJSON struct {
 	ZH     string `json:"zh"`
@@ -93,9 +93,19 @@ func initLangPack() {
 			"lng_month10_small":         {ZH: "10月", Plural: false},
 			"lng_month11_small":         {ZH: "11月", Plural: false},
 			"lng_month12_small":         {ZH: "12月", Plural: false},
-			"lng_month_day":             {ZH: "{month}{day}日", Plural: false},
-			"lng_month_day_year":        {ZH: "{year}年{month}{day}日", Plural: false},
-			"lng_month_year":            {ZH: "{year}年{month}", Plural: false},
+			"lng_month_day":                    {ZH: "{month}{day}日", Plural: false},
+			"lng_month_day_year":               {ZH: "{year}年{month}{day}日", Plural: false},
+			"lng_month_year":                   {ZH: "{year}年{month}", Plural: false},
+			// Round 29 (v4.6.21) Contract D locked Chinese UI keys (10 lang.strings entries -> 9 base keys incl. plural #one/#other)
+			"lng_settings_power_avatars":  {ZH: "暂停动态头像", Plural: false},
+			"lng_dialogs_select":          {ZH: "选择会话", Plural: false},
+			"lng_dialogs_selected_count":  {ZH: "已选 {count} 个会话", Plural: true},
+			"lng_dialogs_batch_archive":   {ZH: "归档", Plural: false},
+			"lng_dialogs_batch_unarchive": {ZH: "取消归档", Plural: false},
+			"lng_dialogs_batch_mute":      {ZH: "静音", Plural: false},
+			"lng_dialogs_batch_unmute":    {ZH: "取消静音", Plural: false},
+			"lng_dialogs_batch_delete":    {ZH: "删除", Plural: false},
+			"lng_export_topic":            {ZH: "导出话题记录", Plural: false},
 		}
 		for k, v := range overrides {
 			langPackZhDict[k] = v
