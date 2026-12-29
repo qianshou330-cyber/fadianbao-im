@@ -221,7 +221,7 @@ export interface FeatureFlags {
   allow_custom_proxy: boolean;
   allow_cloud_drafts: boolean;
   allow_channel_comments: boolean;
-  // v4.6.21 (Round 29: +6 -> 70 boolean + 2 policies = 72 keys)
+  // v4.6.22 (Round 30; 70 boolean + 2 policies = 72 keys)
   allow_welcome_messages: boolean;
   allow_member_tags: boolean;
   allow_poll_extensions: boolean;

@@ -796,11 +796,40 @@ func TestRound14GroupCreateDedupLayer236AndLeaveSuccession(t *testing.T) {
 	if err != nil || grpAfterLeave == nil {
 		t.Fatalf("expected group to survive with successor owner, err=%v", err)
 	}
-	if grpAfterLeave.OwnerUID != adminMember.UID {
-		t.Fatalf("P0 ORPHAN GUARD: expected ownership transferred to admin %s, got %s", adminMember.UID, grpAfterLeave.OwnerUID)
+	// Round 30 (SRV-P1-6): Official 7-day grace period preserves OwnerUID reference while setting PendingCreatorUID.
+	if grpAfterLeave.PendingCreatorUID != adminMember.UID || grpAfterLeave.PendingCreatorAt == nil {
+		t.Fatalf("SRV-P1-6: expected PendingCreatorUID=%s with PendingCreatorAt set, got pending=%q at=%v", adminMember.UID, grpAfterLeave.PendingCreatorUID, grpAfterLeave.PendingCreatorAt)
 	}
-	if !gw.mapChannel(ctx, grpAfterLeave, owner.UID).Left {
-		t.Fatalf("expected former owner mapChannel to report Left=true")
+	if grpAfterLeave.IsActiveOwner(owner.UID) {
+		t.Fatalf("SRV-P1-6: expected departed owner IsActiveOwner=false during 7-day grace period")
+	}
+	ownerCh := gw.mapChannel(ctx, grpAfterLeave, owner.UID)
+	if !ownerCh.Left || ownerCh.Creator {
+		t.Fatalf("expected former owner mapChannel to report Left=true, Creator=false, got left=%v creator=%v", ownerCh.Left, ownerCh.Creator)
+	}
+	// Verify day-7 settlement transfers ownership cleanly from departing owner to pending admin (no self-transfer).
+	oldPending := time.Now().Add(-8 * 24 * time.Hour)
+	if err := st.SetGroupPendingCreator(ctx, gid, adminMember.UID, &oldPending); err != nil {
+		t.Fatalf("SetGroupPendingCreator backdate: %v", err)
+	}
+	if n := gw.apiSrv.SettlePendingGroupCreators(ctx, time.Now().UTC()); n != 1 {
+		t.Fatalf("expected 1 settled group after 7-day grace, got %d", n)
+	}
+	grpSettled, _ := st.GetGroup(ctx, gid)
+	if grpSettled == nil || grpSettled.OwnerUID != adminMember.UID || grpSettled.PendingCreatorUID != "" {
+		t.Fatalf("expected settled group OwnerUID=%s and cleared PendingCreatorUID, got %+v", adminMember.UID, grpSettled)
+	}
+	if logs, lErr := st.ListChannelAdminLogs(ctx, gid, "", 0, 0, 10); lErr == nil {
+		foundTransfer := false
+		for _, lg := range logs {
+			if lg.Action == "change_creator" && lg.PrevValue == owner.UID && lg.NewValue == adminMember.UID {
+				foundTransfer = true
+				break
+			}
+		}
+		if !foundTransfer {
+			t.Fatalf("expected change_creator admin log %s -> %s (no self-transfer), got %+v", owner.UID, adminMember.UID, logs)
+		}
 	}
 
 	// 6. Sole-member owner leaves emptyGrp -> group MUST be auto-dissolved (zero orphan groups)!

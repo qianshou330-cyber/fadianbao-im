@@ -44,7 +44,13 @@ addActionHandler('clearPassword', async (global, actions, payload): Promise<void
   const isSuccess = await callApi('clearPassword', currentPassword);
 
   global = getGlobal();
-  global = updateTwoFaSettings(global, { isLoading: false });
+  global = updateTwoFaSettings(global, {
+    isLoading: false,
+    ...(isSuccess ? { hint: undefined } : {}),
+  });
+  if (isSuccess) {
+    global = replaceSettings(global, { hasPassword: false });
+  }
   setGlobal(global);
 
   if (isSuccess) {
@@ -63,7 +69,13 @@ addActionHandler('updatePassword', async (global, actions, payload): Promise<voi
   const isSuccess = await callApi('updatePassword', currentPassword, password, hint, email);
 
   global = getGlobal();
-  global = updateTwoFaSettings(global, { isLoading: false });
+  global = updateTwoFaSettings(global, {
+    isLoading: false,
+    ...(isSuccess ? { hint: hint || '' } : {}),
+  });
+  if (isSuccess) {
+    global = replaceSettings(global, { hasPassword: true });
+  }
   setGlobal(global);
 
   if (isSuccess) {

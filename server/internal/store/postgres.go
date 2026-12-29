@@ -260,6 +260,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V4621Round29BlogParityAndAISQL); err != nil {
 		return fmt.Errorf("init v4.6.21 round29 blog parity and ai schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V4622Round30ParityFixesSQL); err != nil {
+		return fmt.Errorf("init v4.6.22 round30 parity fixes schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -963,16 +966,30 @@ func (s *PostgresStore) AddGroupMembers(ctx context.Context, groupID string, mem
 		return err
 	}
 	defer tx.Rollback(ctx)
+	var ownerUID, pendingUID string
+	_ = tx.QueryRow(ctx, `SELECT COALESCE(owner_uid, ''), COALESCE(pending_creator_uid, '') FROM groups WHERE group_id = $1 FOR UPDATE`, groupID).Scan(&ownerUID, &pendingUID)
 	added := 0
+	ownerRejoined := false
 	for _, uid := range memberUIDs {
+		role := "member"
+		if ownerUID != "" && uid == ownerUID {
+			role = "owner"
+			if pendingUID != "" {
+				ownerRejoined = true
+			}
+		}
 		tag, err := tx.Exec(ctx, `
-			INSERT INTO group_members (group_id, user_uid, role) VALUES ($1, $2, 'member')
-			ON CONFLICT DO NOTHING
-		`, groupID, uid)
+			INSERT INTO group_members (group_id, user_uid, role) VALUES ($1, $2, $3)
+			ON CONFLICT (group_id, user_uid) DO UPDATE SET role = CASE WHEN EXCLUDED.role = 'owner' THEN 'owner' ELSE group_members.role END
+		`, groupID, uid, role)
 		if err != nil {
 			return err
 		}
 		added += int(tag.RowsAffected())
+		_, _ = tx.Exec(ctx, `DELETE FROM user_left_groups WHERE user_uid = $1 AND group_id = $2`, uid, groupID)
+	}
+	if ownerRejoined {
+		_, _ = tx.Exec(ctx, `UPDATE groups SET pending_creator_uid = '', pending_creator_at = NULL WHERE group_id = $1`, groupID)
 	}
 	if added > 0 {
 		_, _ = tx.Exec(ctx, `UPDATE groups SET member_count = (SELECT COUNT(*) FROM group_members WHERE group_id = $1) WHERE group_id = $1`, groupID)
@@ -991,6 +1008,7 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 		       g.pre_history_hidden, g.enabled_reactions_json, g.linked_discussion_group_id,
 		       g.join_to_send, g.view_forum_as_messages, COALESCE(g.default_banned_rights_json, ''),
 		       COALESCE(g.allow_member_edit_rank, TRUE), COALESCE(g.pending_creator_uid, ''), g.pending_creator_at,
+		       COALESCE(g.theme_emoticon, ''),
 		       g.member_count, g.created_at
 		FROM groups g
 		JOIN group_members gm ON gm.group_id = g.group_id
@@ -1012,6 +1030,7 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 			&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
 			&g.JoinToSend, &g.ViewForumAsMessages, &g.DefaultBannedRightsJSON,
 			&g.AllowMemberEditRank, &g.PendingCreatorUID, &g.PendingCreatorAt,
+			&g.ThemeEmoticon,
 			&g.MemberCount, &g.CreatedAt); err != nil {
 			return nil, err
 		}
@@ -1032,6 +1051,7 @@ func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.G
 		       pre_history_hidden, enabled_reactions_json, linked_discussion_group_id,
 		       join_to_send, view_forum_as_messages, COALESCE(default_banned_rights_json, ''),
 		       COALESCE(allow_member_edit_rank, TRUE), COALESCE(pending_creator_uid, ''), pending_creator_at,
+		       COALESCE(theme_emoticon, ''),
 		       COALESCE(banned_uids_json, '[]'), member_count, created_at
 		FROM groups WHERE group_id = $1
 	`, groupID).Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL,
@@ -1042,6 +1062,7 @@ func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.G
 		&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
 		&g.JoinToSend, &g.ViewForumAsMessages, &g.DefaultBannedRightsJSON,
 		&g.AllowMemberEditRank, &g.PendingCreatorUID, &g.PendingCreatorAt,
+		&g.ThemeEmoticon,
 		&bannedRaw, &g.MemberCount, &g.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound

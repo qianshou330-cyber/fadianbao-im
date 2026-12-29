@@ -639,16 +639,10 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
           invite_greeting_template: settings.invite_greeting_template,
           ...(effectiveAntiRecallMode === 'allow_normal' || effectiveAntiRecallMode === 'keep_with_notice'
             ? {
-                features: settings.features
-                  ? {
-                      ...settings.features,
-                      anti_recall_mode: effectiveAntiRecallMode,
-                      allow_message_recall: true,
-                    }
-                  : {
-                      anti_recall_mode: effectiveAntiRecallMode,
-                      allow_message_recall: true,
-                    },
+                features: {
+                  anti_recall_mode: effectiveAntiRecallMode,
+                  allow_message_recall: true,
+                },
               }
             : {}),
         };

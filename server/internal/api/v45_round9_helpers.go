@@ -259,8 +259,10 @@ func (s *Server) handleConfirmSession(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.hub != nil {
 			payload, _ := json.Marshal(map[string]any{
-				"session_id": sid,
-				"confirmed":  true,
+				"session_id":        sid,
+				"confirmed":         true,
+				"origin":            "rest",
+				"origin_session_id": claims.SessionID,
 			})
 			s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
 				Type:      "session.authorization_confirmed",

@@ -494,6 +494,7 @@ func (s *Server) routes() chi.Router {
 		authR.Post("/api/v1/auth/sms/login-or-register", s.handleSMSLoginOrRegister)
 		authR.Post("/api/v1/auth/register", s.handleRegister)
 		authR.Post("/api/v1/auth/login", s.handleLogin)
+		authR.Post("/api/v1/auth/2fa/verify", s.handleVerifyLogin2FA)
 		authR.Post("/api/v1/auth/qr/create", s.handleQRLoginCreate)
 		authR.Post("/api/v1/auth/qr", s.handleQRLoginCreate)
 	})
@@ -581,6 +582,8 @@ func (s *Server) routes() chi.Router {
 		s.mountV41UserRoutes(pr)
 		// v4.6.21 (Round 29) blog parity & private AI routes
 		s.mountRound29Routes(pr)
+		// v4.6.22 (Round 30) 2FA/chatlist/saved/ttl/translations/content-settings parity routes
+		s.mountRound30Routes(pr)
 
 		// Standalone Admin Panel routes
 		pr.Group(func(ar chi.Router) {
@@ -1056,6 +1059,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "账号或密码错误")
 		return
 	}
+	if s.checkLogin2FAChallenge(w, r, u, req.DeviceFlag, req.DeviceName, req.Platform, nil) {
+		return
+	}
 	s.finishAuthResponseWithDevice(w, r, u, req.DeviceFlag, req.DeviceName, req.Platform)
 }
 
@@ -1092,9 +1098,13 @@ func (s *Server) handleSMSLoginOrRegister(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.finishAuthResponseWithExtra(w, r, res.User, req.DeviceFlag, req.DeviceName, req.Platform, map[string]any{
+	extra := map[string]any{
 		"is_new_user": res.IsNewUser,
-	})
+	}
+	if s.checkLogin2FAChallenge(w, r, res.User, req.DeviceFlag, req.DeviceName, req.Platform, extra) {
+		return
+	}
+	s.finishAuthResponseWithExtra(w, r, res.User, req.DeviceFlag, req.DeviceName, req.Platform, extra)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -5715,6 +5725,7 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 	if len(req.Items) > 0 {
 		_ = s.store.SetFolderItems(r.Context(), claims.UID, f.ID, req.Items)
 	}
+	s.pushUserSyncEvent(claims.UID, "folders.updated", map[string]any{"folder_id": f.ID, "action": "created"})
 	writeJSON(w, http.StatusCreated, map[string]any{"folder": f})
 }
 
@@ -5796,6 +5807,7 @@ func (s *Server) handleUpdateFolder(w http.ResponseWriter, r *http.Request) {
 	existing.SortOrder = sortOrder
 	existing.FilterJSON = filterJSON
 	existing.FiltersJSON = filterJSON
+	s.pushUserSyncEvent(claims.UID, "folders.updated", map[string]any{"folder_id": folderID, "action": "updated"})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "folder": existing})
 }
 
@@ -5809,6 +5821,7 @@ func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
+	s.pushUserSyncEvent(claims.UID, "folders.updated", map[string]any{"folder_id": folderID, "action": "deleted"})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
 }
 
@@ -5829,6 +5842,7 @@ func (s *Server) handleSetFolderItems(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
+	s.pushUserSyncEvent(claims.UID, "folders.updated", map[string]any{"folder_id": folderID, "action": "items_updated"})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 

@@ -134,6 +134,9 @@ func (s *Server) sanitizeUserForViewer(ctx context.Context, viewer *models.User,
 	if !s.canViewUserPhone(ctx, viewer, target) {
 		target.Phone = ""
 	}
+	if target.Birthday != "" && !s.canViewUserBirthday(ctx, viewer, target) {
+		target.Birthday = ""
+	}
 	if !isAdminOrSelf {
 		showGlobalPresence := s.checkFeature(ctx, &Claims{UID: viewerUIDOf(viewer), Role: viewerRoleOf(viewer)}, "allow_online_presence")
 		if !showGlobalPresence || !s.canViewUserLastSeen(ctx, viewer, target) {
@@ -146,6 +149,47 @@ func (s *Server) sanitizeUserForViewer(ctx context.Context, viewer *models.User,
 		target.PersonalInviteCode = ""
 		target.DisabledReason = ""
 		target.Status = ""
+	}
+}
+
+func (s *Server) canViewUserBirthday(ctx context.Context, viewer *models.User, target *models.User) bool {
+	if target == nil {
+		return false
+	}
+	if viewer != nil && (viewer.UID == target.UID || models.IsAdminRole(viewer.Role)) {
+		return true
+	}
+	if viewer == nil || viewer.UID == "" || s.store == nil {
+		return false
+	}
+	if s.store.IsBlocked(ctx, target.UID, viewer.UID) {
+		return false
+	}
+	rules, err := s.store.GetUserPrivacySettings(ctx, target.UID)
+	if err != nil {
+		return true
+	}
+	rule, ok := rules["birthday"]
+	if !ok {
+		return true
+	}
+	for _, id := range rule.BlockUserIDs {
+		if id == viewer.UID {
+			return false
+		}
+	}
+	for _, id := range rule.AllowUserIDs {
+		if id == viewer.UID {
+			return true
+		}
+	}
+	switch rule.Visibility {
+	case "nobody":
+		return false
+	case "contacts":
+		return s.store.HasContact(ctx, target.UID, viewer.UID)
+	default:
+		return true
 	}
 }
 

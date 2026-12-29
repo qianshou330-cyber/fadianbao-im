@@ -13,6 +13,7 @@ import (
 	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/models"
 	"fadianbao/server/internal/store"
+	"fadianbao/server/internal/wshub"
 
 	"github.com/google/uuid"
 	"github.com/gotd/td/bin"
@@ -378,7 +379,25 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.MessagesGetOnlinesRequestTypeID:
 		var req tg.MessagesGetOnlinesRequest
 		_ = req.Decode(r.buf)
-		return &tg.ChatOnlines{Onlines: 1}, true, nil
+		onlines := 0
+		if me, authErr := g.requireAuth(r); authErr == nil && me != nil {
+			if rp, pErr := g.resolveInputPeer(r.ctx, me, req.Peer); pErr == nil && rp != nil {
+				if rp.ChannelType == models.ChannelTypeGroup {
+					uids := g.groupMemberUIDs(r.ctx, rp.TargetID, nil)
+					for _, uid := range uids {
+						if g.isUserOnline(uid) {
+							onlines++
+						}
+					}
+				} else if rp.TargetID != "" && g.isUserOnline(rp.TargetID) {
+					onlines = 1
+				}
+			}
+			if onlines == 0 && g.isUserOnline(me.UID) {
+				onlines = 1
+			}
+		}
+		return &tg.ChatOnlines{Onlines: onlines}, true, nil
 
 	case tg.MessagesGetSavedHistoryRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -452,22 +471,55 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if qErr != nil {
 			return nil, true, tgerr.New(500, "INTERNAL")
 		}
-		meTG := g.mapUser(r.ctx, me, me.UID, true)
-		userMap := map[int64]*tg.User{meTG.ID: meTG}
-		chatMap := map[int64]*tg.Channel{}
-		bc := g.newAuditMessageBatchCtx(r.ctx, me.UID)
-		out := make([]tg.MessageClass, 0, limit)
+		matched := make([]models.AuditMessage, 0, len(rawMsgs))
 		for i := range rawMsgs {
 			if savedMessagePeerKey(rawMsgs[i].PayloadJSON, me.UID) != filterSavedPeerKey {
 				continue
 			}
-			m, us, cs := g.mapAuditMessageClassWithBatch(r.ctx, &rawMsgs[i], me.UID, bc)
+			matched = append(matched, rawMsgs[i])
+		}
+		totalMatched := len(matched)
+		startIdx := 0
+		if req.AddOffset > 0 {
+			startIdx = req.AddOffset
+			if startIdx > len(matched) {
+				startIdx = len(matched)
+			}
+		}
+		endIdx := startIdx + limit
+		if endIdx > len(matched) {
+			endIdx = len(matched)
+		}
+		page := matched[startIdx:endIdx]
+		if req.Hash != 0 {
+			var acc uint64
+			for i := range page {
+				acc = combineInt64Hash(acc, uint64(uint32(page[i].TGMsgID)))
+			}
+			if int64(acc) == req.Hash {
+				return &tg.MessagesMessagesNotModified{Count: totalMatched}, true, nil
+			}
+		}
+		meTG := g.mapUser(r.ctx, me, me.UID, true)
+		userMap := map[int64]*tg.User{meTG.ID: meTG}
+		chatMap := map[int64]*tg.Channel{}
+		bc := g.newAuditMessageBatchCtx(r.ctx, me.UID)
+		out := make([]tg.MessageClass, 0, len(page))
+		for i := range page {
+			m, us, cs := g.mapAuditMessageClassWithBatch(r.ctx, &page[i], me.UID, bc)
 			collectUsersAndChats(userMap, chatMap, us, cs)
 			g.ensureMessageClassPeersPopulated(r.ctx, me.UID, m, userMap, chatMap)
 			out = append(out, m)
-			if len(out) >= limit {
-				break
+		}
+		if totalMatched > len(out) || startIdx > 0 {
+			sliceRes := &tg.MessagesMessagesSlice{
+				Count:    totalMatched,
+				Messages: out,
+				Chats:    mapValuesChats(chatMap),
+				Users:    mapValuesUsers(userMap),
 			}
+			sliceRes.SetOffsetIDOffset(startIdx)
+			return sliceRes, true, nil
 		}
 		return &tg.MessagesMessages{
 			Messages: out,
@@ -476,9 +528,86 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}, true, nil
 
 	case tg.MessagesGetMessagesReactionsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.MessagesGetMessagesReactionsRequest
-		_ = req.Decode(r.buf)
-		return &tg.Updates{}, true, nil
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.canReadChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		cappedIDs := capDedupIntIDs(req.ID, maxMTProtoBatchIDs)
+		goMsgIDs := make([]string, 0, len(cappedIDs))
+		tgByGoID := make(map[string]int, len(cappedIDs))
+		for _, mid := range cappedIDs {
+			if goID := g.idMap.ResolveGoMsgID(mid); goID != "" {
+				goMsgIDs = append(goMsgIDs, goID)
+				tgByGoID[goID] = mid
+			}
+		}
+		var upds []tg.UpdateClass
+		userMap := map[int64]*tg.User{}
+		if len(goMsgIDs) > 0 && g.store != nil {
+			reactByMsg, _ := g.store.GetReactionsForMessages(r.ctx, goMsgIDs)
+			for _, goID := range goMsgIDs {
+				reacts := reactByMsg[goID]
+				if len(reacts) == 0 {
+					continue
+				}
+				results := make([]tg.ReactionCount, 0, len(reacts))
+				var recentReacts []tg.MessagePeerReaction
+				for emo, uids := range reacts {
+					if len(uids) == 0 {
+						continue
+					}
+					rc := tg.ReactionCount{
+						Reaction: &tg.ReactionEmoji{Emoticon: emo},
+						Count:    len(uids),
+					}
+					for i, u := range uids {
+						if u == me.UID {
+							rc.SetChosenOrder(i)
+						}
+						if len(recentReacts) < 3 {
+							uTGID := g.idMap.UserID(r.ctx, g.store, u)
+							recentReacts = append(recentReacts, tg.MessagePeerReaction{
+								PeerID:   &tg.PeerUser{UserID: uTGID},
+								Reaction: &tg.ReactionEmoji{Emoticon: emo},
+								Date:     int(time.Now().Unix()),
+							})
+							if userObj, uErr := g.store.GetUserByUID(r.ctx, u); uErr == nil && userObj != nil {
+								tu := g.mapUser(r.ctx, userObj, me.UID, u == me.UID)
+								userMap[tu.ID] = tu
+							}
+						}
+					}
+					results = append(results, rc)
+				}
+				if len(results) > 0 {
+					mr := tg.MessageReactions{Results: results}
+					if len(recentReacts) > 0 {
+						mr.SetRecentReactions(recentReacts)
+					}
+					upds = append(upds, &tg.UpdateMessageReactions{
+						Peer:      rp.TGPeer,
+						MsgID:     tgByGoID[goID],
+						Reactions: mr,
+					})
+				}
+			}
+		}
+		return &tg.Updates{
+			Updates: upds,
+			Users:   mapValuesUsers(userMap),
+			Date:    int(time.Now().Unix()),
+		}, true, nil
 
 	case tg.ContactsGetBirthdaysRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -635,42 +764,51 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		res := &tg.PeerNotifySettings{}
 		res.SetShowPreviews(true)
 		res.SetSilent(false)
+		nowTime := time.Now()
 		if g.store != nil {
-			{
-				switch p := req.Peer.(type) {
-				case *tg.InputNotifyPeer:
-					if rp, err := g.resolveInputPeer(r.ctx, me, p.Peer); err == nil {
-						pref := g.loadChannelPref(r.ctx, me.UID, rp.TargetID, rp.ChannelType)
-						res.SetSilent(pref.IsMuted)
-						if pref.MuteUntil != nil && pref.MuteUntil.After(time.Now()) {
+			switch p := req.Peer.(type) {
+			case *tg.InputNotifyPeer:
+				if rp, err := g.resolveInputPeer(r.ctx, me, p.Peer); err == nil {
+					pref := g.loadChannelPref(r.ctx, me.UID, rp.TargetID, rp.ChannelType)
+					if pref.MuteUntil != nil && !pref.MuteUntil.IsZero() {
+						if pref.MuteUntil.After(nowTime) {
+							res.SetSilent(true)
 							res.SetMuteUntil(int(pref.MuteUntil.Unix()))
-						} else if pref.IsMuted {
-							res.SetMuteUntil(2147483647)
+						} else {
+							res.SetSilent(false)
 						}
+					} else if pref.IsMuted {
+						res.SetSilent(true)
+						res.SetMuteUntil(2147483647)
+					} else {
+						res.SetSilent(false)
 					}
-				case *tg.InputNotifyUsers:
-					if ns, err := g.store.GetUserNotificationSettings(r.ctx, me.UID); err == nil {
-						res.SetShowPreviews(ns.Private.ShowPreviews)
-						res.SetSilent(ns.Private.Silent)
-						if ns.Private.MuteUntil > 0 {
-							res.SetMuteUntil(ns.Private.MuteUntil)
-						}
+				}
+			case *tg.InputNotifyUsers:
+				if ns, err := g.store.GetUserNotificationSettings(r.ctx, me.UID); err == nil {
+					res.SetShowPreviews(ns.Private.ShowPreviews)
+					effectiveMuted := ns.Private.MuteUntil > int(nowTime.Unix()) || (ns.Private.MuteUntil == 0 && ns.Private.Silent)
+					res.SetSilent(effectiveMuted)
+					if ns.Private.MuteUntil > int(nowTime.Unix()) {
+						res.SetMuteUntil(ns.Private.MuteUntil)
 					}
-				case *tg.InputNotifyChats:
-					if ns, err := g.store.GetUserNotificationSettings(r.ctx, me.UID); err == nil {
-						res.SetShowPreviews(ns.Group.ShowPreviews)
-						res.SetSilent(ns.Group.Silent)
-						if ns.Group.MuteUntil > 0 {
-							res.SetMuteUntil(ns.Group.MuteUntil)
-						}
+				}
+			case *tg.InputNotifyChats:
+				if ns, err := g.store.GetUserNotificationSettings(r.ctx, me.UID); err == nil {
+					res.SetShowPreviews(ns.Group.ShowPreviews)
+					effectiveMuted := ns.Group.MuteUntil > int(nowTime.Unix()) || (ns.Group.MuteUntil == 0 && ns.Group.Silent)
+					res.SetSilent(effectiveMuted)
+					if ns.Group.MuteUntil > int(nowTime.Unix()) {
+						res.SetMuteUntil(ns.Group.MuteUntil)
 					}
-				case *tg.InputNotifyBroadcasts:
-					if ns, err := g.store.GetUserNotificationSettings(r.ctx, me.UID); err == nil {
-						res.SetShowPreviews(ns.Channels.ShowPreviews)
-						res.SetSilent(ns.Channels.Silent)
-						if ns.Channels.MuteUntil > 0 {
-							res.SetMuteUntil(ns.Channels.MuteUntil)
-						}
+				}
+			case *tg.InputNotifyBroadcasts:
+				if ns, err := g.store.GetUserNotificationSettings(r.ctx, me.UID); err == nil {
+					res.SetShowPreviews(ns.Channels.ShowPreviews)
+					effectiveMuted := ns.Channels.MuteUntil > int(nowTime.Unix()) || (ns.Channels.MuteUntil == 0 && ns.Channels.Silent)
+					res.SetSilent(effectiveMuted)
+					if ns.Channels.MuteUntil > int(nowTime.Unix()) {
+						res.SetMuteUntil(ns.Channels.MuteUntil)
 					}
 				}
 			}
@@ -688,19 +826,38 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		now := int(time.Now().Unix())
 		var syncNotifyPeer tg.NotifyPeerClass
+		peerNS := tg.PeerNotifySettings{}
+		showPrev, hasShowPrev := req.Settings.GetShowPreviews()
+		silentVal, hasSilent := req.Settings.GetSilent()
+		muteUntilVal, hasMuteUntil := req.Settings.GetMuteUntil()
 		switch p := req.Peer.(type) {
 		case *tg.InputNotifyPeer:
 			if rp, err := g.resolveInputPeer(r.ctx, me, p.Peer); err == nil {
-				isMuted := req.Settings.Silent || req.Settings.MuteUntil > now
 				pref := g.loadChannelPref(r.ctx, me.UID, rp.TargetID, rp.ChannelType)
-				pref.IsMuted = isMuted
-				if req.Settings.MuteUntil > now {
-					ts := time.Unix(int64(req.Settings.MuteUntil), 0)
-					pref.MuteUntil = &ts
-				} else {
-					pref.MuteUntil = nil
+				if hasMuteUntil {
+					if muteUntilVal > now {
+						pref.IsMuted = true
+						ts := time.Unix(int64(muteUntilVal), 0)
+						pref.MuteUntil = &ts
+					} else {
+						pref.IsMuted = hasSilent && silentVal
+						pref.MuteUntil = nil
+					}
+				} else if hasSilent {
+					pref.IsMuted = silentVal
+					if !silentVal {
+						pref.MuteUntil = nil
+					}
 				}
 				_ = g.store.UpsertChannelPref(r.ctx, pref)
+				g.emitChannelPrefSyncWS(me.UID, &pref)
+				peerNS.SetShowPreviews(!hasShowPrev || showPrev)
+				peerNS.SetSilent(pref.IsMuted)
+				if pref.MuteUntil != nil && pref.MuteUntil.Unix() > int64(now) {
+					peerNS.SetMuteUntil(int(pref.MuteUntil.Unix()))
+				} else if pref.IsMuted {
+					peerNS.SetMuteUntil(2147483647)
+				}
 				if rp.ChannelType == models.ChannelTypeGroup {
 					syncNotifyPeer = &tg.NotifyPeer{Peer: &tg.PeerChannel{ChannelID: g.idMap.GroupID(r.ctx, g.store, rp.TargetID)}}
 				} else {
@@ -709,31 +866,46 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}
 		case *tg.InputNotifyUsers, *tg.InputNotifyChats, *tg.InputNotifyBroadcasts:
 			ns, _ := g.store.GetUserNotificationSettings(r.ctx, me.UID)
-			scope := models.NotificationScopeSetting{
-				ShowPreviews: req.Settings.ShowPreviews,
-				Silent:       req.Settings.Silent || req.Settings.MuteUntil > now,
-				MuteUntil:    req.Settings.MuteUntil,
+			var scope models.NotificationScopeSetting
+			switch req.Peer.(type) {
+			case *tg.InputNotifyUsers:
+				scope = ns.Private
+				syncNotifyPeer = &tg.NotifyUsers{}
+			case *tg.InputNotifyChats:
+				scope = ns.Group
+				syncNotifyPeer = &tg.NotifyChats{}
+			case *tg.InputNotifyBroadcasts:
+				scope = ns.Channels
+				syncNotifyPeer = &tg.NotifyBroadcasts{}
+			}
+			if hasShowPrev {
+				scope.ShowPreviews = showPrev
+			}
+			if hasMuteUntil {
+				scope.MuteUntil = muteUntilVal
+				scope.Silent = (hasSilent && silentVal) || muteUntilVal > now
+			} else if hasSilent {
+				scope.Silent = silentVal
+				if !silentVal {
+					scope.MuteUntil = 0
+				}
 			}
 			switch req.Peer.(type) {
 			case *tg.InputNotifyUsers:
 				ns.Private = scope
-				syncNotifyPeer = &tg.NotifyUsers{}
 			case *tg.InputNotifyChats:
 				ns.Group = scope
-				syncNotifyPeer = &tg.NotifyChats{}
 			case *tg.InputNotifyBroadcasts:
 				ns.Channels = scope
-				syncNotifyPeer = &tg.NotifyBroadcasts{}
 			}
 			_ = g.store.SetUserNotificationSettings(r.ctx, me.UID, ns)
+			peerNS.SetShowPreviews(scope.ShowPreviews)
+			peerNS.SetSilent(scope.Silent)
+			if scope.MuteUntil > 0 {
+				peerNS.SetMuteUntil(scope.MuteUntil)
+			}
 		}
 		if syncNotifyPeer != nil {
-			peerNS := tg.PeerNotifySettings{}
-			peerNS.SetShowPreviews(req.Settings.ShowPreviews)
-			peerNS.SetSilent(req.Settings.Silent)
-			if req.Settings.MuteUntil > 0 {
-				peerNS.SetMuteUntil(req.Settings.MuteUntil)
-			}
 			g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
 				return &tg.UpdateShort{
 					Update: &tg.UpdateNotifySettings{
@@ -917,9 +1089,39 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &res, true, nil
 
 	case tg.AccountGetContentSettingsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.AccountGetContentSettingsRequest
 		_ = req.Decode(r.buf)
-		return &tg.AccountContentSettings{}, true, nil
+		res := &tg.AccountContentSettings{SensitiveCanChange: true}
+		if g.store != nil {
+			if raw, kvErr := g.store.GetSystemKV(r.ctx, api.ContentSettingsKVKey(me.UID)); kvErr == nil && strings.TrimSpace(raw) != "" {
+				var cs struct {
+					SensitiveEnabled bool `json:"sensitive_enabled"`
+				}
+				if json.Unmarshal([]byte(raw), &cs) == nil {
+					res.SensitiveEnabled = cs.SensitiveEnabled
+				}
+			}
+		}
+		return res, true, nil
+
+	case tg.AccountSetContentSettingsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.AccountSetContentSettingsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if g.store != nil {
+			raw, _ := json.Marshal(map[string]any{"sensitive_enabled": req.SensitiveEnabled})
+			_ = g.store.SetSystemKV(r.ctx, api.ContentSettingsKVKey(me.UID), string(raw))
+		}
+		return &tg.BoolTrue{}, true, nil
 
 	case tg.AccountGetContactSignUpNotificationRequestTypeID:
 		var req tg.AccountGetContactSignUpNotificationRequest
@@ -1061,12 +1263,23 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 					}
 					return folders[i].CreatedAt.Before(folders[j].CreatedAt)
 				})
+				usedIDs := make(map[int]bool, len(folders))
+				for _, f := range folders {
+					if parsed, ok := parseMTProtoFolderID(f.ID, me.UID); ok {
+						usedIDs[parsed] = true
+					}
+				}
 				nextAutoID := 2
 				for _, f := range folders {
-					fid := nextAutoID
+					var fid int
 					if parsed, ok := parseMTProtoFolderID(f.ID, me.UID); ok {
 						fid = parsed
 					} else {
+						for usedIDs[nextAutoID] {
+							nextAutoID++
+						}
+						fid = nextAutoID
+						usedIDs[fid] = true
 						nextAutoID++
 					}
 					filters = append(filters, g.buildDialogFilterClass(r.ctx, f, fid, inviteByFolder[f.ID]))
@@ -1118,6 +1331,19 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 					Date:    nowSec,
 				}
 			})
+			if g.hub != nil {
+				wsRaw, _ := json.Marshal(map[string]any{
+					"folder_id": folderID,
+					"action":    "deleted",
+					"origin":    "mtproto",
+				})
+				g.hub.PushToUIDs([]string{me.UID}, wshub.Event{
+					Type:      "folders.updated",
+					TargetUID: me.UID,
+					Payload:   wsRaw,
+					Timestamp: time.Now().UnixMilli(),
+				})
+			}
 			return &tg.BoolTrue{}, true, nil
 		}
 		var title, emoticon string
@@ -1229,6 +1455,19 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				Date:    nowSec,
 			}
 		})
+		if g.hub != nil {
+			wsRaw, _ := json.Marshal(map[string]any{
+				"folder_id": targetID,
+				"action":    "updated",
+				"origin":    "mtproto",
+			})
+			g.hub.PushToUIDs([]string{me.UID}, wshub.Event{
+				Type:      "folders.updated",
+				TargetUID: me.UID,
+				Payload:   wsRaw,
+				Timestamp: time.Now().UnixMilli(),
+			})
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesUpdateDialogFiltersOrderRequestTypeID:
@@ -1262,6 +1501,18 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				Date:    nowSec,
 			}
 		})
+		if g.hub != nil {
+			wsRaw, _ := json.Marshal(map[string]any{
+				"action": "reordered",
+				"origin": "mtproto",
+			})
+			g.hub.PushToUIDs([]string{me.UID}, wshub.Event{
+				Type:      "folders.updated",
+				TargetUID: me.UID,
+				Payload:   wsRaw,
+				Timestamp: time.Now().UnixMilli(),
+			})
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesGetSuggestedDialogFiltersRequestTypeID:
@@ -2334,6 +2585,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "settings_display_passkeys", Value: &tg.JSONBool{Value: false}},
 		{Key: "wallet_enabled", Value: &tg.JSONBool{Value: false}},
 		{Key: "news_feed", Value: &tg.JSONString{Value: "disabled"}},
+		{Key: "rich_message_posting", Value: &tg.JSONString{Value: "disabled"}},
 		{Key: "poll_answers_max", Value: &tg.JSONNumber{Value: float64(api.MaxPollOptions)}},
 		{Key: "chat_participant_rank_length_max", Value: &tg.JSONNumber{Value: float64(models.MaxMemberRankRunes)}},
 		{Key: "welcome_messages_max", Value: &tg.JSONNumber{Value: float64(models.MaxWelcomeMessagesPerGroup)}},

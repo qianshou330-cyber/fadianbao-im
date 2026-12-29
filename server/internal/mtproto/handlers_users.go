@@ -193,6 +193,39 @@ func (g *Gateway) canViewUserProfilePhoto(ctx context.Context, viewer, target *m
 	return models.CanViewUserProfilePhoto(viewer, target, isContact, rule)
 }
 
+func (g *Gateway) canViewUserPrivacyKey(ctx context.Context, viewer, target *models.User, key string) bool {
+	if target == nil {
+		return false
+	}
+	if viewer != nil && (viewer.UID == target.UID || models.IsAdminRole(viewer.Role)) {
+		return true
+	}
+	if viewer != nil && viewer.UID != "" && g.store != nil && g.store.IsBlocked(ctx, target.UID, viewer.UID) {
+		return false
+	}
+	isContact := viewer != nil && viewer.UID != "" && g.store != nil && g.store.HasContact(ctx, target.UID, viewer.UID)
+	rules := g.getUserPrivacyCached(ctx, target.UID)
+	if rules != nil {
+		if r, ok := rules[key]; ok {
+			cp := r
+			return evalPrivacyRule(viewer, target, isContact, &cp)
+		}
+	}
+	return true
+}
+
+func (g *Gateway) canViewUserBirthday(ctx context.Context, viewer, target *models.User) bool {
+	return g.canViewUserPrivacyKey(ctx, viewer, target, "birthday")
+}
+
+func (g *Gateway) canViewUserForwards(ctx context.Context, viewer, target *models.User) bool {
+	return g.canViewUserPrivacyKey(ctx, viewer, target, "forwards")
+}
+
+func (g *Gateway) canSendUserVoiceMessages(ctx context.Context, sender, target *models.User) bool {
+	return g.canViewUserPrivacyKey(ctx, sender, target, "voiceMessages")
+}
+
 func evalPrivacyRule(viewer, target *models.User, isContact bool, rule *models.PrivacyRule) bool {
 	if rule == nil {
 		return true
@@ -364,17 +397,19 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if ttlPeriod > 0 {
 			full.SetTTLPeriod(ttlPeriod)
 		}
-		// Emit Birthday if configured on user profile (stored as YYYY-MM-DD or 0000-MM-DD)
-		if bParts := strings.Split(strings.TrimSpace(target.Birthday), "-"); len(bParts) == 3 {
-			yr, _ := strconv.Atoi(bParts[0])
-			mo, _ := strconv.Atoi(bParts[1])
-			dy, _ := strconv.Atoi(bParts[2])
-			if mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 {
-				bday := tg.Birthday{Day: dy, Month: mo}
-				if yr >= 1900 && yr <= 2100 {
-					bday.SetYear(yr)
+		// Emit Birthday if configured on user profile and viewer is allowed by privacy & block rules (SRV-P1-5).
+		if g.canViewUserBirthday(r.ctx, me, target) {
+			if bParts := strings.Split(strings.TrimSpace(target.Birthday), "-"); len(bParts) == 3 {
+				yr, _ := strconv.Atoi(bParts[0])
+				mo, _ := strconv.Atoi(bParts[1])
+				dy, _ := strconv.Atoi(bParts[2])
+				if mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 {
+					bday := tg.Birthday{Day: dy, Month: mo}
+					if yr >= 1900 && yr <= 2100 {
+						bday.SetYear(yr)
+					}
+					full.SetBirthday(bday)
 				}
-				full.SetBirthday(bday)
 			}
 		}
 		// Emit per-chat ThemeEmoticon and custom Wallpaper
@@ -570,10 +605,14 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			_ = g.store.UpdateUserLastSeen(r.ctx, me.UID, time.Now())
 		}
 		r.session.setClientOffline(req.Offline)
-		if g.hub != nil {
-			g.hub.BroadcastPresence(me.UID, !req.Offline)
+		// SRV-P1-7: Only broadcast offline when all non-auxiliary sessions & WS connections for this user are offline.
+		effectiveOffline := req.Offline && !g.isUserOnline(me.UID)
+		if !req.Offline || effectiveOffline {
+			g.broadcastUserStatusToOnlineFriends(r.ctx, me, effectiveOffline)
+			if g.hub != nil {
+				g.hub.BroadcastPresence(me.UID, !effectiveOffline)
+			}
 		}
-		g.broadcastUserStatusToOnlineFriends(r.ctx, me, req.Offline)
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.PhotosUploadProfilePhotoRequestTypeID:

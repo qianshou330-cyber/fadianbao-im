@@ -18,12 +18,12 @@ import (
 )
 
 func TestRound28_SFUVersion4619(t *testing.T) {
-	if Version != "4.6.21" {
-		t.Fatalf("expected sfu.Version=4.6.21, got %q", Version)
+	if Version != "4.6.22" {
+		t.Fatalf("expected sfu.Version=4.6.22, got %q", Version)
 	}
 	eng := newTestEngine(t, nil)
-	if h := eng.Health(); h.Version != "4.6.21" {
-		t.Fatalf("expected Health().Version=4.6.21, got %q", h.Version)
+	if h := eng.Health(); h.Version != "4.6.22" {
+		t.Fatalf("expected Health().Version=4.6.22, got %q", h.Version)
 	}
 }
 

@@ -130,9 +130,11 @@ type Gateway struct {
 	qrLimiter          *shardedRateLimiter
 	unknownAuthKeyRate *shardedRateLimiter
 	unknownAuthKeyNeg  *unknownAuthKeyNegCache
+	transcribeLimiter  *shardedRateLimiter
 
 	ptsMu      sync.Mutex
 	userPts    map[string]*atomic.Int64 // uid -> monotonic personal pts
+	userQts    map[string]*atomic.Int64 // uid -> monotonic personal qts (starts at 0)
 	channelPts map[string]*atomic.Int64 // groupID -> monotonic channel pts
 	ptsLoading map[string]chan struct{} // scopeKey -> per-scope singleflight while seeding from DB outside ptsMu
 
@@ -266,9 +268,16 @@ type qrLoginEntry struct {
 }
 
 type takeoutSessionEntry struct {
-	UID       string
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	UID               string    `json:"uid"`
+	Contacts          bool      `json:"contacts"`
+	MessageUsers      bool      `json:"message_users"`
+	MessageChats      bool      `json:"message_chats"`
+	MessageMegagroups bool      `json:"message_megagroups"`
+	MessageChannels   bool      `json:"message_channels"`
+	Files             bool      `json:"files"`
+	FileMaxSize       int64     `json:"file_max_size"`
+	CreatedAt         time.Time `json:"created_at"`
+	ExpiresAt         time.Time `json:"expires_at"`
 }
 
 type sessionKey struct {
@@ -320,6 +329,7 @@ type liveSession struct {
 	AuthKey       crypto.AuthKey
 	Salt          int64
 	UserUID       string
+	Pending2FAUID string
 	Layer         int
 	Conn          *mtConn
 	APIID         int
@@ -469,6 +479,26 @@ func (s *liveSession) setUserUID(u string) {
 	}
 	s.mu.Lock()
 	s.UserUID = u
+	s.Pending2FAUID = ""
+	s.mu.Unlock()
+}
+
+func (s *liveSession) getPending2FAUID() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	u := s.Pending2FAUID
+	s.mu.Unlock()
+	return u
+}
+
+func (s *liveSession) setPending2FAUID(u string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.Pending2FAUID = u
 	s.mu.Unlock()
 }
 
@@ -998,7 +1028,9 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		qrLimiter:          newShardedRateLimiter(shardedRateLimiterMaxEntries),
 		unknownAuthKeyRate: newShardedRateLimiter(shardedRateLimiterMaxEntries),
 		unknownAuthKeyNeg:  newUnknownAuthKeyNegCache(unknownAuthKeyNegCacheMax, unknownAuthKeyNegCacheTTL),
+		transcribeLimiter:  newShardedRateLimiter(shardedRateLimiterMaxEntries),
 		userPts:            make(map[string]*atomic.Int64),
+		userQts:            make(map[string]*atomic.Int64),
 		channelPts:         make(map[string]*atomic.Int64),
 		ptsLoading:         make(map[string]chan struct{}),
 		recentSentBySess:   make(map[string]recentOrigin),
@@ -1304,6 +1336,19 @@ func (g *Gateway) getUserPtsCounter(uid string) *atomic.Int64 {
 
 func (g *Gateway) currentUserPts(uid string) int {
 	return int(g.getUserPtsCounter(uid).Load())
+}
+
+func (g *Gateway) getUserQtsCounter(uid string) *atomic.Int64 {
+	g.ptsMu.Lock()
+	if g.userQts == nil {
+		g.userQts = make(map[string]*atomic.Int64)
+	}
+	g.ptsMu.Unlock()
+	return g.getOrLoadPtsCounter(g.userQts, uid, userQtsScope(uid))
+}
+
+func (g *Gateway) currentUserQts(uid string) int {
+	return int(g.getUserQtsCounter(uid).Load())
 }
 
 func (g *Gateway) nextUserPts(uid string) int {

@@ -16,10 +16,11 @@ import (
 )
 
 type pollOptionMetaEntry struct {
-	AddedBy   string     `json:"added_by,omitempty"`
-	AddedAt   *time.Time `json:"added_at,omitempty"`
-	MediaJSON string     `json:"media_json,omitempty"`
-	LinkURL   string     `json:"link_url,omitempty"`
+	AddedBy      string     `json:"added_by,omitempty"`
+	AddedAt      *time.Time `json:"added_at,omitempty"`
+	MediaJSON    string     `json:"media_json,omitempty"`
+	LinkURL      string     `json:"link_url,omitempty"`
+	EntitiesJSON string     `json:"entities_json,omitempty"`
 }
 
 func applyPollOptionMeta(p *models.Poll) {
@@ -46,6 +47,9 @@ func applyPollOptionMeta(p *models.Poll) {
 			if p.Options[i].LinkURL == "" {
 				p.Options[i].LinkURL = entry.LinkURL
 			}
+			if p.Options[i].EntitiesJSON == "" {
+				p.Options[i].EntitiesJSON = entry.EntitiesJSON
+			}
 		}
 	}
 }
@@ -58,12 +62,13 @@ func mergePollOptionMeta(existingJSON string, optionIndex int, opt models.PollOp
 	if meta == nil {
 		meta = map[string]pollOptionMetaEntry{}
 	}
-	if opt.AddedBy != "" || opt.AddedAt != nil || opt.MediaJSON != "" || opt.LinkURL != "" {
+	if opt.AddedBy != "" || opt.AddedAt != nil || opt.MediaJSON != "" || opt.LinkURL != "" || opt.EntitiesJSON != "" {
 		meta[strconv.Itoa(optionIndex)] = pollOptionMetaEntry{
-			AddedBy:   opt.AddedBy,
-			AddedAt:   opt.AddedAt,
-			MediaJSON: opt.MediaJSON,
-			LinkURL:   opt.LinkURL,
+			AddedBy:      opt.AddedBy,
+			AddedAt:      opt.AddedAt,
+			MediaJSON:    opt.MediaJSON,
+			LinkURL:      opt.LinkURL,
+			EntitiesJSON: opt.EntitiesJSON,
 		}
 	}
 	b, err := json.Marshal(meta)
@@ -340,6 +345,16 @@ func (m *MemoryStore) DeletePollOption(_ context.Context, pollID string, optionI
 	}
 	if found < 0 {
 		return nil, ErrNotFound
+	}
+	if p.IsQuiz {
+		if p.CorrectOption == optionIndex {
+			return nil, ErrPollCorrectOptionProtected
+		}
+		for _, ca := range p.CorrectAnswers {
+			if ca == optionIndex {
+				return nil, ErrPollCorrectOptionProtected
+			}
+		}
 	}
 	p.Options = append(p.Options[:found], p.Options[found+1:]...)
 	p.OptionMetaJSON = deletePollOptionMeta(p.OptionMetaJSON, optionIndex)
@@ -988,10 +1003,11 @@ func (s *PostgresStore) DeletePollOption(ctx context.Context, pollID string, opt
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	var isClosed bool
+	var isClosed, isQuiz bool
 	var closeDate *time.Time
-	var optMetaJSON string
-	if err := tx.QueryRow(ctx, `SELECT is_closed, close_date, COALESCE(option_meta_json, '{}') FROM polls WHERE poll_id = $1 FOR UPDATE`, pollID).Scan(&isClosed, &closeDate, &optMetaJSON); err != nil {
+	var optMetaJSON, correctAnsRaw string
+	var correctOpt int
+	if err := tx.QueryRow(ctx, `SELECT is_closed, close_date, COALESCE(is_quiz, FALSE), COALESCE(correct_option, -1), COALESCE(correct_answers::text, '[]'), COALESCE(option_meta_json, '{}') FROM polls WHERE poll_id = $1 FOR UPDATE`, pollID).Scan(&isClosed, &closeDate, &isQuiz, &correctOpt, &correctAnsRaw, &optMetaJSON); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -999,6 +1015,18 @@ func (s *PostgresStore) DeletePollOption(ctx context.Context, pollID string, opt
 	}
 	if isClosed || (closeDate != nil && !closeDate.IsZero() && time.Now().After(*closeDate)) {
 		return nil, ErrPollClosed
+	}
+	if isQuiz {
+		if correctOpt == optionIndex {
+			return nil, ErrPollCorrectOptionProtected
+		}
+		var correctAns []int
+		_ = json.Unmarshal([]byte(correctAnsRaw), &correctAns)
+		for _, ca := range correctAns {
+			if ca == optionIndex {
+				return nil, ErrPollCorrectOptionProtected
+			}
+		}
 	}
 	var count int
 	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM poll_options WHERE poll_id = $1`, pollID).Scan(&count); err != nil {

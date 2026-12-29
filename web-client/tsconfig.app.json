@@ -28,6 +28,8 @@
     "src/lib/widget-sandbox",
     "src/**/*.test.ts",
     "src/**/*.test.tsx",
+    "src/**/*.spec.ts",
+    "src/**/*.spec.tsx",
     "src/lib/gramjs/tl/generateModules.ts",
     "src/lib/gramjs/tl/types-generator"
   ]

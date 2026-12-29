@@ -49,7 +49,7 @@ func (m *MemoryStore) SetGroupAdmin(_ context.Context, groupID, targetUID, promo
 		}
 		m.groupAdminRights[groupID][targetUID] = cp
 	}
-	if customTitle != "" || role == "member" {
+	if role == "admin" || role == "owner" {
 		if g.MemberTitles == nil {
 			g.MemberTitles = make(map[string]string)
 		}
@@ -58,6 +58,12 @@ func (m *MemoryStore) SetGroupAdmin(_ context.Context, groupID, targetUID, promo
 		} else {
 			g.MemberTitles[targetUID] = customTitle
 		}
+	} else if customTitle != "" {
+		// SRV-P2-6: Demoting an admin to regular member preserves existing member rank unless explicitly set.
+		if g.MemberTitles == nil {
+			g.MemberTitles = make(map[string]string)
+		}
+		g.MemberTitles[targetUID] = customTitle
 	}
 	if m.groupMemberPromotedBy[groupID] == nil {
 		m.groupMemberPromotedBy[groupID] = make(map[string]string)
@@ -77,7 +83,12 @@ func (m *MemoryStore) IsGroupAdminOrOwner(_ context.Context, groupID, uid string
 	if !ok {
 		return false
 	}
-	if g.OwnerUID == uid {
+	if set := m.groupMemberSet[groupID]; set != nil {
+		if _, isMember := set[uid]; !isMember {
+			return false
+		}
+	}
+	if g.IsActiveOwner(uid) {
 		return true
 	}
 	if roles := m.groupMemberRoles[groupID]; roles != nil {
@@ -104,7 +115,11 @@ func (m *MemoryStore) TransferGroupOwner(_ context.Context, groupID, oldOwnerUID
 		m.groupMemberRoles[groupID] = make(map[string]string)
 	}
 	if oldOwnerUID != "" {
-		m.groupMemberRoles[groupID][oldOwnerUID] = "admin"
+		if _, stillMember := m.groupMemberSet[groupID][oldOwnerUID]; stillMember {
+			m.groupMemberRoles[groupID][oldOwnerUID] = "admin"
+		} else {
+			delete(m.groupMemberRoles[groupID], oldOwnerUID)
+		}
 	}
 	m.groupMemberRoles[groupID][newOwnerUID] = "owner"
 	return nil
@@ -958,8 +973,8 @@ func (s *PostgresStore) SetGroupAdmin(ctx context.Context, groupID, targetUID, p
 		SET role = $3,
 		    admin_rights_json = $4,
 		    promoted_by = $5,
-		    custom_title = CASE WHEN $6 <> '' OR $3 = 'member' THEN $6 ELSE custom_title END,
-		    custom_rank = CASE WHEN $6 <> '' OR $3 = 'member' THEN $6 ELSE custom_rank END
+		    custom_title = CASE WHEN $3 IN ('admin','owner') OR $6 <> '' THEN $6 ELSE custom_title END,
+		    custom_rank = CASE WHEN $3 IN ('admin','owner') OR $6 <> '' THEN $6 ELSE custom_rank END
 		WHERE group_id = $1 AND user_uid = $2
 	`, groupID, targetUID, role, string(rightsBytes), promotedBy, customTitle)
 	if err != nil {
@@ -975,9 +990,11 @@ func (s *PostgresStore) IsGroupAdminOrOwner(ctx context.Context, groupID, uid st
 	var ok bool
 	err := s.pool.QueryRow(ctx, `
 		SELECT EXISTS(
-			SELECT 1 FROM groups WHERE group_id = $1 AND owner_uid = $2
-			UNION ALL
-			SELECT 1 FROM group_members WHERE group_id = $1 AND user_uid = $2 AND role IN ('owner','admin')
+			SELECT 1
+			FROM group_members gm
+			JOIN groups g ON g.group_id = gm.group_id
+			WHERE gm.group_id = $1 AND gm.user_uid = $2
+			  AND (gm.role IN ('owner','admin') OR (g.owner_uid = $2 AND COALESCE(g.pending_creator_uid, '') = ''))
 		)
 	`, groupID, uid).Scan(&ok)
 	return err == nil && ok

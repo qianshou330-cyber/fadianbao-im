@@ -2262,6 +2262,9 @@ func (s *Server) TranscribeMessageByID(ctx context.Context, msgID string) (strin
 	if ttlRead, _ := payload["ttl_read"].(bool); ttlRead {
 		return "", false, ErrTTLMediaBurned
 	}
+	if intFromAny(payload["ttl_seconds"]) > 0 || intFromAny(payload["media_ttl"]) > 0 {
+		return "", false, ErrTTLMediaBurned
+	}
 	fileID, _ := payload["file_id"].(string)
 	fileID = strings.TrimSpace(fileID)
 	if fileID == "" {
@@ -2491,20 +2494,36 @@ func (s *Server) handleSetChannelTheme(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if req.ThemeEmoticon != nil && req.ChannelType == models.ChannelTypeGroup {
+		_ = s.store.SetGroupTheme(r.Context(), channelID, strings.TrimSpace(*req.ThemeEmoticon))
+	}
 	if req.HistoryTTLSec != nil {
 		s.emitSetChatTTLServiceMessage(r.Context(), claims, channelID, req.ChannelType, *req.HistoryTTLSec)
 	}
-	// Broadcast theme change to own sessions (and peer if private chat)
-	if req.ThemeEmoticon != nil {
+	// Broadcast theme change to all participants (group members or both DM peers)
+	if req.ThemeEmoticon != nil && s.hub != nil {
+		emo := strings.TrimSpace(*req.ThemeEmoticon)
+		targets := []string{claims.UID}
+		if req.ChannelType == models.ChannelTypeGroup {
+			if members := s.groupMemberUIDs(r.Context(), channelID); len(members) > 0 {
+				targets = members
+			}
+		} else if channelID != "" && channelID != claims.UID {
+			targets = append(targets, channelID)
+		}
 		evPayload, _ := json.Marshal(map[string]any{
-			"channel_id":     req.ChannelID,
+			"channel_id":     channelID,
 			"channel_type":   req.ChannelType,
-			"theme_emoticon": *req.ThemeEmoticon,
+			"actor_uid":      claims.UID,
+			"theme_emoticon": emo,
 		})
-		s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
-			Type:      "channel.theme_updated",
-			Payload:   evPayload,
-			Timestamp: time.Now().UnixMilli(),
+		s.hub.PushToUIDs(dedupStrings(targets), wshub.Event{
+			Type:        "channel.theme_updated",
+			ChannelID:   channelID,
+			ChannelType: req.ChannelType,
+			FromUID:     claims.UID,
+			Payload:     evPayload,
+			Timestamp:   time.Now().UnixMilli(),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

@@ -19,6 +19,7 @@ import (
 	"fadianbao/server/internal/wshub"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 )
@@ -31,24 +32,25 @@ const (
 // mtPhoneCall holds the unified in-memory state for a 1-on-1 E2E encrypted call
 // shared seamlessly between MTProto native clients (Android/iOS/Windows/macOS) and Web vibecalls.
 type mtPhoneCall struct {
-	ID              int64
-	AccessHash      int64
-	AdminUID        string
-	ParticipantUID  string
-	AdminTGID       int64
-	ParticipantTGID int64
-	IsVideo         bool
-	State           string // waiting | ringing | accepted | active | discarded
-	GAHash          []byte
-	GA              []byte
-	GB              []byte
-	KeyFingerprint  int64
-	Protocol        tg.PhoneCallProtocol
-	Date            int64
-	ReceiveDate     int64
-	StartDate       int64
-	Timer           *time.Timer
-	Discarded       bool
+	ID                  int64
+	AccessHash          int64
+	AdminUID            string
+	ParticipantUID      string
+	AdminTGID           int64
+	ParticipantTGID     int64
+	CalleeAcceptSession sessionKey
+	IsVideo             bool
+	State               string // waiting | ringing | accepted | active | discarded
+	GAHash              []byte
+	GA                  []byte
+	GB                  []byte
+	KeyFingerprint      int64
+	Protocol            tg.PhoneCallProtocol
+	Date                int64
+	ReceiveDate         int64
+	StartDate           int64
+	Timer               *time.Timer
+	Discarded           bool
 }
 
 func defaultPhoneCallProtocol() tg.PhoneCallProtocol {
@@ -408,6 +410,43 @@ func (g *Gateway) pushTGPhoneCallUpdateExclude(targetUID string, exclude session
 	})
 }
 
+func (g *Gateway) pushUpdatesToOnlySession(targetUID string, targetSK sessionKey, build func(sessCtx context.Context, uid string) tg.UpdatesClass) bool {
+	if targetUID == "" || targetSK == (sessionKey{}) {
+		return false
+	}
+	g.mu.RLock()
+	sess := g.sessionsByUser[targetUID][targetSK]
+	g.mu.RUnlock()
+	if sess == nil || sess.getConn() == nil || isAuxiliaryMediaOnlySession(sess) {
+		return false
+	}
+	sessCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	upd := build(sessCtx, targetUID)
+	if upd == nil {
+		return false
+	}
+	_ = g.sendEncrypted(sessCtx, sess, proto.MessageFromServer, true, upd)
+	return true
+}
+
+func (g *Gateway) pushTGPhoneCallUpdateOnlySession(targetUID string, targetSK sessionKey, phoneCall tg.PhoneCallClass, uidA, uidB string) {
+	if targetSK != (sessionKey{}) {
+		now := int(time.Now().Unix())
+		if g.pushUpdatesToOnlySession(targetUID, targetSK, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdatePhoneCall{PhoneCall: phoneCall}},
+				Users:   g.buildCallUsersForViewer(sessCtx, viewerUID, uidA, uidB),
+				Date:    now,
+				Seq:     0,
+			}
+		}) {
+			return
+		}
+	}
+	g.pushTGPhoneCallUpdate(targetUID, phoneCall, uidA, uidB)
+}
+
 func (g *Gateway) resolveCallTargetUID(ctx context.Context, me *models.User, in tg.InputUserClass) string {
 	uid, _, err := g.checkUserAccessHash(ctx, me, in)
 	if err != nil {
@@ -517,7 +556,11 @@ func (g *Gateway) handleCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := g.verifyCallAccessHash(req.Peer.ID, req.Peer.AccessHash); err != nil {
 			return nil, true, mapCallErrToTG(err)
 		}
-		call, err := g.acceptCallCore(r.ctx, me.UID, req.Peer.ID, req.GB, req.Protocol)
+		var acceptSK sessionKey
+		if r.session != nil {
+			acceptSK = r.session.key()
+		}
+		call, err := g.acceptCallCoreWithSession(r.ctx, me.UID, acceptSK, req.Peer.ID, req.GB, req.Protocol)
 		if err != nil {
 			return nil, true, mapCallErrToTG(err)
 		}
@@ -783,6 +826,10 @@ func (g *Gateway) canUserCallTarget(ctx context.Context, callerUID, calleeUID st
 }
 
 func (g *Gateway) acceptCallCore(ctx context.Context, calleeUID string, callID int64, gB []byte, proto tg.PhoneCallProtocol) (*mtPhoneCall, error) {
+	return g.acceptCallCoreWithSession(ctx, calleeUID, sessionKey{}, callID, gB, proto)
+}
+
+func (g *Gateway) acceptCallCoreWithSession(ctx context.Context, calleeUID string, acceptSK sessionKey, callID int64, gB []byte, proto tg.PhoneCallProtocol) (*mtPhoneCall, error) {
 	g.callsMu.Lock()
 	call, ok := g.activeCalls[callID]
 	if !ok || call == nil || call.Discarded {
@@ -802,6 +849,7 @@ func (g *Gateway) acceptCallCore(ctx context.Context, calleeUID string, callID i
 		call.Timer = nil
 	}
 	call.State = "accepted"
+	call.CalleeAcceptSession = acceptSK
 	call.GB = append([]byte(nil), gB...)
 	if proto.MaxLayer > 0 {
 		call.Protocol = mergePhoneCallProtocol(call.Protocol, proto)
@@ -815,6 +863,9 @@ func (g *Gateway) acceptCallCore(ctx context.Context, calleeUID string, callID i
 	g.callsMu.Unlock()
 
 	g.pushTGPhoneCallUpdate(cp.AdminUID, cp.toTGAccepted(), cp.AdminUID, cp.ParticipantUID)
+	if acceptSK != (sessionKey{}) {
+		g.pushTGPhoneCallUpdateExclude(cp.ParticipantUID, acceptSK, cp.toTGDiscarded(&tg.PhoneCallDiscardReasonHangup{}, 0), cp.AdminUID, cp.ParticipantUID)
+	}
 	g.pushWSPhoneCall([]string{cp.AdminUID}, cp.toDTO("accepted", nil, "", 0))
 	return &cp, nil
 }
@@ -865,7 +916,7 @@ func (g *Gateway) confirmCallCore(ctx context.Context, callerUID string, callID 
 
 	// Callee receives gA in GAOrB + dynamic STUN/TURN WebRTC connections!
 	calleeTGConns := g.buildTGCallConnections(cp.ParticipantUID)
-	g.pushTGPhoneCallUpdate(cp.ParticipantUID, cp.toTGActive(cp.GA, calleeTGConns), cp.AdminUID, cp.ParticipantUID)
+	g.pushTGPhoneCallUpdateOnlySession(cp.ParticipantUID, cp.CalleeAcceptSession, cp.toTGActive(cp.GA, calleeTGConns), cp.AdminUID, cp.ParticipantUID)
 	calleeDTOConns := g.buildCallConnectionDTOs(cp.ParticipantUID)
 	g.pushWSPhoneCall([]string{cp.ParticipantUID}, cp.toDTO("active", calleeDTOConns, "", 0))
 	return &cp, nil
@@ -1038,14 +1089,16 @@ func (g *Gateway) SendSignalingData(_ context.Context, actorUID string, callID i
 		return api.ErrCallForbidden
 	}
 	peerUID := call.ParticipantUID
+	targetSK := call.CalleeAcceptSession
 	if actorUID == call.ParticipantUID {
 		peerUID = call.AdminUID
+		targetSK = sessionKey{}
 	}
 	g.callsMu.Unlock()
 
 	payload := append([]byte(nil), data...)
 	now := int(time.Now().Unix())
-	g.pushUpdatesToUsers([]string{peerUID}, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+	buildUpd := func(_ context.Context, _ string) tg.UpdatesClass {
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdatePhoneCallSignalingData{
 				PhoneCallID: callID,
@@ -1054,7 +1107,10 @@ func (g *Gateway) SendSignalingData(_ context.Context, actorUID string, callID i
 			Date: now,
 			Seq:  0,
 		}
-	})
+	}
+	if targetSK == (sessionKey{}) || !g.pushUpdatesToOnlySession(peerUID, targetSK, buildUpd) {
+		g.pushUpdatesToUsers([]string{peerUID}, sessionKey{}, buildUpd)
+	}
 	g.pushWSPhoneSignaling([]string{peerUID}, actorUID, callID, payload)
 	return nil
 }

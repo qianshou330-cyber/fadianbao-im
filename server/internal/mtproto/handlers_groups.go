@@ -338,7 +338,7 @@ func (g *Gateway) mapChannelParticipant(ctx context.Context, grp *models.Group, 
 	if info != nil && !info.JoinedAt.IsZero() {
 		joinDate = int(info.JoinedAt.Unix())
 	}
-	if memberUID == grp.OwnerUID {
+	if grp.IsActiveOwner(memberUID) {
 		creator := &tg.ChannelParticipantCreator{
 			UserID:      tu.ID,
 			AdminRights: adminRightsFromMap(nil, true, allowGroupCall),
@@ -361,7 +361,7 @@ func (g *Gateway) mapChannelParticipant(ctx context.Context, grp *models.Group, 
 			customTitle = strings.TrimSpace(info.CustomTitle)
 		}
 		adm := &tg.ChannelParticipantAdmin{
-			CanEdit:     me != nil && (grp.OwnerUID == me.UID || models.IsAdminRole(me.Role)),
+			CanEdit:     me != nil && (grp.IsActiveOwner(me.UID) || models.IsAdminRole(me.Role)),
 			Self:        me != nil && memberUID == me.UID,
 			UserID:      tu.ID,
 			PromotedBy:  g.idMap.UserID(ctx, g.store, promotedByUID),
@@ -1129,11 +1129,21 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			prevRights = prevInfo.AdminRights
 			prevRank = prevInfo.CustomTitle
 		}
-		if err := g.store.SetGroupAdmin(r.ctx, gid, targetUID, me.UID, role, rights, strings.TrimSpace(req.Rank)); err != nil {
+		desiredRank := strings.TrimSpace(req.Rank)
+		if !g.isFeatureAllowed(r.ctx, me, "allow_member_tags") {
+			if desiredRank != "" && desiredRank != prevRank {
+				return nil, true, tgerr.New(403, "MEMBER_TAGS_DISABLED_BY_ADMIN")
+			}
+			// Preserve existing title when member tags are disabled and caller sent empty rank.
+			if desiredRank == "" && role != "member" {
+				desiredRank = prevRank
+			}
+		}
+		if err := g.store.SetGroupAdmin(r.ctx, gid, targetUID, me.UID, role, rights, desiredRank); err != nil {
 			return nil, true, tgerr.New(500, "ADMIN_EDIT_FAILED")
 		}
 		prevJSON, _ := json.Marshal(map[string]any{"role": prevRole, "rights": prevRights, "rank": prevRank})
-		newJSON, _ := json.Marshal(map[string]any{"role": role, "rights": rights, "rank": strings.TrimSpace(req.Rank)})
+		newJSON, _ := json.Marshal(map[string]any{"role": role, "rights": rights, "rank": desiredRank})
 		_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
 			GroupID:   gid,
 			ActorUID:  me.UID,
@@ -1222,10 +1232,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			fallbackMembers = grpBefore.MemberUIDs
 		}
 		memberUIDsBefore := g.groupMemberUIDs(r.ctx, gid, fallbackMembers)
+		wasActiveOwner := grpBefore != nil && grpBefore.IsActiveOwner(me.UID)
 		newOwnerUID, dissolved, _ := g.store.LeaveGroupWithSuccession(r.ctx, gid, me.UID)
-		if !dissolved && newOwnerUID != "" && grpBefore != nil && grpBefore.OwnerUID == me.UID {
-			nowPending := time.Now().UTC()
-			_ = g.store.SetGroupPendingCreator(r.ctx, gid, newOwnerUID, &nowPending)
+		if !dissolved && newOwnerUID != "" && wasActiveOwner {
 			g.emitMTProtoCreatorServiceMessage(r.ctx, r.session.key(), gid, me.UID, newOwnerUID, "new_creator_pending")
 		}
 		g.invalidateMediaACLForUser(me.UID)
@@ -2050,6 +2059,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 						Date:    now,
 					}
 				})
+				g.emitChannelPrefSyncWS(me.UID, &pref)
 			}
 		}
 		return &tg.BoolTrue{}, true, nil
@@ -2068,6 +2078,19 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				pref := g.loadChannelPref(r.ctx, me.UID, rp.TargetID, rp.ChannelType)
 				pref.MarkedUnread = req.Unread
 				_ = g.store.UpsertChannelPref(r.ctx, pref)
+				now := int(time.Now().Unix())
+				g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{
+							&tg.UpdateDialogUnreadMark{
+								Unread: req.Unread,
+								Peer:   &tg.DialogPeer{Peer: rp.TGPeer},
+							},
+						},
+						Date: now,
+					}
+				})
+				g.emitChannelPrefSyncWS(me.UID, &pref)
 			}
 		}
 		return &tg.BoolTrue{}, true, nil
@@ -2089,6 +2112,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				pref := g.loadChannelPref(r.ctx, me.UID, rp.TargetID, rp.ChannelType)
 				pref.IsArchived = fp.FolderID == 1
 				_ = g.store.UpsertChannelPref(r.ctx, pref)
+				g.emitChannelPrefSyncWS(me.UID, &pref)
 				folderPeers = append(folderPeers, tg.FolderPeer{
 					Peer:     rp.TGPeer,
 					FolderID: fp.FolderID,
@@ -2964,4 +2988,34 @@ func (g *Gateway) collectChannelTGMsgIDsForDelete(ctx context.Context, viewerUID
 	}
 	return delTGIDs
 }
+
+func (g *Gateway) emitChannelPrefSyncWS(uid string, pref *models.ChannelPref) {
+	if g == nil || g.hub == nil || uid == "" || pref == nil {
+		return
+	}
+	var muteUntil int64
+	if pref.MuteUntil != nil && !pref.MuteUntil.IsZero() {
+		muteUntil = pref.MuteUntil.Unix()
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"channel_id":    pref.ChannelID,
+		"channel_type":  pref.ChannelType,
+		"is_pinned":     pref.IsPinned,
+		"is_archived":   pref.IsArchived,
+		"is_muted":      pref.IsMuted,
+		"mute_until":    muteUntil,
+		"marked_unread": pref.MarkedUnread,
+		"origin":        "mtproto",
+	})
+	g.hub.PushToUIDs([]string{uid}, wshub.Event{
+		Type:        "channel.pref_updated",
+		ChannelID:   pref.ChannelID,
+		ChannelType: pref.ChannelType,
+		FromUID:     uid,
+		TargetUID:   uid,
+		Payload:     payload,
+		Timestamp:   time.Now().UnixMilli(),
+	})
+}
+
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -406,6 +407,7 @@ func (g *Gateway) enqueueBridgeTask(channelKey string, fn func()) {
 // --- Persistent PTS state & log helpers (never regresses across restarts) ---
 
 func userPtsScope(uid string) string    { return "u:" + uid }
+func userQtsScope(uid string) string    { return "qts:" + uid }
 func channelPtsScope(gid string) string { return "c:" + gid }
 
 func (g *Gateway) seedScopePts(scopeKey string) int64 {
@@ -416,6 +418,9 @@ func (g *Gateway) seedScopePts(scopeKey string) int64 {
 		if err == nil && persisted > 0 {
 			return persisted
 		}
+	}
+	if strings.HasPrefix(scopeKey, "qts:") {
+		return 0
 	}
 	return defaultInitialPts
 }
@@ -468,6 +473,35 @@ func (g *Gateway) advanceUserPtsLogged(ctx context.Context, uid string, delta in
 	}
 	c := g.getUserPtsCounter(uid)
 	return g.advanceScopePts(ctx, userPtsScope(uid), c, delta, entry)
+}
+
+type qtsLogPollVotePayload struct {
+	PollID   int64    `json:"poll_id"`
+	VoterUID string   `json:"voter_uid"`
+	Options  [][]byte `json:"options,omitempty"`
+}
+
+func (g *Gateway) advanceUserQtsLogged(ctx context.Context, uid string, delta int, entry *models.MTProtoPtsLogEntry) int {
+	if delta <= 0 {
+		delta = 1
+	}
+	c := g.getUserQtsCounter(uid)
+	return g.advanceScopePts(ctx, userQtsScope(uid), c, delta, entry)
+}
+
+func (g *Gateway) logUserQtsPollVote(ctx context.Context, creatorUID string, pollID int64, voterUID string, options [][]byte) int {
+	raw, _ := json.Marshal(qtsLogPollVotePayload{
+		PollID:   pollID,
+		VoterUID: voterUID,
+		Options:  options,
+	})
+	return g.advanceUserQtsLogged(ctx, creatorUID, 1, &models.MTProtoPtsLogEntry{
+		Kind:        "poll_vote",
+		ChannelID:   voterUID,
+		ChannelType: models.ChannelTypePerson,
+		PtsCount:    1,
+		PayloadJSON: string(raw),
+	})
 }
 
 func (g *Gateway) advanceChannelPtsLogged(ctx context.Context, gid string, delta int, entry *models.MTProtoPtsLogEntry) int {
@@ -781,13 +815,60 @@ func (g *Gateway) loadChannelDialogSummary(ctx context.Context, me *models.User,
 
 // --- Exact updates.getDifference & updates.getChannelDifference replay ---
 
+func (g *Gateway) appendQtsUpdates(ctx context.Context, me *models.User, reqQts, curQts int, otherUpds *[]tg.UpdateClass, userMap map[int64]*tg.User) {
+	if g.store == nil || reqQts >= curQts {
+		return
+	}
+	entries, err := g.store.ListMTProtoPtsLog(ctx, userQtsScope(me.UID), int64(reqQts), 100)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	for _, e := range entries {
+		switch e.Kind {
+		case "poll_vote":
+			var pv qtsLogPollVotePayload
+			if json.Unmarshal([]byte(e.PayloadJSON), &pv) == nil && pv.PollID != 0 && pv.VoterUID != "" {
+				voterTGID := g.idMap.UserID(ctx, g.store, pv.VoterUID)
+				*otherUpds = append(*otherUpds, &tg.UpdateMessagePollVote{
+					PollID:  pv.PollID,
+					Peer:    &tg.PeerUser{UserID: voterTGID},
+					Options: pv.Options,
+					Qts:     int(e.Pts),
+				})
+				if u, uErr := g.store.GetUserByUID(ctx, pv.VoterUID); uErr == nil && u != nil {
+					tu := g.mapUser(ctx, u, me.UID, u.UID == me.UID)
+					userMap[tu.ID] = tu
+				}
+			}
+		}
+	}
+}
+
 func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, req *tg.UpdatesGetDifferenceRequest) tg.UpdatesDifferenceClass {
 	curPts := g.currentUserPts(me.UID)
 	now := int(time.Now().Unix())
-	qts := int(g.qtsCounter.Load())
+	qts := g.currentUserQts(me.UID)
 
-	if req.Pts >= curPts {
+	if req.Pts >= curPts && req.Qts >= qts {
 		return &tg.UpdatesDifferenceEmpty{Date: now, Seq: 0}
+	}
+
+	if req.Pts >= curPts && req.Qts < qts {
+		userMap := map[int64]*tg.User{}
+		meTG := g.mapUser(ctx, me, me.UID, true)
+		userMap[meTG.ID] = meTG
+		var otherUpds []tg.UpdateClass
+		g.appendQtsUpdates(ctx, me, req.Qts, qts, &otherUpds, userMap)
+		return &tg.UpdatesDifference{
+			OtherUpdates: otherUpds,
+			Users:        mapValuesUsers(userMap),
+			State: tg.UpdatesState{
+				Pts:  curPts,
+				Qts:  qts,
+				Date: now,
+				Seq:  0,
+			},
+		}
 	}
 
 	if req.PtsTotalLimit > 0 && req.Pts > 0 && (curPts-req.Pts) > req.PtsTotalLimit {
@@ -824,7 +905,12 @@ func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, r
 				}
 			}
 		}
+		userMap := map[int64]*tg.User{}
+		var otherUpds []tg.UpdateClass
+		g.appendQtsUpdates(ctx, me, req.Qts, qts, &otherUpds, userMap)
 		return &tg.UpdatesDifference{
+			OtherUpdates: otherUpds,
+			Users:        mapValuesUsers(userMap),
 			State: tg.UpdatesState{
 				Pts:  curPts,
 				Qts:  qts,
@@ -1012,13 +1098,14 @@ func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, r
 			Users:        mapValuesUsers(userMap),
 			IntermediateState: tg.UpdatesState{
 				Pts:  lastReplayedPts,
-				Qts:  qts,
+				Qts:  req.Qts,
 				Date: now,
 				Seq:  0,
 			},
 		}
 	}
 
+	g.appendQtsUpdates(ctx, me, req.Qts, qts, &otherUpds, userMap)
 	return &tg.UpdatesDifference{
 		NewMessages:  newMsgs,
 		OtherUpdates: otherUpds,
@@ -1106,7 +1193,7 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 				ptsCount = 1
 			}
 			switch e.Kind {
-			case "new_message":
+			case "new_message", "topic_create":
 				if e.MessageID != "" {
 					if audit, err := g.store.GetAuditMessage(ctx, e.MessageID); err == nil && audit != nil {
 						if audit.IsRecalled && !retainRecalled {
@@ -1122,6 +1209,45 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 							collectUsersAndChats(userMap, chatMap, us, cs)
 							g.ensureMessageClassPeersPopulated(ctx, me.UID, m, userMap, chatMap)
 						}
+					}
+				} else if e.Kind == "topic_create" && e.TGMsgID > 0 {
+					var tp struct {
+						TopicID     string `json:"topic_id"`
+						Title       string `json:"title"`
+						IconColor   int    `json:"icon_color"`
+						IconEmojiID int64  `json:"icon_emoji_id"`
+						CreatorUID  string `json:"creator_uid"`
+					}
+					_ = json.Unmarshal([]byte(e.PayloadJSON), &tp)
+					if tp.Title == "" {
+						tp.Title = "General"
+					}
+					if tp.IconColor == 0 {
+						tp.IconColor = 0x6FB9F0
+					}
+					act := &tg.MessageActionTopicCreate{
+						Title:     tp.Title,
+						IconColor: tp.IconColor,
+					}
+					if tp.IconEmojiID > 0 {
+						act.SetIconEmojiID(tp.IconEmojiID)
+					}
+					svc := &tg.MessageService{
+						ID:     int(e.TGMsgID),
+						PeerID: &tg.PeerChannel{ChannelID: ch.ChannelID},
+						Date:   int(e.CreatedAt.Unix()),
+						Action: act,
+					}
+					if tp.CreatorUID != "" {
+						svc.Out = tp.CreatorUID == me.UID
+						svc.SetFromID(&tg.PeerUser{UserID: g.idMap.UserID(ctx, g.store, tp.CreatorUID)})
+						if u, uErr := g.store.GetUserByUID(ctx, tp.CreatorUID); uErr == nil && u != nil {
+							tu := g.mapUser(ctx, u, me.UID, u.UID == me.UID)
+							userMap[tu.ID] = tu
+						}
+					}
+					if msgInRanges(svc.ID, ranges) {
+						newMsgs = append(newMsgs, svc)
 					}
 				}
 			case "edit_message":

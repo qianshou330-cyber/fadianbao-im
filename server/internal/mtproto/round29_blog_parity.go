@@ -108,6 +108,10 @@ func (g *Gateway) handleRound29RPC(r *reqCtx, id uint32) (bin.Encoder, bool, err
 		return g.handleAccountInitTakeoutSession(r)
 	case tg.AccountFinishTakeoutSessionRequestTypeID:
 		return g.handleAccountFinishTakeoutSession(r)
+	case tg.MessagesGetSplitRangesRequestTypeID:
+		return g.handleMessagesGetSplitRanges(r)
+	case tg.ChannelsGetLeftChannelsRequestTypeID:
+		return g.handleChannelsGetLeftChannels(r)
 	}
 	return nil, false, nil
 }
@@ -159,7 +163,132 @@ func (g *Gateway) buildTGEphemeralWelcomeMessage(ctx context.Context, groupID st
 	if ents := decodeMessageEntities(body["entities"]); len(ents) > 0 {
 		em.SetEntities(ents)
 	}
+	if fileIDStr, _ := body["file_id"].(string); fileIDStr != "" {
+		mediaKind, _ := body["media_kind"].(string)
+		dcID := g.dcFromCtx(ctx)
+		if mediaKind == "photo" || mediaKind == "image" {
+			pid := g.idMap.FileID(fileIDStr)
+			w := int(asFloat(body["width"]))
+			h := int(asFloat(body["height"]))
+			if w <= 0 || h <= 0 {
+				w, h = g.getMediaDims(fileIDStr)
+			}
+			em.SetMedia(&tg.MessageMediaPhoto{
+				Photo: g.buildPhotoForDC(pid, wm.UpdatedAt, w, h, int(asFloat(body["size_bytes"])), dcID),
+			})
+		} else {
+			did := g.idMap.FileID(fileIDStr)
+			mimeType, _ := body["mime_type"].(string)
+			if mimeType == "" {
+				mimeType = "application/octet-stream"
+			}
+			fileName, _ := body["file_name"].(string)
+			if fileName == "" {
+				fileName = "file.bin"
+			}
+			attrs := []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: fileName}}
+			w := int(asFloat(body["width"]))
+			h := int(asFloat(body["height"]))
+			if w > 0 && h > 0 {
+				attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
+			}
+			em.SetMedia(&tg.MessageMediaDocument{
+				Document: &tg.Document{
+					ID:            did,
+					AccessHash:    g.idMap.AccessHash("doc", did),
+					FileReference: g.buildCDNFileReference(fileIDStr, "raw"),
+					Date:          em.Date,
+					MimeType:      mimeType,
+					Size:          int64(asFloat(body["size_bytes"])),
+					DCID:          dcID,
+					Attributes:    attrs,
+				},
+			})
+		}
+	}
 	return em
+}
+
+func (g *Gateway) attachWelcomeMediaToPayload(ctx context.Context, me *models.User, media tg.InputMediaClass, payloadMap map[string]any) error {
+	if media == nil {
+		return nil
+	}
+	switch m := media.(type) {
+	case *tg.InputMediaEmpty:
+		return nil
+	case *tg.InputMediaUploadedPhoto:
+		mf, w, h, err := g.commitInputFileWithPreCheckOpts(ctx, me.UID, m.File, nil, "image", "image/jpeg", false, nil, false)
+		if err != nil {
+			return tgerr.New(400, "PHOTO_INVALID")
+		}
+		payloadMap["media_kind"] = "photo"
+		payloadMap["file_id"] = mf.FileID
+		payloadMap["mime_type"] = mf.MimeType
+		payloadMap["size_bytes"] = mf.SizeBytes
+		if w > 0 {
+			payloadMap["width"] = w
+		}
+		if h > 0 {
+			payloadMap["height"] = h
+		}
+	case *tg.InputMediaPhoto:
+		if ip, ok := m.ID.(*tg.InputPhoto); ok && ip != nil && ip.ID != 0 {
+			if fid := g.idMap.ResolveGoFileID(ip.ID); fid != "" {
+				payloadMap["media_kind"] = "photo"
+				payloadMap["file_id"] = fid
+				if mf, err := g.getMediaFileCached(ctx, fid); err == nil && mf != nil {
+					payloadMap["mime_type"] = mf.MimeType
+					payloadMap["size_bytes"] = mf.SizeBytes
+					if mf.Width > 0 {
+						payloadMap["width"] = mf.Width
+					}
+					if mf.Height > 0 {
+						payloadMap["height"] = mf.Height
+					}
+				}
+			}
+		}
+	case *tg.InputMediaUploadedDocument:
+		mimeType := strings.TrimSpace(m.MimeType)
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		thumbIn, _ := m.GetThumb()
+		mf, w, h, err := g.commitInputFileWithPreCheckOpts(ctx, me.UID, m.File, thumbIn, "file", mimeType, false, nil, false)
+		if err != nil {
+			return tgerr.New(400, "MEDIA_INVALID")
+		}
+		payloadMap["media_kind"] = "document"
+		payloadMap["file_id"] = mf.FileID
+		payloadMap["file_name"] = mf.FileName
+		payloadMap["mime_type"] = mf.MimeType
+		payloadMap["size_bytes"] = mf.SizeBytes
+		if w > 0 {
+			payloadMap["width"] = w
+		}
+		if h > 0 {
+			payloadMap["height"] = h
+		}
+	case *tg.InputMediaDocument:
+		if idoc, ok := m.ID.(*tg.InputDocument); ok && idoc != nil && idoc.ID != 0 {
+			if fid := g.idMap.ResolveGoFileID(idoc.ID); fid != "" {
+				payloadMap["media_kind"] = "document"
+				payloadMap["file_id"] = fid
+				if mf, err := g.getMediaFileCached(ctx, fid); err == nil && mf != nil {
+					payloadMap["file_name"] = mf.FileName
+					payloadMap["mime_type"] = mf.MimeType
+					payloadMap["size_bytes"] = mf.SizeBytes
+					if mf.Width > 0 {
+						payloadMap["width"] = mf.Width
+					}
+					if mf.Height > 0 {
+						payloadMap["height"] = mf.Height
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func computeWelcomeHash(msgs []models.GroupWelcomeMessage) int64 {
@@ -318,6 +447,9 @@ func (g *Gateway) handleEphemeralSendMessage(r *reqCtx) (bin.Encoder, bool, erro
 	if ents := encodeMessageEntities(req.Entities); len(ents) > 0 {
 		payloadMap["entities"] = ents
 	}
+	if mErr := g.attachWelcomeMediaToPayload(r.ctx, me, req.Media, payloadMap); mErr != nil {
+		return nil, true, mErr
+	}
 	raw, _ := json.Marshal(payloadMap)
 	if !req.Welcome {
 		// Non-welcome ephemeral message: NEVER mutate group_welcome_messages templates!
@@ -431,6 +563,9 @@ func (g *Gateway) handleEphemeralEditMessage(r *reqCtx) (bin.Encoder, bool, erro
 	if ents := encodeMessageEntities(req.Entities); len(ents) > 0 {
 		payloadMap["entities"] = ents
 	}
+	if mErr := g.attachWelcomeMediaToPayload(r.ctx, me, req.Media, payloadMap); mErr != nil {
+		return nil, true, mErr
+	}
 	raw, _ := json.Marshal(payloadMap)
 	wm := &models.GroupWelcomeMessage{
 		GroupID:     grp.GroupID,
@@ -443,7 +578,7 @@ func (g *Gateway) handleEphemeralEditMessage(r *reqCtx) (bin.Encoder, bool, erro
 	}
 	em := g.buildTGEphemeralWelcomeMessage(r.ctx, grp.GroupID, *wm, "", true)
 	return &tg.Updates{
-		Updates: []tg.UpdateClass{&tg.UpdateNewEphemeralMessage{Message: em}},
+		Updates: []tg.UpdateClass{&tg.UpdateEditEphemeralMessage{Message: em}},
 		Chats:   []tg.ChatClass{g.mapChannel(r.ctx, grp, me.UID)},
 		Date:    int(time.Now().Unix()),
 	}, true, nil
@@ -554,21 +689,39 @@ func (g *Gateway) broadcastMTProtoParticipantRank(ctx context.Context, groupID, 
 	if err != nil || grp == nil {
 		return
 	}
+	targetUser, _ := g.store.GetUserByUID(ctx, targetUID)
 	chID := g.idMap.GroupID(ctx, g.store, groupID)
 	targetTGID := g.idMap.UserID(ctx, g.store, targetUID)
 	now := int(time.Now().Unix())
 	memberUIDs := g.groupMemberUIDs(ctx, groupID, grp.MemberUIDs)
-	g.pushUpdatesToUsers(memberUIDs, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+	g.pushUpdatesToUsers(memberUIDs, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+		viewer, _ := g.store.GetUserByUID(sessCtx, viewerUID)
+		var targetTG *tg.User
+		if targetUser != nil {
+			targetTG = g.mapUser(sessCtx, targetUser, viewerUID, viewerUID == targetUID)
+		} else {
+			targetTG = &tg.User{ID: targetTGID}
+		}
+		newPart := g.mapChannelParticipant(sessCtx, grp, targetUID, viewer, targetTG)
+		upd := &tg.UpdateChannelParticipant{
+			ChannelID: chID,
+			Date:      now,
+			ActorID:   targetTGID,
+			UserID:    targetTGID,
+		}
+		if newPart != nil {
+			upd.SetPrevParticipant(newPart)
+			upd.SetNewParticipant(newPart)
+		}
+		var users []tg.UserClass
+		if targetUser != nil {
+			users = append(users, targetTG)
+		}
 		return &tg.Updates{
-			Updates: []tg.UpdateClass{
-				&tg.UpdateChatParticipantRank{
-					ChatID:  chID,
-					UserID:  targetTGID,
-					Rank:    rank,
-					Version: now,
-				},
-			},
-			Date: now,
+			Updates: []tg.UpdateClass{upd},
+			Chats:   []tg.ChatClass{g.mapChannel(sessCtx, grp, viewerUID)},
+			Users:   users,
+			Date:    now,
 		}
 	})
 }
@@ -601,7 +754,7 @@ func (g *Gateway) handleMessagesEditChatParticipantRank(r *reqCtx) (bin.Encoder,
 		return nil, true, tgerr.New(400, "USER_ID_INVALID")
 	}
 	targetUID := targetRP.TargetID
-	isTopAuth := grp.OwnerUID == me.UID || models.IsAdminRole(me.Role)
+	isTopAuth := grp.IsActiveOwner(me.UID) || models.IsAdminRole(me.Role)
 	canManageRanks := isTopAuth || g.hasGroupAdminRight(r.ctx, grp, me, "manage_ranks") || g.hasGroupAdminRight(r.ctx, grp, me, "change_info")
 	if targetUID == me.UID {
 		if !canManageRanks {
@@ -618,7 +771,7 @@ func (g *Gateway) handleMessagesEditChatParticipantRank(r *reqCtx) (bin.Encoder,
 		if !canManageRanks {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
-		if !isTopAuth && targetUID == grp.OwnerUID {
+		if !isTopAuth && grp.IsActiveOwner(targetUID) {
 			return nil, true, tgerr.New(403, "USER_CREATOR")
 		}
 	}
@@ -629,11 +782,21 @@ func (g *Gateway) handleMessagesEditChatParticipantRank(r *reqCtx) (bin.Encoder,
 	if rErr != nil {
 		return nil, true, tgerr.New(400, "RANK_INVALID")
 	}
+	targetUser, _ := g.store.GetUserByUID(r.ctx, targetUID)
+	targetTGID := g.idMap.UserID(r.ctx, g.store, targetUID)
+	actorTGID := g.idMap.UserID(r.ctx, g.store, me.UID)
+	var targetTGForMe *tg.User
+	if targetUser != nil {
+		targetTGForMe = g.mapUser(r.ctx, targetUser, me.UID, targetUID == me.UID)
+	} else {
+		targetTGForMe = &tg.User{ID: targetTGID}
+	}
+	prevPart := g.mapChannelParticipant(r.ctx, grp, targetUID, me, targetTGForMe)
 	if err := g.store.SetGroupMemberRank(r.ctx, grp.GroupID, targetUID, cleanRank); err != nil {
 		return nil, true, tgerr.New(500, "RANK_UPDATE_FAILED")
 	}
+	newPart := g.mapChannelParticipant(r.ctx, grp, targetUID, me, targetTGForMe)
 	chID := g.idMap.GroupID(r.ctx, g.store, grp.GroupID)
-	targetTGID := g.idMap.UserID(r.ctx, g.store, targetUID)
 	now := int(time.Now().Unix())
 	if g.hub != nil {
 		payload, _ := json.Marshal(map[string]any{
@@ -654,21 +817,63 @@ func (g *Gateway) handleMessagesEditChatParticipantRank(r *reqCtx) (bin.Encoder,
 			Timestamp:   time.Now().UnixMilli(),
 		})
 	}
-	upd := &tg.UpdateChatParticipantRank{
-		ChatID:  chID,
-		UserID:  targetTGID,
-		Rank:    cleanRank,
-		Version: now,
+	upd := &tg.UpdateChannelParticipant{
+		ChannelID: chID,
+		Date:      now,
+		ActorID:   actorTGID,
+		UserID:    targetTGID,
 	}
-	g.pushUpdatesToUsers(g.groupMemberUIDs(r.ctx, grp.GroupID, grp.MemberUIDs), r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+	if prevPart != nil {
+		upd.SetPrevParticipant(prevPart)
+	}
+	if newPart != nil {
+		upd.SetNewParticipant(newPart)
+	}
+	memberUIDs := g.groupMemberUIDs(r.ctx, grp.GroupID, grp.MemberUIDs)
+	g.pushUpdatesToUsers(memberUIDs, r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+		viewer, _ := g.store.GetUserByUID(sessCtx, viewerUID)
+		var vTargetTG *tg.User
+		if targetUser != nil {
+			vTargetTG = g.mapUser(sessCtx, targetUser, viewerUID, viewerUID == targetUID)
+		} else {
+			vTargetTG = &tg.User{ID: targetTGID}
+		}
+		vNewPart := g.mapChannelParticipant(sessCtx, grp, targetUID, viewer, vTargetTG)
+		vUpd := &tg.UpdateChannelParticipant{
+			ChannelID: chID,
+			Date:      now,
+			ActorID:   actorTGID,
+			UserID:    targetTGID,
+		}
+		if prevPart != nil {
+			vUpd.SetPrevParticipant(prevPart)
+		}
+		if vNewPart != nil {
+			vUpd.SetNewParticipant(vNewPart)
+		}
+		uMap := map[int64]*tg.User{}
+		if targetUser != nil {
+			uMap[vTargetTG.ID] = vTargetTG
+		}
+		actorTG := g.mapUser(sessCtx, me, viewerUID, viewerUID == me.UID)
+		uMap[actorTG.ID] = actorTG
 		return &tg.Updates{
-			Updates: []tg.UpdateClass{upd},
+			Updates: []tg.UpdateClass{vUpd},
+			Chats:   []tg.ChatClass{g.mapChannel(sessCtx, grp, viewerUID)},
+			Users:   mapValuesUsers(uMap),
 			Date:    now,
 		}
 	})
+	respUsers := map[int64]*tg.User{}
+	if targetUser != nil {
+		respUsers[targetTGForMe.ID] = targetTGForMe
+	}
+	meTG := g.mapUser(r.ctx, me, me.UID, true)
+	respUsers[meTG.ID] = meTG
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{upd},
 		Chats:   []tg.ChatClass{g.mapChannel(r.ctx, grp, me.UID)},
+		Users:   mapValuesUsers(respUsers),
 		Date:    now,
 	}, true, nil
 }
@@ -707,11 +912,16 @@ func (g *Gateway) handleAccountGetPassword(r *reqCtx) (bin.Encoder, bool, error)
 		NewSecureAlgo: &tg.SecurePasswordKdfAlgoPBKDF2HMACSHA512iter100000{Salt: secSalt},
 		SecureRandom:  secRandom,
 	}
-	me, err := g.requireAuth(r)
-	if err != nil || me == nil {
+	var targetUID string
+	if me, err := g.requireAuth(r); err == nil && me != nil {
+		targetUID = me.UID
+	} else if pendingUID := r.session.getPending2FAUID(); pendingUID != "" {
+		targetUID = pendingUID
+	}
+	if targetUID == "" {
 		return res, true, nil
 	}
-	pw, pErr := g.store.GetUser2FAPassword(r.ctx, me.UID)
+	pw, pErr := g.store.GetUser2FAPassword(r.ctx, targetUID)
 	if pErr != nil && !errors.Is(pErr, store.ErrNotFound) {
 		return nil, true, tgerr.New(500, "INTERNAL")
 	}
@@ -1091,23 +1301,24 @@ func (g *Gateway) emitMTProtoCreatorServiceMessage(ctx context.Context, originSK
 	g.markOriginSession(msgID, originSK, chPts)
 	if g.hub != nil {
 		_ = g.hub.SendMessage(ctx, actorUID, groupID, models.ChannelTypeGroup, raw)
-	}
-	memberUIDs := g.groupMemberUIDs(ctx, groupID, nil)
-	g.pushUpdatesToUsers(memberUIDs, originSK, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
-		svcMsg, svcUsers, svcChats := g.mapAuditMessageClass(sessCtx, audit, viewerUID)
-		return &tg.Updates{
-			Updates: []tg.UpdateClass{
-				&tg.UpdateNewChannelMessage{
-					Message:  svcMsg,
-					Pts:      chPts,
-					PtsCount: 1,
+	} else {
+		memberUIDs := g.groupMemberUIDs(ctx, groupID, nil)
+		g.pushUpdatesToUsers(memberUIDs, originSK, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			svcMsg, svcUsers, svcChats := g.mapAuditMessageClass(sessCtx, audit, viewerUID)
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateNewChannelMessage{
+						Message:  svcMsg,
+						Pts:      chPts,
+						PtsCount: 1,
+					},
 				},
-			},
-			Users: svcUsers,
-			Chats: svcChats,
-			Date:  int(now.Unix()),
-		}
-	})
+				Users: svcUsers,
+				Chats: svcChats,
+				Date:  int(now.Unix()),
+			}
+		})
+	}
 	return audit, chPts
 }
 
@@ -1283,11 +1494,18 @@ func (g *Gateway) handleMessagesAddPollAnswer(r *reqCtx) (bin.Encoder, bool, err
 		}
 	}
 	now := time.Now().UTC()
+	optEntitiesJSON := ""
+	if encodedEnts := encodeMessageEntities(optEntities); len(encodedEnts) > 0 {
+		if b, mErr := json.Marshal(encodedEnts); mErr == nil {
+			optEntitiesJSON = string(b)
+		}
+	}
 	updated, err := g.store.AddPollOption(r.ctx, p.PollID, models.PollOption{
-		Text:    optText,
-		AddedBy: me.UID,
-		AddedAt: &now,
-		LinkURL: linkURL,
+		Text:         optText,
+		AddedBy:      me.UID,
+		AddedAt:      &now,
+		LinkURL:      linkURL,
+		EntitiesJSON: optEntitiesJSON,
 	}, api.MaxPollOptions)
 	if err != nil {
 		if errors.Is(err, store.ErrPollClosed) {
@@ -1311,15 +1529,17 @@ func (g *Gateway) handleMessagesAddPollAnswer(r *reqCtx) (bin.Encoder, bool, err
 			isClosed := updated.IsClosed || (updated.CloseDate != nil && !updated.CloseDate.IsZero() && !time.Now().Before(*updated.CloseDate))
 			if updated.HideResultsUntilClose && !isClosed && updated.CreatorUID != "" {
 				creatorCmd, _ := json.Marshal(map[string]any{
-					"type":    models.MsgTypePollVote,
-					"poll_id": p.PollID,
-					"poll":    models.SanitizePollForViewer(updated, updated.CreatorUID, ""),
+					"type":     models.MsgTypePollVote,
+					"poll_id":  p.PollID,
+					"only_uid": updated.CreatorUID,
+					"poll":     models.SanitizePollForViewer(updated, updated.CreatorUID, ""),
 				})
 				g.hub.PushToUIDs([]string{updated.CreatorUID}, wshub.Event{
 					Type:        "message.event",
 					ChannelID:   targetID,
 					ChannelType: audit.ChannelType,
 					FromUID:     me.UID,
+					TargetUID:   updated.CreatorUID,
 					Payload:     creatorCmd,
 					Timestamp:   time.Now().UnixMilli(),
 				})
@@ -1394,15 +1614,17 @@ func (g *Gateway) handleMessagesDeletePollAnswer(r *reqCtx) (bin.Encoder, bool, 
 			isClosed := updated.IsClosed || (updated.CloseDate != nil && !updated.CloseDate.IsZero() && !time.Now().Before(*updated.CloseDate))
 			if updated.HideResultsUntilClose && !isClosed && updated.CreatorUID != "" {
 				creatorCmd, _ := json.Marshal(map[string]any{
-					"type":    models.MsgTypePollVote,
-					"poll_id": p.PollID,
-					"poll":    models.SanitizePollForViewer(updated, updated.CreatorUID, ""),
+					"type":     models.MsgTypePollVote,
+					"poll_id":  p.PollID,
+					"only_uid": updated.CreatorUID,
+					"poll":     models.SanitizePollForViewer(updated, updated.CreatorUID, ""),
 				})
 				g.hub.PushToUIDs([]string{updated.CreatorUID}, wshub.Event{
 					Type:        "message.event",
 					ChannelID:   targetID,
 					ChannelType: audit.ChannelType,
 					FromUID:     me.UID,
+					TargetUID:   updated.CreatorUID,
 					Payload:     creatorCmd,
 					Timestamp:   time.Now().UnixMilli(),
 				})
@@ -1472,8 +1694,8 @@ func (g *Gateway) handleMessagesDeleteParticipantReaction(r *reqCtx) (bin.Encode
 		return nil, true, tgerr.New(500, "REACTION_DELETE_FAILED")
 	}
 	reactions, _ := g.store.GetReactions(r.ctx, goMsgID)
-	upd := g.buildMTProtoReactionUpdate(r.ctx, rp, req.MsgID, reactions, me.UID)
-	g.pushReactionUpdateToChannel(r.ctx, r.session.key(), rp, req.MsgID, reactions)
+	upd := g.buildMTProtoReactionUpdate(r.ctx, rp, me.UID, req.MsgID, reactions, me.UID)
+	g.pushReactionUpdateToChannel(r.ctx, r.session.key(), rp, me.UID, req.MsgID, reactions)
 	if g.hub != nil {
 		evPayload, _ := json.Marshal(map[string]any{
 			"message_id":   goMsgID,
@@ -1544,7 +1766,7 @@ func (g *Gateway) handleMessagesDeleteParticipantReactions(r *reqCtx) (bin.Encod
 	for _, goMsgID := range affected {
 		reactions, _ := g.store.GetReactions(r.ctx, goMsgID)
 		tgMsgID := g.idMap.MsgID(goMsgID)
-		g.pushReactionUpdateToChannel(r.ctx, sessionKey{}, rp, tgMsgID, reactions)
+		g.pushReactionUpdateToChannel(r.ctx, sessionKey{}, rp, me.UID, tgMsgID, reactions)
 		if g.hub != nil {
 			evPayload, _ := json.Marshal(map[string]any{
 				"message_id":   goMsgID,
@@ -1565,12 +1787,16 @@ func (g *Gateway) handleMessagesDeleteParticipantReactions(r *reqCtx) (bin.Encod
 	return &tg.BoolTrue{}, true, nil
 }
 
-func (g *Gateway) buildMTProtoReactionUpdate(ctx context.Context, rp *resolvedPeer, tgMsgID int, reactions map[string][]string, viewerUID string) *tg.UpdateMessageReactions {
+func (g *Gateway) buildMTProtoReactionUpdate(ctx context.Context, rp *resolvedPeer, actorUID string, tgMsgID int, reactions map[string][]string, viewerUID string) *tg.UpdateMessageReactions {
 	var peer tg.PeerClass
 	if rp.ChannelType == models.ChannelTypeGroup {
 		peer = &tg.PeerChannel{ChannelID: g.idMap.GroupID(ctx, g.store, rp.TargetID)}
 	} else {
-		peer = &tg.PeerUser{UserID: g.idMap.UserID(ctx, g.store, rp.TargetID)}
+		peerUID := rp.TargetID
+		if viewerUID != "" && viewerUID == rp.TargetID && actorUID != "" {
+			peerUID = actorUID
+		}
+		peer = &tg.PeerUser{UserID: g.idMap.UserID(ctx, g.store, peerUID)}
 	}
 	results := make([]tg.ReactionCount, 0, len(reactions))
 	for emo, uids := range reactions {
@@ -1596,17 +1822,22 @@ func (g *Gateway) buildMTProtoReactionUpdate(ctx context.Context, rp *resolvedPe
 	}
 }
 
-func (g *Gateway) pushReactionUpdateToChannel(ctx context.Context, excludeSK sessionKey, rp *resolvedPeer, tgMsgID int, reactions map[string][]string) {
+func (g *Gateway) pushReactionUpdateToChannel(ctx context.Context, excludeSK sessionKey, rp *resolvedPeer, actorUID string, tgMsgID int, reactions map[string][]string) {
 	var targets []string
 	if rp.ChannelType == models.ChannelTypeGroup {
 		targets = g.groupMemberUIDs(ctx, rp.TargetID, nil)
 	} else {
-		targets = []string{rp.TargetID}
+		if rp.TargetID != "" {
+			targets = append(targets, rp.TargetID)
+		}
+		if actorUID != "" && actorUID != rp.TargetID {
+			targets = append(targets, actorUID)
+		}
 	}
 	now := int(time.Now().Unix())
 	g.pushUpdatesToUsers(targets, excludeSK, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
 		return &tg.Updates{
-			Updates: []tg.UpdateClass{g.buildMTProtoReactionUpdate(sessCtx, rp, tgMsgID, reactions, viewerUID)},
+			Updates: []tg.UpdateClass{g.buildMTProtoReactionUpdate(sessCtx, rp, actorUID, tgMsgID, reactions, viewerUID)},
 			Date:    now,
 		}
 	})
@@ -1975,19 +2206,23 @@ func (g *Gateway) handleUsersSuggestBirthday(r *reqCtx) (bin.Encoder, bool, erro
 	if err := g.store.SaveAuditMessage(r.ctx, audit); err != nil {
 		return nil, true, tgerr.New(500, "SUGGEST_BIRTHDAY_FAILED")
 	}
+	unlock := g.lockUserPush(me.UID)
+	ptsMe := g.logUserPtsMessage(r.ctx, me.UID, "new_message", audit)
+	g.markOriginSession(msgID, r.session.key(), ptsMe)
+	unlock()
 	if g.hub != nil {
 		_ = g.hub.SendMessage(r.ctx, me.UID, targetUID, models.ChannelTypePerson, raw)
+	} else {
+		ptsTarget := g.logUserPtsMessage(r.ctx, targetUID, "new_message", audit)
+		g.pushUpdatesToUsers([]string{targetUID}, r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			svcMsg, svcUsers, _ := g.mapAuditMessageClass(sessCtx, audit, viewerUID)
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateNewMessage{Message: svcMsg, Pts: ptsTarget, PtsCount: 1}},
+				Users:   svcUsers,
+				Date:    int(now.Unix()),
+			}
+		})
 	}
-	ptsTarget := g.logUserPtsMessage(r.ctx, targetUID, "new_message", audit)
-	g.pushUpdatesToUsers([]string{targetUID}, r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
-		svcMsg, svcUsers, _ := g.mapAuditMessageClass(sessCtx, audit, viewerUID)
-		return &tg.Updates{
-			Updates: []tg.UpdateClass{&tg.UpdateNewMessage{Message: svcMsg, Pts: ptsTarget, PtsCount: 1}},
-			Users:   svcUsers,
-			Date:    int(now.Unix()),
-		}
-	})
-	ptsMe := g.logUserPtsMessage(r.ctx, me.UID, "new_message", audit)
 	svcMsg, svcUsers, _ := g.mapAuditMessageClass(r.ctx, audit, me.UID)
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{&tg.UpdateNewMessage{Message: svcMsg, Pts: ptsMe, PtsCount: 1}},
@@ -2232,15 +2467,20 @@ func (g *Gateway) handleMessagesComposeRichMessageWithAI(r *reqCtx) (bin.Encoder
 			}
 		}
 	}
-	src := strings.TrimSpace(strings.Join(parts, "\n"))
-	if src == "" {
-		return nil, true, tgerr.New(400, "MESSAGE_EMPTY")
-	}
 	translateTo, _ := req.GetTranslateToLang()
 	toneIn, _ := req.GetTone()
 	tonePrompt, tErr := g.resolveTonePrompt(r.ctx, toneIn)
 	if tErr != nil {
 		return nil, true, tErr
+	}
+	src := strings.TrimSpace(strings.Join(parts, "\n"))
+	if src == "" {
+		if strings.TrimSpace(tonePrompt) != "" {
+			src = strings.TrimSpace(tonePrompt)
+			tonePrompt = ""
+		} else {
+			return nil, true, tgerr.New(400, "MESSAGE_EMPTY")
+		}
 	}
 	result, cErr := g.runMTProtoAICompose(r.ctx, me, src, req.Proofread, req.Emojify, translateTo, tonePrompt)
 	if cErr != nil {
@@ -2331,13 +2571,17 @@ func (g *Gateway) handleAicomposeUpdateTone(r *reqCtx) (bin.Encoder, bool, error
 	if eid, ok := req.GetEmojiID(); ok {
 		emojiID = eid
 	}
+	displayAuthor := existing.DisplayAuthor
+	if da, ok := req.GetDisplayAuthor(); ok {
+		displayAuthor = da
+	}
 	updated, err := g.store.UpdateAIComposeTone(r.ctx, &models.AIComposeTone{
 		ID:            existing.ID,
 		OwnerUID:      me.UID,
 		Title:         title,
 		Prompt:        prompt,
 		EmojiID:       emojiID,
-		DisplayAuthor: req.DisplayAuthor,
+		DisplayAuthor: displayAuthor,
 	})
 	if err != nil {
 		return nil, true, tgerr.New(500, "TONE_UPDATE_FAILED")
@@ -2410,18 +2654,40 @@ func (g *Gateway) handleAicomposeGetTones(r *reqCtx) (bin.Encoder, bool, error) 
 		return &tg.AicomposeTones{Hash: 0, Tones: []tg.AiComposeToneClass{}, Users: []tg.UserClass{}}, true, nil
 	}
 	customs, _ := g.store.ListAIComposeTones(r.ctx, me.UID)
-	tones := make([]tg.AiComposeToneClass, 0, len(customs)+4)
+	saved, _ := g.store.ListSavedAIComposeTones(r.ctx, me.UID)
+	seenID := make(map[int64]bool, len(customs)+len(saved))
+	merged := make([]models.AIComposeTone, 0, len(customs)+len(saved))
+	for _, t := range customs {
+		seenID[t.ID] = true
+		merged = append(merged, t)
+	}
+	for _, t := range saved {
+		if !seenID[t.ID] {
+			seenID[t.ID] = true
+			merged = append(merged, t)
+		}
+	}
+	tones := make([]tg.AiComposeToneClass, 0, len(merged)+4)
 	tones = append(tones,
 		&tg.AiComposeToneDefault{Tone: "formal", Title: "正式专业"},
 		&tg.AiComposeToneDefault{Tone: "casual", Title: "轻松自然"},
 		&tg.AiComposeToneDefault{Tone: "concise", Title: "精简干练"},
 		&tg.AiComposeToneDefault{Tone: "friendly", Title: "热情友好"},
 	)
+	userMap := map[int64]*tg.User{}
+	meTG := g.mapUser(r.ctx, me, me.UID, true)
+	userMap[meTG.ID] = meTG
 	h := fnv.New64a()
-	for i := range customs {
-		t := customs[i]
+	for i := range merged {
+		t := merged[i]
 		tones = append(tones, g.mapTGAIComposeTone(r.ctx, &t, me.UID))
-		_, _ = fmt.Fprintf(h, "%d:%s:%s;", t.ID, t.Title, t.Prompt)
+		_, _ = fmt.Fprintf(h, "%d:%s:%s:%v;", t.ID, t.Title, t.Prompt, t.DisplayAuthor)
+		if t.DisplayAuthor && t.OwnerUID != "" && t.OwnerUID != me.UID {
+			if u, uErr := g.store.GetUserByUID(r.ctx, t.OwnerUID); uErr == nil && u != nil {
+				tu := g.mapUser(r.ctx, u, me.UID, false)
+				userMap[tu.ID] = tu
+			}
+		}
 	}
 	hash := int64(h.Sum64() & 0x7fffffffffffffff)
 	if hash == 0 {
@@ -2433,7 +2699,7 @@ func (g *Gateway) handleAicomposeGetTones(r *reqCtx) (bin.Encoder, bool, error) 
 	return &tg.AicomposeTones{
 		Hash:  hash,
 		Tones: tones,
-		Users: []tg.UserClass{g.mapUser(r.ctx, me, me.UID, true)},
+		Users: mapValuesUsers(userMap),
 	}, true, nil
 }
 
@@ -2489,12 +2755,82 @@ func (g *Gateway) handleAicomposeSaveTone(r *reqCtx) (bin.Encoder, bool, error) 
 	if err != nil || rec == nil {
 		return nil, true, tgerr.New(400, "TONE_INVALID")
 	}
-	delta := 1
-	if req.Unsave {
-		delta = -1
+	if _, sErr := g.store.SaveAIComposeToneForUser(r.ctx, me.UID, rec.ID, !req.Unsave); sErr != nil {
+		return nil, true, tgerr.New(500, "TONE_SAVE_FAILED")
 	}
-	_ = g.store.IncrementAIComposeToneInstalls(r.ctx, rec.ID, delta)
 	return &tg.BoolTrue{}, true, nil
+}
+
+func encodeStoredAIChatStyleTone(toneIn tg.InputAiComposeToneClass) map[string]any {
+	if toneIn == nil {
+		return nil
+	}
+	switch t := toneIn.(type) {
+	case *tg.InputAiComposeToneDefault:
+		return map[string]any{"type": "default", "tone": strings.TrimSpace(t.Tone)}
+	case *tg.InputAiComposeToneID:
+		return map[string]any{"type": "id", "id": t.ID, "access_hash": t.AccessHash}
+	case *tg.InputAiComposeToneSlug:
+		return map[string]any{"type": "slug", "slug": strings.TrimSpace(t.Slug)}
+	case *tg.InputAiComposeToneSingleUse:
+		return map[string]any{"type": "single_use", "prompt": strings.TrimSpace(t.CustomPrompt)}
+	default:
+		return nil
+	}
+}
+
+func (g *Gateway) decodeStoredAIChatStyle(raw string) (*tg.InputAiComposeStyle, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil || len(m) == 0 {
+		return nil, false
+	}
+	st := &tg.InputAiComposeStyle{}
+	if b, ok := m["emojify"].(bool); ok && b {
+		st.Emojify = true
+	}
+	if b, ok := m["proofread"].(bool); ok && b {
+		st.Proofread = true
+	}
+	if tl, ok := m["to_lang"].(string); ok && strings.TrimSpace(tl) != "" {
+		st.SetToLang(strings.TrimSpace(tl))
+	}
+	switch tv := m["tone"].(type) {
+	case string:
+		if s := strings.TrimSpace(tv); s != "" {
+			st.SetTone(&tg.InputAiComposeToneDefault{Tone: s})
+		}
+	case map[string]any:
+		kind, _ := tv["type"].(string)
+		switch kind {
+		case "default":
+			if s, _ := tv["tone"].(string); strings.TrimSpace(s) != "" {
+				st.SetTone(&tg.InputAiComposeToneDefault{Tone: strings.TrimSpace(s)})
+			}
+		case "id":
+			if id := int64(asFloat(tv["id"])); id > 0 {
+				ah := int64(asFloat(tv["access_hash"]))
+				if ah == 0 && g != nil && g.idMap != nil {
+					ah = g.idMap.AccessHash("aitone", id)
+				}
+				st.SetTone(&tg.InputAiComposeToneID{ID: id, AccessHash: ah})
+			}
+		case "slug":
+			if sl, _ := tv["slug"].(string); strings.TrimSpace(sl) != "" {
+				st.SetTone(&tg.InputAiComposeToneSlug{Slug: strings.TrimSpace(sl)})
+			}
+		case "single_use":
+			if pr, _ := tv["prompt"].(string); strings.TrimSpace(pr) != "" {
+				st.SetTone(&tg.InputAiComposeToneSingleUse{CustomPrompt: strings.TrimSpace(pr)})
+			}
+		}
+	}
+	if !st.Emojify && !st.Proofread && st.ToLang == "" && st.Tone == nil {
+		return nil, false
+	}
+	return st, true
 }
 
 func (g *Gateway) handleAicomposeSetChatStyle(r *reqCtx) (bin.Encoder, bool, error) {
@@ -2537,12 +2873,18 @@ func (g *Gateway) handleAicomposeSetChatStyle(r *reqCtx) (bin.Encoder, bool, err
 		return &tg.BoolTrue{}, true, nil
 	}
 	toLang, _ := style.GetToLang()
-	raw, mErr := json.Marshal(map[string]any{
+	stylePayload := map[string]any{
 		"emojify":   style.Emojify,
 		"proofread": style.Proofread,
 		"to_lang":   toLang,
-	})
-	if mErr != nil || len(raw) > 1024 {
+	}
+	if toneIn, ok := style.GetTone(); ok && toneIn != nil {
+		if encTone := encodeStoredAIChatStyleTone(toneIn); encTone != nil {
+			stylePayload["tone"] = encTone
+		}
+	}
+	raw, mErr := json.Marshal(stylePayload)
+	if mErr != nil || len(raw) > 2048 {
 		return nil, true, tgerr.New(400, "STYLE_INVALID")
 	}
 	if sErr := g.store.SetAIChatStyle(r.ctx, me.UID, peerKey, string(raw)); sErr != nil {
@@ -2572,9 +2914,13 @@ func (g *Gateway) isTakeoutAllowed(ctx context.Context, me *models.User) bool {
 	return eff.AllowMediaDownload && !eff.GlobalProtectContent
 }
 
-func (g *Gateway) validateTakeoutSession(ctx context.Context, me *models.User, takeoutID int64) error {
+func takeoutKVKey(id int64) string {
+	return fmt.Sprintf("takeout_session:%d", id)
+}
+
+func (g *Gateway) getTakeoutSession(ctx context.Context, me *models.User, takeoutID int64) (*takeoutSessionEntry, error) {
 	if takeoutID == 0 || me == nil {
-		return tgerr.New(400, "TAKEOUT_INVALID")
+		return nil, tgerr.New(400, "TAKEOUT_INVALID")
 	}
 	now := time.Now()
 	g.takeoutMu.Lock()
@@ -2583,17 +2929,113 @@ func (g *Gateway) validateTakeoutSession(ctx context.Context, me *models.User, t
 		delete(g.takeoutSessions, takeoutID)
 		ok = false
 	}
-	if !ok || entry.UID != me.UID {
-		g.takeoutMu.Unlock()
-		return tgerr.New(400, "TAKEOUT_INVALID")
-	}
 	g.takeoutMu.Unlock()
+
+	if !ok && g.store != nil {
+		if raw, err := g.store.GetSystemKV(ctx, takeoutKVKey(takeoutID)); err == nil && strings.TrimSpace(raw) != "" {
+			var persisted takeoutSessionEntry
+			if json.Unmarshal([]byte(raw), &persisted) == nil && persisted.UID != "" && !now.After(persisted.ExpiresAt) {
+				entry = persisted
+				ok = true
+				g.takeoutMu.Lock()
+				if g.takeoutSessions == nil {
+					g.takeoutSessions = make(map[int64]takeoutSessionEntry)
+				}
+				g.takeoutSessions[takeoutID] = entry
+				g.takeoutMu.Unlock()
+			}
+		}
+	}
+	if !ok || entry.UID != me.UID {
+		return nil, tgerr.New(400, "TAKEOUT_INVALID")
+	}
 	// Live policy revocation: halt in-flight exports immediately and evict the revoked session.
 	if !g.isTakeoutAllowed(ctx, me) {
 		g.takeoutMu.Lock()
 		delete(g.takeoutSessions, takeoutID)
 		g.takeoutMu.Unlock()
-		return tgerr.New(403, "TAKEOUT_DISABLED_BY_ADMIN")
+		if g.store != nil {
+			_ = g.store.SetSystemKV(ctx, takeoutKVKey(takeoutID), "")
+		}
+		return nil, tgerr.New(403, "TAKEOUT_DISABLED_BY_ADMIN")
+	}
+	cp := entry
+	return &cp, nil
+}
+
+func (g *Gateway) validateTakeoutSession(ctx context.Context, me *models.User, takeoutID int64) error {
+	_, err := g.getTakeoutSession(ctx, me, takeoutID)
+	return err
+}
+
+func (e *takeoutSessionEntry) hasAnyScopeFlag() bool {
+	if e == nil {
+		return false
+	}
+	return e.Contacts || e.MessageUsers || e.MessageChats || e.MessageMegagroups || e.MessageChannels || e.Files
+}
+
+func (g *Gateway) checkTakeoutHistoryAllowed(ctx context.Context, me *models.User, takeoutID int64, rp *resolvedPeer) error {
+	if takeoutID == 0 || rp == nil {
+		return nil
+	}
+	entry, err := g.getTakeoutSession(ctx, me, takeoutID)
+	if err != nil {
+		return err
+	}
+	if rp.ChannelType == models.ChannelTypeGroup {
+		grp, gErr := g.store.GetGroup(ctx, rp.TargetID)
+		if gErr != nil || grp == nil {
+			return tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if grp.ProtectContent || g.isGlobalProtectContentActiveForViewer(ctx, me.UID) {
+			return tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+		}
+		if entry.hasAnyScopeFlag() {
+			if grp.Kind == models.GroupKindChannel {
+				if !entry.MessageChannels {
+					return tgerr.New(403, "TAKEOUT_INVALID")
+				}
+			} else {
+				if !entry.MessageMegagroups && !entry.MessageChats {
+					return tgerr.New(403, "TAKEOUT_INVALID")
+				}
+			}
+		}
+	} else {
+		if g.isGlobalProtectContentActiveForViewer(ctx, me.UID) {
+			return tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+		}
+		if rp.TargetID != me.UID {
+			myPref := g.loadChannelPref(ctx, me.UID, rp.TargetID, models.ChannelTypePerson)
+			peerPref := g.loadChannelPref(ctx, rp.TargetID, me.UID, models.ChannelTypePerson)
+			if myPref.ProtectContent || peerPref.ProtectContent {
+				return tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+			}
+		}
+		if entry.hasAnyScopeFlag() && !entry.MessageUsers {
+			return tgerr.New(403, "TAKEOUT_INVALID")
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) checkTakeoutFileAllowed(ctx context.Context, me *models.User, takeoutID int64, fileSize int64) error {
+	if takeoutID == 0 {
+		return nil
+	}
+	entry, err := g.getTakeoutSession(ctx, me, takeoutID)
+	if err != nil {
+		return err
+	}
+	if g.isGlobalProtectContentActiveForViewer(ctx, me.UID) {
+		return tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+	}
+	if entry.hasAnyScopeFlag() && !entry.Files {
+		return tgerr.New(403, "TAKEOUT_INVALID")
+	}
+	if entry.FileMaxSize > 0 && fileSize > entry.FileMaxSize {
+		return tgerr.New(400, "FILE_TOO_BIG")
 	}
 	return nil
 }
@@ -2610,7 +3052,9 @@ func (g *Gateway) handleAccountInitTakeoutSession(r *reqCtx) (bin.Encoder, bool,
 	if !g.isTakeoutAllowed(r.ctx, me) {
 		return nil, true, tgerr.New(403, "TAKEOUT_DISABLED_BY_ADMIN")
 	}
+	fileMaxSize, _ := req.GetFileMaxSize()
 	now := time.Now()
+	var evictedIDs []int64
 	g.takeoutMu.Lock()
 	if g.takeoutSessions == nil {
 		g.takeoutSessions = make(map[int64]takeoutSessionEntry)
@@ -2618,6 +3062,7 @@ func (g *Gateway) handleAccountInitTakeoutSession(r *reqCtx) (bin.Encoder, bool,
 	for id, e := range g.takeoutSessions {
 		if now.After(e.ExpiresAt) {
 			delete(g.takeoutSessions, id)
+			evictedIDs = append(evictedIDs, id)
 		}
 	}
 	for {
@@ -2637,6 +3082,7 @@ func (g *Gateway) handleAccountInitTakeoutSession(r *reqCtx) (bin.Encoder, bool,
 			break
 		}
 		delete(g.takeoutSessions, oldestUserID)
+		evictedIDs = append(evictedIDs, oldestUserID)
 	}
 	for len(g.takeoutSessions) >= maxTakeoutSessionsGlobal {
 		var oldestID int64
@@ -2653,6 +3099,7 @@ func (g *Gateway) handleAccountInitTakeoutSession(r *reqCtx) (bin.Encoder, bool,
 			break
 		}
 		delete(g.takeoutSessions, oldestID)
+		evictedIDs = append(evictedIDs, oldestID)
 	}
 	var takeoutID int64
 	for {
@@ -2666,12 +3113,28 @@ func (g *Gateway) handleAccountInitTakeoutSession(r *reqCtx) (bin.Encoder, bool,
 			break
 		}
 	}
-	g.takeoutSessions[takeoutID] = takeoutSessionEntry{
-		UID:       me.UID,
-		CreatedAt: now,
-		ExpiresAt: now.Add(takeoutSessionTTL),
+	entry := takeoutSessionEntry{
+		UID:               me.UID,
+		Contacts:          req.Contacts,
+		MessageUsers:      req.MessageUsers,
+		MessageChats:      req.MessageChats,
+		MessageMegagroups: req.MessageMegagroups,
+		MessageChannels:   req.MessageChannels,
+		Files:             req.Files,
+		FileMaxSize:       fileMaxSize,
+		CreatedAt:         now,
+		ExpiresAt:         now.Add(takeoutSessionTTL),
 	}
+	g.takeoutSessions[takeoutID] = entry
 	g.takeoutMu.Unlock()
+	if g.store != nil {
+		for _, eid := range evictedIDs {
+			_ = g.store.SetSystemKV(r.ctx, takeoutKVKey(eid), "")
+		}
+		if raw, mErr := json.Marshal(entry); mErr == nil {
+			_ = g.store.SetSystemKV(r.ctx, takeoutKVKey(takeoutID), string(raw))
+		}
+	}
 	return &tg.AccountTakeout{ID: takeoutID}, true, nil
 }
 
@@ -2684,21 +3147,64 @@ func (g *Gateway) handleAccountFinishTakeoutSession(r *reqCtx) (bin.Encoder, boo
 	if err := req.Decode(r.buf); err != nil {
 		return nil, true, err
 	}
+	var clearedIDs []int64
 	g.takeoutMu.Lock()
 	if r.takeoutID != 0 {
 		if e, ok := g.takeoutSessions[r.takeoutID]; ok && e.UID == me.UID {
 			delete(g.takeoutSessions, r.takeoutID)
 		}
+		clearedIDs = append(clearedIDs, r.takeoutID)
 	} else {
 		for id, e := range g.takeoutSessions {
 			if e.UID == me.UID {
 				delete(g.takeoutSessions, id)
+				clearedIDs = append(clearedIDs, id)
 			}
 		}
 	}
 	g.takeoutMu.Unlock()
+	if g.store != nil {
+		for _, id := range clearedIDs {
+			_ = g.store.SetSystemKV(r.ctx, takeoutKVKey(id), "")
+		}
+	}
 	if !g.isTakeoutAllowed(r.ctx, me) {
 		return nil, true, tgerr.New(403, "TAKEOUT_DISABLED_BY_ADMIN")
 	}
 	return &tg.BoolTrue{}, true, nil
+}
+
+func (g *Gateway) handleMessagesGetSplitRanges(r *reqCtx) (bin.Encoder, bool, error) {
+	if _, err := g.requireAuth(r); err != nil {
+		return nil, true, err
+	}
+	var req tg.MessagesGetSplitRangesRequest
+	_ = req.Decode(r.buf)
+	// Per official Telegram spec, regular accounts return an empty range list so clients export [1..INT_MAX] in one pass.
+	return &tg.MessageRangeVector{Elems: []tg.MessageRange{}}, true, nil
+}
+
+func (g *Gateway) handleChannelsGetLeftChannels(r *reqCtx) (bin.Encoder, bool, error) {
+	me, err := g.requireAuth(r)
+	if err != nil {
+		return nil, true, err
+	}
+	var req tg.ChannelsGetLeftChannelsRequest
+	if err := req.Decode(r.buf); err != nil {
+		return nil, true, err
+	}
+	if g.store == nil {
+		return &tg.MessagesChats{Chats: []tg.ChatClass{}}, true, nil
+	}
+	groups, err := g.store.ListLeftGroupsForUser(r.ctx, me.UID, req.Offset, 100)
+	if err != nil {
+		return &tg.MessagesChats{Chats: []tg.ChatClass{}}, true, nil
+	}
+	chats := make([]tg.ChatClass, 0, len(groups))
+	for i := range groups {
+		ch := g.mapChannel(r.ctx, &groups[i], me.UID)
+		ch.Left = true
+		chats = append(chats, ch)
+	}
+	return &tg.MessagesChats{Chats: chats}, true, nil
 }

@@ -561,14 +561,26 @@ func TestRound14MediaPrivacyAndHistoryAudit(t *testing.T) {
 			}
 		}
 
-		// Owner Alice leaves -> ownership transfers to Bob!
+		// Owner Alice leaves -> Round 30 (SRV-P1-6) 7-day grace period preserves OwnerUID & sets PendingCreatorUID=u_r6_bob!
 		leaveRec := doReq(t, h, http.MethodDelete, "/api/v1/groups/"+gid+"/members/u_r6_alice", aliceTok, nil)
 		if leaveRec.Code != http.StatusOK {
 			t.Fatalf("owner leave failed: %d %s", leaveRec.Code, leaveRec.Body.String())
 		}
 		grpAfter, err := st.GetGroup(ctx, gid)
-		if err != nil || grpAfter == nil || grpAfter.OwnerUID != "u_r6_bob" {
-			t.Fatalf("expected REST owner leave to transfer ownership to u_r6_bob, got err=%v grp=%+v", err, grpAfter)
+		if err != nil || grpAfter == nil || grpAfter.OwnerUID != "u_r6_alice" || grpAfter.PendingCreatorUID != "u_r6_bob" || grpAfter.PendingCreatorAt == nil || grpAfter.IsActiveOwner("u_r6_alice") {
+			t.Fatalf("expected REST owner leave to enter 7-day grace with PendingCreatorUID=u_r6_bob, got err=%v grp=%+v", err, grpAfter)
+		}
+		// Day-7 settlement transfers ownership cleanly to Bob (no self-transfer).
+		pastAt := time.Now().UTC().Add(-8 * 24 * time.Hour)
+		if err := st.SetGroupPendingCreator(ctx, gid, "u_r6_bob", &pastAt); err != nil {
+			t.Fatalf("SetGroupPendingCreator: %v", err)
+		}
+		if settled := srv.SettlePendingGroupCreators(ctx, time.Now().UTC()); settled != 1 {
+			t.Fatalf("expected 1 settled group after 7-day grace, got %d", settled)
+		}
+		grpSettled, err := st.GetGroup(ctx, gid)
+		if err != nil || grpSettled == nil || grpSettled.OwnerUID != "u_r6_bob" || grpSettled.PendingCreatorUID != "" {
+			t.Fatalf("expected day-7 settlement to transfer ownership to u_r6_bob, got err=%v grp=%+v", err, grpSettled)
 		}
 
 		// Sole remaining owner Bob leaves -> group auto-dissolved!

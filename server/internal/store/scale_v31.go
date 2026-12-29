@@ -134,6 +134,11 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 			if !d.UpdatedAt.IsZero() && d.UpdatedAt.After(lastAt) && d.Text != "" {
 				lastAt = d.UpdatedAt
 			}
+			var draftAt *time.Time
+			if d.Text != "" && !d.UpdatedAt.IsZero() {
+				dt := d.UpdatedAt
+				draftAt = &dt
+			}
 			ds := models.DialogSummary{
 				ChannelID:      gid,
 				ChannelType:    models.ChannelTypeGroup,
@@ -148,6 +153,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 				ProtectContent: pref.ProtectContent || g.ProtectContent,
 				DraftText:      d.Text,
 				DraftReplyTo:   d.ReplyToMsgID,
+				DraftUpdatedAt: draftAt,
 			}
 			m.enrichMemoryDialogReadStateLocked(&ds, gid, userUID, visBucket)
 			active = append(active, ds)
@@ -192,6 +198,11 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 				Note:       m.contactNotes[userUID][peerUID],
 				LastSeenAt: u.LastSeenAt,
 			}
+			var draftAt *time.Time
+			if d.Text != "" && !d.UpdatedAt.IsZero() {
+				dt := d.UpdatedAt
+				draftAt = &dt
+			}
 			ds := models.DialogSummary{
 				ChannelID:      peerUID,
 				ChannelType:    models.ChannelTypePerson,
@@ -206,6 +217,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 				ProtectContent: pref.ProtectContent,
 				DraftText:      d.Text,
 				DraftReplyTo:   d.ReplyToMsgID,
+				DraftUpdatedAt: draftAt,
 			}
 			m.enrichMemoryDialogReadStateLocked(&ds, auditKey, userUID, visBucket)
 			active = append(active, ds)
@@ -271,6 +283,11 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 			Note:       m.contactNotes[userUID][peerUID],
 			LastSeenAt: u.LastSeenAt,
 		}
+		var draftAt *time.Time
+		if d.Text != "" && !d.UpdatedAt.IsZero() {
+			dt := d.UpdatedAt
+			draftAt = &dt
+		}
 		ds := models.DialogSummary{
 			ChannelID:      peerUID,
 			ChannelType:    models.ChannelTypePerson,
@@ -285,6 +302,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 			ProtectContent: pref.ProtectContent,
 			DraftText:      d.Text,
 			DraftReplyTo:   d.ReplyToMsgID,
+			DraftUpdatedAt: draftAt,
 		}
 		m.enrichMemoryDialogReadStateLocked(&ds, auditKey, userUID, visBucket)
 		active = append(active, ds)
@@ -630,7 +648,7 @@ func (m *MemoryStore) GetGroupMemberInfo(_ context.Context, groupID, uid string)
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if _, member := m.groupMemberSet[groupID][uid]; !member && g.OwnerUID != uid {
+	if _, member := m.groupMemberSet[groupID][uid]; !member {
 		return nil, ErrNotFound
 	}
 	role := "member"
@@ -1147,6 +1165,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 				COALESCE(p.protect_content, FALSE) AS pref_protect,
 				COALESCE(d.text, '') AS draft_text,
 				COALESCE(d.reply_to_msg_id, '') AS draft_reply_to,
+				CASE WHEN COALESCE(d.text, '') <> '' THEN d.updated_at ELSE NULL END AS draft_updated_at,
 				lm.message_id AS lm_id,
 				lm.tg_msg_id AS lm_tg_id,
 				lm.from_uid AS lm_from,
@@ -1194,7 +1213,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 		SELECT
 			e.channel_id, e.audit_channel_id, e.channel_type, e.is_pinned, e.is_archived, e.is_muted, e.mute_until, e.marked_unread,
 			(e.pref_protect OR e.group_protect) AS protect_content,
-			e.draft_text, e.draft_reply_to, e.sort_ts,
+			e.draft_text, e.draft_reply_to, e.draft_updated_at, e.sort_ts,
 			e.lm_id, e.lm_tg_id, e.lm_from, e.lm_type, e.lm_payload, e.lm_edited, e.lm_recalled, e.lm_created,
 			-- v3.2.0 read watermarks & bounded unread count (evaluated ONLY on paged rows!)
 			COALESCE(peer_rs.last_read_msg_id, ''), COALESCE(peer_mi.tg_msg_id, 0), peer_rs.last_read_msg_ts,
@@ -1272,7 +1291,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 		)
 		if err := rows.Scan(
 			&d.ChannelID, &auditChannelID, &d.ChannelType, &d.IsPinned, &d.IsArchived, &d.IsMuted, &d.MuteUntil, &d.MarkedUnread,
-			&d.ProtectContent, &d.DraftText, &d.DraftReplyTo, &d.LastMessageAt,
+			&d.ProtectContent, &d.DraftText, &d.DraftReplyTo, &d.DraftUpdatedAt, &d.LastMessageAt,
 			&lmID, &lmTGID, &lmFrom, &lmType, &lmPayload, &lmEdited, &lmRecalled, &lmCreated,
 			&d.LastReadOutboxMsgID, &d.LastReadOutboxTGMsgID, &d.LastReadOutboxMsgAt,
 			&d.LastReadInboxMsgID, &d.LastReadInboxTGMsgID, &d.LastReadInboxMsgAt,

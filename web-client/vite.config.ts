@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.21';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.22';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.21：Round 29 全栈能力追平升级（新成员入群欢迎消息、群成员自定义标签、群主安全转让与2FA校验、超级投票12选项/真实投票时间/禁止撤票与乱序、免付费重复与静音定时消息、群管理批量清除表情回应、动态本地化日期格式、群通话实时弹幕互动、建议好友生日一键采纳、私服OpenAI兼容AI摘要与写作工具默认全局关闭可控，并移植telegram-tt 13.0.7四项核心稳定性补丁）',
+          changelog: 'v4.6.22：Round 30 全栈深度缺陷修复与官方源码追平（修复fetchConfig缺失expiresAt引发的高频刷新死循环、sendPollVote投票解析、群邀请链接预览/创建/编辑与置顶对话返回结构、两步验证设置与登录挑战闭环、副标签页SW渐进式音视频播放与文件下载、全部位置/键名参数适配、自动销毁TTL统一、AI风格取消收藏PATCH、5类WS实时同步事件及管理后台策略局部保存）',
         }, null, 2),
       });
     },

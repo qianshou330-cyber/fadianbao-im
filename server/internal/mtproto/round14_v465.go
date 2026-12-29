@@ -571,6 +571,20 @@ func (g *Gateway) mapServiceAuditMessage(ctx context.Context, audit *models.Audi
 			}
 		}
 		action = &tg.MessageActionSuggestBirthday{Birthday: bday}
+	case "topic_create":
+		title, _ := payload["title"].(string)
+		iconColor := int(asFloat(payload["icon_color"]))
+		if iconColor == 0 {
+			iconColor = 0x6FB9F0
+		}
+		act := &tg.MessageActionTopicCreate{
+			Title:     title,
+			IconColor: iconColor,
+		}
+		if eid := int64(asFloat(payload["icon_emoji_id"])); eid > 0 {
+			act.SetIconEmojiID(eid)
+		}
+		action = act
 	case "chat_edit_photo":
 		var photo tg.PhotoClass = &tg.PhotoEmpty{ID: 0}
 		avatarURLStr, _ := payload["avatar_url"].(string)

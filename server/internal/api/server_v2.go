@@ -322,7 +322,8 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			s.markTTLMediaPayloadFiles(ctx, sm.OwnerUID, payload)
 		}
 		_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "sent", "")
-		// Round 29 (GAP-05): Atomic next-occurrence renewal for repeating scheduled messages (>=86400s).
+		// Round 29 (GAP-05) / Round 30 (SRV-P1-12): Atomic next-occurrence renewal for repeating scheduled messages (>=86400s).
+		var renewedSM *models.ScheduledMessage
 		if sm.RepeatPeriodSec > 0 && models.IsAllowedRepeatPeriod(sm.RepeatPeriodSec) && s.checkFeature(ctx, senderClaims, "allow_repeat_scheduled") {
 			nextSendAt := sm.SendAt.Add(time.Duration(sm.RepeatPeriodSec) * time.Second)
 			nowUTC := time.Now().UTC()
@@ -342,6 +343,8 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			}
 			if rErr := s.store.CreateScheduledMessage(ctx, nextSM); rErr != nil {
 				log.Printf("repeat scheduled renew error id=%s: %v", sm.ID, rErr)
+			} else {
+				renewedSM = nextSM
 			}
 		}
 		if s.hub != nil {
@@ -355,6 +358,11 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			if topicID != "" {
 				evMap["topic_id"] = topicID
 			}
+			if renewedSM != nil {
+				evMap["next_scheduled_id"] = renewedSM.ID
+				evMap["next_send_at"] = renewedSM.SendAt.Unix()
+				evMap["repeat_period_sec"] = renewedSM.RepeatPeriodSec
+			}
 			evPayload, _ := json.Marshal(evMap)
 			s.hub.PushToUIDs([]string{sm.OwnerUID}, wshub.Event{
 				Type:        "scheduled.sent",
@@ -364,6 +372,24 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 				Payload:     evPayload,
 				Timestamp:   time.Now().UnixMilli(),
 			})
+			if renewedSM != nil {
+				createdPayload, _ := json.Marshal(map[string]any{
+					"scheduled_id":      renewedSM.ID,
+					"channel_id":        renewedSM.ChannelID,
+					"channel_type":      renewedSM.ChannelType,
+					"send_at":           renewedSM.SendAt.Unix(),
+					"repeat_period_sec": renewedSM.RepeatPeriodSec,
+					"silent":            renewedSM.Silent,
+				})
+				s.hub.PushToUIDs([]string{sm.OwnerUID}, wshub.Event{
+					Type:        "scheduled.created",
+					ChannelID:   renewedSM.ChannelID,
+					ChannelType: renewedSM.ChannelType,
+					FromUID:     renewedSM.OwnerUID,
+					Payload:     createdPayload,
+					Timestamp:   time.Now().UnixMilli(),
+				})
+			}
 		}
 		isSilentDelivery := sm.Silent
 		if !isSilentDelivery {
@@ -1932,6 +1958,8 @@ func (s *Server) handleVotePoll(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "该投票已截止")
 		case errors.Is(err, store.ErrPollRevoteNotAllowed):
 			writeErr(w, http.StatusBadRequest, "测验模式下提交后不可修改答案")
+		case errors.Is(err, store.ErrPollOptionInvalid):
+			writeErr(w, http.StatusBadRequest, "投票选项无效")
 		default:
 			writeErr(w, http.StatusNotFound, err.Error())
 		}
@@ -2551,6 +2579,72 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 				Timestamp:   nowMS,
 			})
 		}
+	}
+	if req.ThemeEmoticon != nil {
+		emo := strings.TrimSpace(*req.ThemeEmoticon)
+		if req.ChannelType == models.ChannelTypeGroup {
+			_ = s.store.SetGroupTheme(r.Context(), req.ChannelID, emo)
+		}
+		if s.hub != nil {
+			targets := []string{claims.UID}
+			if req.ChannelType == models.ChannelTypeGroup {
+				if members := s.groupMemberUIDs(r.Context(), req.ChannelID); len(members) > 0 {
+					targets = members
+				}
+			} else if req.ChannelID != "" && req.ChannelID != claims.UID {
+				targets = append(targets, req.ChannelID)
+			}
+			evPayload, _ := json.Marshal(map[string]any{
+				"channel_id":     req.ChannelID,
+				"channel_type":   req.ChannelType,
+				"actor_uid":      claims.UID,
+				"theme_emoticon": emo,
+			})
+			s.hub.PushToUIDs(dedupStrings(targets), wshub.Event{
+				Type:        "channel.theme_updated",
+				ChannelID:   req.ChannelID,
+				ChannelType: req.ChannelType,
+				FromUID:     claims.UID,
+				Payload:     evPayload,
+				Timestamp:   time.Now().UnixMilli(),
+			})
+		}
+	}
+	if s.hub != nil && (req.IsPinned != nil || req.IsArchived != nil || req.IsMuted != nil || req.MuteUntil != nil || req.MarkedUnread != nil) {
+		prefMap := map[string]any{
+			"channel_id":    req.ChannelID,
+			"channel_type":  req.ChannelType,
+			"is_pinned":     pref.IsPinned,
+			"is_archived":   pref.IsArchived,
+			"is_muted":      pref.IsMuted,
+			"marked_unread": pref.MarkedUnread,
+			"origin":        "rest",
+		}
+		if req.IsPinned != nil {
+			prefMap["pin_changed"] = true
+		}
+		if req.IsArchived != nil {
+			prefMap["archive_changed"] = true
+		}
+		if req.IsMuted != nil || req.MuteUntil != nil {
+			prefMap["mute_changed"] = true
+		}
+		if req.MarkedUnread != nil {
+			prefMap["unread_changed"] = true
+		}
+		if pref.MuteUntil != nil {
+			prefMap["mute_until"] = pref.MuteUntil.Unix()
+		}
+		prefRaw, _ := json.Marshal(prefMap)
+		s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+			Type:        "channel.pref_updated",
+			ChannelID:   req.ChannelID,
+			ChannelType: req.ChannelType,
+			FromUID:     claims.UID,
+			TargetUID:   claims.UID,
+			Payload:     prefRaw,
+			Timestamp:   time.Now().UnixMilli(),
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"pref": pref})
 }

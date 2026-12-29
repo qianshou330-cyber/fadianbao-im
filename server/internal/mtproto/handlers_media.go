@@ -112,7 +112,7 @@ func (g *Gateway) handleMediaRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		return g.serveUploadGetFileForViewer(r.ctx, me.UID, &req)
+		return g.serveUploadGetFileForViewerWithTakeout(r.ctx, me, r.takeoutID, &req)
 	}
 	return nil, false, nil
 }
@@ -2979,8 +2979,12 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		// so retried messages.uploadMedia calls on the same mtproto_file_id succeed cleanly.
 		g.shortenDirectUploadMediaTTL(me.UID, inputFileIDOf(media.File), ossBackedUploadIdempotencyTTL)
 		pid := g.idMap.FileIDNotEqual(mf.FileID, inputFileIDOf(media.File))
+		builtPhoto := g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID)
+		if isTTL && builtPhoto != nil {
+			builtPhoto.FileReference = []byte("fdb-ttl")
+		}
 		mPhoto := &tg.MessageMediaPhoto{
-			Photo: g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID),
+			Photo: builtPhoto,
 		}
 		if isTTL {
 			mPhoto.SetTTLSeconds(ttl)
@@ -3139,7 +3143,7 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 						continue
 					}
 				}
-				if aa, ok := a.(*tg.DocumentAttributeAudio); ok && aa.Voice && aa.Duration <= 0 && mf.DurationMS > 0 {
+				if aa, ok := a.(*tg.DocumentAttributeAudio); ok && aa.Duration <= 0 && mf.DurationMS > 0 {
 					cp := *aa
 					cp.Duration = (mf.DurationMS + 500) / 1000
 					if cp.Duration <= 0 {
@@ -3174,10 +3178,14 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 				attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
 			}
 		}
+		fileRef := g.buildCDNFileReference(mf.FileID, "raw")
+		if isTTL {
+			fileRef = []byte("fdb-ttl")
+		}
 		doc := &tg.Document{
 			ID:            did,
 			AccessHash:    g.idMap.AccessHash("doc", did),
-			FileReference: g.buildCDNFileReference(mf.FileID, "raw"),
+			FileReference: fileRef,
 			Date:          int(mf.CreatedAt.Unix()),
 			MimeType:      mf.MimeType,
 			Size:          mf.SizeBytes,
@@ -3361,10 +3369,22 @@ func isPublicMTProtoMediaKind(kind string) bool {
 }
 
 func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileRequest) (*tg.UploadFile, bool, error) {
-	return g.serveUploadGetFileForViewer(ctx, "", req)
+	return g.serveUploadGetFileForViewerWithTakeout(ctx, nil, 0, req)
 }
 
 func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID string, req *tg.UploadGetFileRequest) (*tg.UploadFile, bool, error) {
+	var viewer *models.User
+	if viewerUID != "" && g.store != nil {
+		viewer, _ = g.store.GetUserByUID(ctx, viewerUID)
+	}
+	return g.serveUploadGetFileForViewerWithTakeout(ctx, viewer, 0, req)
+}
+
+func (g *Gateway) serveUploadGetFileForViewerWithTakeout(ctx context.Context, viewer *models.User, takeoutID int64, req *tg.UploadGetFileRequest) (*tg.UploadFile, bool, error) {
+	viewerUID := ""
+	if viewer != nil {
+		viewerUID = viewer.UID
+	}
 	// 0. Zero-disk RAM brand avatars for 777000 / @gif / MiniApp bots
 	if brandBytes, ok := g.lookupBrandAvatarBytes(ctx, req.Location); ok && len(brandBytes) > 0 {
 		return &tg.UploadFile{
@@ -3515,6 +3535,11 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 	mf, err := g.getMediaFileCached(ctx, goFileID)
 	if err != nil || mf == nil {
 		return nil, true, tgerr.New(404, "FILE_ID_INVALID")
+	}
+	if takeoutID != 0 {
+		if tErr := g.checkTakeoutFileAllowed(ctx, viewer, takeoutID, mf.SizeBytes); tErr != nil {
+			return nil, true, tErr
+		}
 	}
 	if requireMediaAuthCheck && !isPublicMTProtoMediaKind(mf.Kind) {
 		allowed := false

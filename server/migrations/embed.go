@@ -86,3 +86,6 @@ var V4618Round27ParitySQL string
 //go:embed 028_round29_blog_parity_and_ai.sql
 var V4621Round29BlogParityAndAISQL string
 
+//go:embed 029_round30_parity_fixes.sql
+var V4622Round30ParityFixesSQL string
+

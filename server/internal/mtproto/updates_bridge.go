@@ -38,7 +38,7 @@ func (g *Gateway) handleUpdatesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, err
 		_ = req.Decode(r.buf)
 		return &tg.UpdatesState{
 			Pts:         g.currentUserPts(me.UID),
-			Qts:         int(g.qtsCounter.Load()),
+			Qts:         g.currentUserQts(me.UID),
 			Date:        int(time.Now().Unix()),
 			Seq:         0,
 			UnreadCount: 0,
@@ -529,10 +529,15 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 
 	case "session.authorization_confirmed":
 		var p struct {
-			SessionID string `json:"session_id"`
-			Hash      int64  `json:"hash"`
+			SessionID       string `json:"session_id"`
+			Hash            int64  `json:"hash"`
+			Origin          string `json:"origin"`
+			OriginSessionID string `json:"origin_session_id"`
 		}
 		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" {
+			return
+		}
 		if p.Hash == 0 && p.SessionID != "" {
 			p.Hash = g.sessionHash(p.SessionID)
 		}
@@ -1421,6 +1426,12 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		if err := json.Unmarshal(evt.Payload, &p); err != nil || p.UID == "" {
 			return
 		}
+		g.statusPushMu.Lock()
+		if prev, ok := g.statusLastPush[p.UID]; ok && prev.offline == !p.Online && time.Since(prev.sentAt) < 2*time.Second {
+			g.statusPushMu.Unlock()
+			return
+		}
+		g.statusPushMu.Unlock()
 		tgID := g.idMap.UserID(ctx, g.store, p.UID)
 		var st tg.UserStatusClass
 		if p.Online {
@@ -1586,11 +1597,47 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		})
 		return
 
-	case "scheduled.sent":
+	case "scheduled.created":
 		var p struct {
 			ScheduledID string `json:"scheduled_id"`
 			ChannelID   string `json:"channel_id"`
 			ChannelType uint8  `json:"channel_type"`
+			Origin      string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" || p.ScheduledID == "" || evt.FromUID == "" {
+			return
+		}
+		me, mErr := g.store.GetUserByUID(ctx, evt.FromUID)
+		if mErr != nil || me == nil {
+			return
+		}
+		sm, sErr := g.store.GetScheduledMessage(ctx, p.ScheduledID)
+		if sErr != nil || sm == nil {
+			return
+		}
+		rp := g.resolvedPeerFromScheduled(ctx, me.UID, sm.ChannelID, sm.ChannelType)
+		if rp == nil {
+			return
+		}
+		tgMsg, us, cs := g.mapScheduledMessage(ctx, sm, me, rp)
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers([]string{evt.FromUID}, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateNewScheduledMessage{Message: tgMsg}},
+				Users:   us,
+				Chats:   cs,
+				Date:    now,
+			}
+		})
+		return
+
+	case "scheduled.sent":
+		var p struct {
+			ScheduledID     string `json:"scheduled_id"`
+			NextScheduledID string `json:"next_scheduled_id"`
+			ChannelID       string `json:"channel_id"`
+			ChannelType     uint8  `json:"channel_type"`
 		}
 		_ = json.Unmarshal(evt.Payload, &p)
 		if p.ScheduledID == "" || evt.FromUID == "" {
@@ -1601,7 +1648,19 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		if schedMsgID <= 0 {
 			schedMsgID = g.idMap.LookupMsgID("sch:" + p.ScheduledID)
 		}
-		if schedMsgID <= 0 {
+		var nextMsg tg.MessageClass
+		var nextUsers []tg.UserClass
+		var nextChats []tg.ChatClass
+		if p.NextScheduledID != "" {
+			if me, mErr := g.store.GetUserByUID(ctx, evt.FromUID); mErr == nil && me != nil {
+				if nextSM, sErr := g.store.GetScheduledMessage(ctx, p.NextScheduledID); sErr == nil && nextSM != nil {
+					if rp := g.resolvedPeerFromScheduled(ctx, me.UID, nextSM.ChannelID, nextSM.ChannelType); rp != nil {
+						nextMsg, nextUsers, nextChats = g.mapScheduledMessage(ctx, nextSM, me, rp)
+					}
+				}
+			}
+		}
+		if schedMsgID <= 0 && nextMsg == nil {
 			return
 		}
 		now := int(time.Now().Unix())
@@ -1612,17 +1671,263 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			} else {
 				peer = &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, p.ChannelID)}
 			}
+			var upds []tg.UpdateClass
+			if schedMsgID > 0 {
+				upds = append(upds, &tg.UpdateDeleteScheduledMessages{
+					Peer:     peer,
+					Messages: []int{schedMsgID},
+				})
+			}
+			if nextMsg != nil {
+				upds = append(upds, &tg.UpdateNewScheduledMessage{Message: nextMsg})
+			}
+			return &tg.Updates{
+				Updates: upds,
+				Users:   nextUsers,
+				Chats:   nextChats,
+				Date:    now,
+				Seq:     0,
+			}
+		})
+		return
+
+	case "channel.pref_updated":
+		var p struct {
+			ChannelID    string `json:"channel_id"`
+			ChannelType  uint8  `json:"channel_type"`
+			IsPinned     bool   `json:"is_pinned"`
+			IsArchived   bool   `json:"is_archived"`
+			IsMuted      bool   `json:"is_muted"`
+			MuteUntil    int64  `json:"mute_until"`
+			MarkedUnread bool   `json:"marked_unread"`
+			Origin       string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" || p.ChannelID == "" || len(uids) == 0 {
+			return
+		}
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			var peer tg.PeerClass
+			if p.ChannelType == models.ChannelTypeGroup {
+				peer = &tg.PeerChannel{ChannelID: g.idMap.GroupID(sessCtx, g.store, p.ChannelID)}
+			} else {
+				peer = &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, p.ChannelID)}
+			}
+			pinUpd := &tg.UpdateDialogPinned{Pinned: p.IsPinned, Peer: &tg.DialogPeer{Peer: peer}}
+			folderID := 0
+			if p.IsArchived {
+				folderID = 1
+				pinUpd.SetFolderID(1)
+			}
+			ns := tg.PeerNotifySettings{}
+			ns.SetShowPreviews(true)
+			ns.SetSilent(p.IsMuted)
+			if p.MuteUntil > int64(now) {
+				ns.SetMuteUntil(int(p.MuteUntil))
+			} else if p.IsMuted {
+				ns.SetMuteUntil(2147483647)
+			}
 			return &tg.Updates{
 				Updates: []tg.UpdateClass{
-					&tg.UpdateDeleteScheduledMessages{
-						Peer:     peer,
-						Messages: []int{schedMsgID},
+					pinUpd,
+					&tg.UpdateFolderPeers{
+						FolderPeers: []tg.FolderPeer{{Peer: peer, FolderID: folderID}},
+						Pts:         g.currentUserPts(viewerUID),
+						PtsCount:    0,
+					},
+					&tg.UpdateNotifySettings{
+						Peer:           &tg.NotifyPeer{Peer: peer},
+						NotifySettings: ns,
+					},
+					&tg.UpdateDialogUnreadMark{
+						Unread: p.MarkedUnread,
+						Peer:   &tg.DialogPeer{Peer: peer},
 					},
 				},
 				Date: now,
-				Seq:  0,
 			}
 		})
+		return
+
+	case "folders.updated":
+		var p struct {
+			Origin string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" || len(uids) == 0 {
+			return
+		}
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateDialogFilters{}},
+				Date:    now,
+			}
+		})
+		return
+
+	case "channel.theme_updated":
+		var p struct {
+			ChannelID     string `json:"channel_id"`
+			ChannelType   uint8  `json:"channel_type"`
+			ThemeEmoticon string `json:"theme_emoticon"`
+			Origin        string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" || p.ChannelID == "" || len(uids) == 0 {
+			return
+		}
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			if p.ChannelType == models.ChannelTypeGroup {
+				if grp, err := g.store.GetGroup(sessCtx, p.ChannelID); err == nil && grp != nil {
+					ch := g.mapChannel(sessCtx, grp, viewerUID)
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
+						Chats:   []tg.ChatClass{ch},
+						Date:    now,
+					}
+				}
+				return nil
+			}
+			peerUID := p.ChannelID
+			if viewerUID == p.ChannelID && evt.FromUID != "" {
+				peerUID = evt.FromUID
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdatePeerSettings{
+						Peer:     &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, peerUID)},
+						Settings: tg.PeerSettings{},
+					},
+				},
+				Date: now,
+			}
+		})
+		return
+
+	case "profile.updated":
+		var p struct {
+			UID    string `json:"uid"`
+			Origin string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" {
+			return
+		}
+		targetUID := p.UID
+		if targetUID == "" {
+			targetUID = evt.FromUID
+		}
+		if targetUID == "" {
+			return
+		}
+		if u, err := g.store.GetUserByUID(ctx, targetUID); err == nil && u != nil {
+			now := int(time.Now().Unix())
+			g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+				tu := g.mapUser(sessCtx, u, viewerUID, viewerUID == u.UID)
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{&tg.UpdateUser{UserID: tu.ID}},
+					Users:   []tg.UserClass{tu},
+					Date:    now,
+				}
+			})
+		}
+		return
+
+	case "privacy.updated":
+		var p struct {
+			Key    string `json:"key"`
+			Origin string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" || len(uids) == 0 {
+			return
+		}
+		for _, uid := range uids {
+			g.InvalidatePrivacyCache(uid)
+		}
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateConfig{}},
+				Date:    now,
+			}
+		})
+		return
+
+	case "notifications.updated":
+		var p struct {
+			Origin string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" || len(uids) == 0 {
+			return
+		}
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			ns, err := g.store.GetUserNotificationSettings(sessCtx, viewerUID)
+			if err != nil {
+				return nil
+			}
+			mk := func(sc models.NotificationScopeSetting) tg.PeerNotifySettings {
+				out := tg.PeerNotifySettings{}
+				out.SetShowPreviews(sc.ShowPreviews)
+				out.SetSilent(sc.Silent)
+				if sc.MuteUntil > 0 {
+					out.SetMuteUntil(sc.MuteUntil)
+				}
+				return out
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateNotifySettings{Peer: &tg.NotifyUsers{}, NotifySettings: mk(ns.Private)},
+					&tg.UpdateNotifySettings{Peer: &tg.NotifyChats{}, NotifySettings: mk(ns.Group)},
+					&tg.UpdateNotifySettings{Peer: &tg.NotifyBroadcasts{}, NotifySettings: mk(ns.Channels)},
+				},
+				Date: now,
+			}
+		})
+		return
+
+	case "saved_tags.updated":
+		var p struct {
+			Origin string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" || len(uids) == 0 {
+			return
+		}
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateSavedReactionTags{}},
+				Date:    now,
+			}
+		})
+		return
+
+	case "group.welcome_updated":
+		var p struct {
+			GroupID string `json:"group_id"`
+			Origin  string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" || p.GroupID == "" || len(uids) == 0 {
+			return
+		}
+		if grp, err := g.store.GetGroup(ctx, p.GroupID); err == nil && grp != nil {
+			now := int(time.Now().Unix())
+			g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+				ch := g.mapChannel(sessCtx, grp, viewerUID)
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
+					Chats:   []tg.ChatClass{ch},
+					Date:    now,
+				}
+			})
+		}
 		return
 
 	case "message.deleted":
@@ -2098,17 +2403,22 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			if err != nil || poll == nil {
 				return
 			}
-			targets := append([]string(nil), uids...)
-			if poll.ChannelType == models.ChannelTypeGroup && poll.ChannelID != "" {
-				targets = append(targets, g.groupMemberUIDs(ctx, poll.ChannelID, nil)...)
-			} else if poll.ChannelType == models.ChannelTypePerson && strings.HasPrefix(poll.ChannelID, "p:") {
-				parts := strings.Split(poll.ChannelID, ":")
-				if len(parts) == 3 {
-					if parts[1] != "" {
-						targets = append(targets, parts[1])
-					}
-					if parts[2] != "" {
-						targets = append(targets, parts[2])
+			var targets []string
+			if onlyUID, _ := payload["only_uid"].(string); strings.TrimSpace(onlyUID) != "" {
+				targets = []string{strings.TrimSpace(onlyUID)}
+			} else {
+				targets = append([]string(nil), uids...)
+				if poll.ChannelType == models.ChannelTypeGroup && poll.ChannelID != "" {
+					targets = append(targets, g.groupMemberUIDs(ctx, poll.ChannelID, nil)...)
+				} else if poll.ChannelType == models.ChannelTypePerson && strings.HasPrefix(poll.ChannelID, "p:") {
+					parts := strings.Split(poll.ChannelID, ":")
+					if len(parts) == 3 {
+						if parts[1] != "" {
+							targets = append(targets, parts[1])
+						}
+						if parts[2] != "" {
+							targets = append(targets, parts[2])
+						}
 					}
 				}
 			}
@@ -2371,5 +2681,34 @@ func decodeTypingActionClassR27(name, emoji string) tg.SendMessageActionClass {
 		return decodeTypingActionClass(name)
 	}
 }
+
+func (g *Gateway) resolvedPeerFromScheduled(ctx context.Context, selfUID, channelID string, channelType uint8) *resolvedPeer {
+	if channelID == "" {
+		return nil
+	}
+	if channelType == models.ChannelTypeGroup {
+		chID := g.idMap.GroupID(ctx, g.store, channelID)
+		return &resolvedPeer{
+			ChannelType: models.ChannelTypeGroup,
+			TargetID:    channelID,
+			ChannelKey:  channelID,
+			TGPeer:      &tg.PeerChannel{ChannelID: chID},
+		}
+	}
+	targetUID := channelID
+	if strings.HasPrefix(channelID, "p:") {
+		targetUID = peerUIDFromAuditKey(selfUID, channelID)
+	}
+	if targetUID == "" {
+		targetUID = selfUID
+	}
+	return &resolvedPeer{
+		ChannelType: models.ChannelTypePerson,
+		TargetID:    targetUID,
+		ChannelKey:  auditChannelKey(selfUID, targetUID, models.ChannelTypePerson),
+		TGPeer:      &tg.PeerUser{UserID: g.idMap.UserID(ctx, g.store, targetUID)},
+	}
+}
+
 
 

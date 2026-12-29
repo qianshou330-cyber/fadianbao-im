@@ -2,8 +2,10 @@ package mtproto
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,6 +62,8 @@ type mtGroupCallMeta struct {
 	Title           string
 	JoinMuted       bool
 	MessagesEnabled bool
+	ScheduleDate    int
+	InviteHash      string
 	Version         int
 	CreatedAt       int
 	Peers           map[string]*mtGroupCallPeerMeta
@@ -576,6 +580,7 @@ func (g *Gateway) buildTGGroupCallObject(ctx context.Context, meta *mtGroupCallM
 	}
 	joinMuted := meta.JoinMuted
 	messagesEnabled := meta.MessagesEnabled
+	scheduleDate := meta.ScheduleDate
 	version := meta.Version
 	if gc.Version > version {
 		version = gc.Version
@@ -624,6 +629,9 @@ func (g *Gateway) buildTGGroupCallObject(ctx context.Context, meta *mtGroupCallM
 	out.SetUnmutedVideoCount(unmutedVideo)
 	if title != "" {
 		out.SetTitle(title)
+	}
+	if scheduleDate > 0 {
+		out.SetScheduleDate(scheduleDate)
 	}
 	return out
 }
@@ -1096,10 +1104,14 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 		if err != nil {
 			return nil, true, tgerr.New(500, "GROUPCALL_CREATE_FAILED")
 		}
+		schedDate, hasSchedDate := req.GetScheduleDate()
 		msgsEnabled, hasOverride := g.loadGroupCallMessagesEnabled(r.ctx, gc.CallID)
 		g.groupCallsMu.Lock()
 		meta := g.ensureGroupCallMetaLocked(gc, msgsEnabled, hasOverride)
 		meta.Title = title
+		if hasSchedDate && schedDate > 0 {
+			meta.ScheduleDate = schedDate
+		}
 		meta.Version++
 		g.groupCallsMu.Unlock()
 
@@ -1358,6 +1370,7 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 		g.groupCallsMu.Unlock()
 
 		updated, _ := g.store.LeaveGroupCall(r.ctx, gc.CallID, me.UID)
+		nowSec := int(time.Now().Unix())
 		if updated != nil && !updated.IsActive {
 			if sc := g.groupCallSFUClient(); sc != nil {
 				_, _ = sc.DeleteRoom(r.ctx, gc.CallID)
@@ -1367,18 +1380,65 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 			delete(g.groupCallByID, meta.IntID)
 			delete(g.groupCallByCallID, meta.CallID)
 			g.groupCallsMu.Unlock()
-			dur := int(time.Now().Unix()) - meta.CreatedAt
+			dur := nowSec - meta.CreatedAt
 			if dur < 0 {
 				dur = 0
 			}
 			g.broadcastMTGroupCallUpdate(r.ctx, reqSessionKey(r), grp, meta, updated, true, dur)
 			g.pushHubGroupCallEvent(r.ctx, "group_call.ended", grp, updated)
+			var chats []tg.ChatClass
+			if grp != nil {
+				if ch := g.mapChannel(r.ctx, grp, me.UID); ch != nil {
+					chats = append(chats, ch)
+				}
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateGroupCall{
+						Peer: &tg.PeerChannel{ChannelID: g.idMap.GroupID(r.ctx, g.store, gc.GroupID)},
+						Call: &tg.GroupCallDiscarded{
+							ID:         meta.IntID,
+							AccessHash: meta.AccessHash,
+							Duration:   dur,
+						},
+					},
+				},
+				Chats: chats,
+				Date:  nowSec,
+			}, true, nil
 		} else if updated != nil {
 			g.persistGroupCallMeta(r.ctx, meta, updated)
 			g.broadcastMTGroupCallParticipants(r.ctx, reqSessionKey(r), grp, meta, updated, me.UID, leftSrc)
 			g.pushHubGroupCallEvent(r.ctx, "group_call.updated", grp, updated)
+			src := leftSrc
+			if src == 0 {
+				src = deterministicPeerSSRC(gc.CallID, me.UID)
+			}
+			meTG := g.mapUser(r.ctx, me, me.UID, true)
+			g.groupCallsMu.RLock()
+			ver := meta.Version
+			g.groupCallsMu.RUnlock()
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateGroupCallParticipants{
+						Call: &tg.InputGroupCall{ID: meta.IntID, AccessHash: meta.AccessHash},
+						Participants: []tg.GroupCallParticipant{
+							{
+								Left:   true,
+								Self:   true,
+								Peer:   &tg.PeerUser{UserID: meTG.ID},
+								Date:   nowSec,
+								Source: src,
+							},
+						},
+						Version: ver,
+					},
+				},
+				Users: []tg.UserClass{meTG},
+				Date:  nowSec,
+			}, true, nil
 		}
-		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+		return &tg.Updates{Date: nowSec}, true, nil
 
 	case tg.PhoneDiscardGroupCallRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -1817,9 +1877,18 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 		}
 		allowComments := g.isFeatureAllowed(r.ctx, me, "allow_group_call_comments")
 		var persistedMsgsEnabled *bool
+		var newInviteHash string
+		if req.ResetInviteHash {
+			buf := make([]byte, 16)
+			_, _ = rand.Read(buf)
+			newInviteHash = hex.EncodeToString(buf)
+		}
 		g.groupCallsMu.Lock()
 		if req.Flags.Has(0) {
 			meta.JoinMuted = req.JoinMuted
+		}
+		if newInviteHash != "" {
+			meta.InviteHash = newInviteHash
 		}
 		if req.Flags.Has(2) {
 			if allowComments {
@@ -1838,6 +1907,9 @@ func (g *Gateway) handleGroupCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, 
 		g.groupCallsMu.Unlock()
 		if persistedMsgsEnabled != nil && g.store != nil {
 			_ = g.store.SetSystemKV(r.ctx, "group_call_msgs_enabled:"+gc.CallID, strconv.FormatBool(*persistedMsgsEnabled))
+		}
+		if newInviteHash != "" && g.store != nil {
+			_ = g.store.SetSystemKV(r.ctx, "group_call_invite_hash:"+gc.CallID, newInviteHash)
 		}
 		if refreshed, rErr := g.store.GetGroupCall(r.ctx, gc.CallID); rErr == nil && refreshed != nil {
 			gc = refreshed

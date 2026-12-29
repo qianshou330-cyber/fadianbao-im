@@ -72,15 +72,15 @@ describe('Round 29 Web A v4.6.21 Parity, AI Gating & telegram-tt 13.0.7 Suite', 
     resetFlagsToDefaults();
   });
 
-  describe('1. Version 4.6.21, 282 Builtin .tgs & 70 Feature Flags + Live AI Revocation', () => {
-    it('aligns version 4.6.21 across appUpdater, public/fdb-version.json, vite.config.ts, and preserves 282 .tgs files', () => {
-      expect(FDB_CLIENT_VERSION).toBe('4.6.21');
+  describe('1. Version 4.6.22, 282 Builtin .tgs & 70 Feature Flags + Live AI Revocation', () => {
+    it('aligns version 4.6.22 across appUpdater, public/fdb-version.json, vite.config.ts, and preserves 282 .tgs files', () => {
+      expect(FDB_CLIENT_VERSION).toBe('4.6.22');
       const manifest = JSON.parse(readFileSync(VERSION_MANIFEST_PATH, 'utf8'));
-      expect(manifest.version).toBe('4.6.21');
-      expect(String(manifest.changelog)).toContain('v4.6.21');
+      expect(manifest.version).toBe('4.6.22');
+      expect(String(manifest.changelog)).toContain('v4.6.22');
       const viteSrc = readFileSync(VITE_CONFIG_PATH, 'utf8');
-      expect(viteSrc).toMatch(/FDB_APP_VERSION \|\| '4\.6\.21'/);
-      expect(viteSrc).toContain('v4.6.21：');
+      expect(viteSrc).toMatch(/FDB_APP_VERSION \|\| '4\.6\.22'/);
+      expect(viteSrc).toContain('v4.6.22：');
       const tgsFiles = readdirSync(BUILTIN_STICKERS_DIR).filter((f) => f.endsWith('.tgs'));
       expect(tgsFiles).toHaveLength(282);
     });
@@ -1097,7 +1097,7 @@ describe('Round 29 Web A v4.6.21 Parity, AI Gating & telegram-tt 13.0.7 Suite', 
       const hideAuthorPatch = JSON.parse(String(apiSpy.mock.calls[apiSpy.mock.calls.length - 1][1]?.body || '{}'));
       expect(hideAuthorPatch).toEqual({ display_author: false });
 
-      // saveAiTone sends PATCH { save: true }, returns false on HTTP error, and DELETE on unsave: true
+      // saveAiTone sends PATCH { save: true }, returns false on HTTP error, and PATCH { unsave: true } on unsave: true (WEB-P1-13)
       const savedToneOk = await dispatchFdbV34Method('saveAiTone', [{ tone: { type: 'slug', slug: 'tone_abc123' } }]);
       expect(savedToneOk.value).toBe(true);
       expect(apiSpy.mock.calls[apiSpy.mock.calls.length - 1][0]).toBe('/api/v1/ai/tones/tone_abc123');
@@ -1111,7 +1111,10 @@ describe('Round 29 Web A v4.6.21 Parity, AI Gating & telegram-tt 13.0.7 Suite', 
 
       const unsavedToneOk = await dispatchFdbV34Method('saveAiTone', [{ tone: { type: 'slug', slug: 'tone_abc123' }, unsave: true }]);
       expect(unsavedToneOk.value).toBe(true);
-      expect(apiSpy.mock.calls[apiSpy.mock.calls.length - 1][1]).toEqual({ method: 'DELETE' });
+      expect(apiSpy.mock.calls[apiSpy.mock.calls.length - 1][1]).toEqual({
+        method: 'PATCH',
+        body: JSON.stringify({ unsave: true }),
+      });
 
       const deleted = await dispatchFdbV34Method('deleteAiTone', [{ tone: { type: 'id', id: '2' } }]);
       expect(deleted.value).toBe(true);

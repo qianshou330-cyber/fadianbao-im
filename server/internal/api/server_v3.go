@@ -1389,14 +1389,21 @@ func (s *Server) handleSetAutoDelete(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ChannelID        string `json:"channel_id"`
 		ChannelType      uint8  `json:"channel_type"`
-		AutoDeleteTTLSec int    `json:"auto_delete_ttl_sec"`
+		AutoDeleteTTLSec *int   `json:"auto_delete_ttl_sec"`
+		TTLSec           *int   `json:"ttl_sec"`
 		ProtectContent   *bool  `json:"protect_content"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if req.AutoDeleteTTLSec > 0 && !s.requireFeature(w, r, "allow_auto_delete") {
+	ttlVal := 0
+	if req.AutoDeleteTTLSec != nil {
+		ttlVal = *req.AutoDeleteTTLSec
+	} else if req.TTLSec != nil {
+		ttlVal = *req.TTLSec
+	}
+	if ttlVal > 0 && !s.requireFeature(w, r, "allow_auto_delete") {
 		return
 	}
 	req.ChannelID = strings.TrimSpace(req.ChannelID)
@@ -1427,12 +1434,12 @@ func (s *Server) handleSetAutoDelete(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if req.AutoDeleteTTLSec < 0 {
-		req.AutoDeleteTTLSec = 0
+	if ttlVal < 0 {
+		ttlVal = 0
 	}
 	// SRV-07: Use SetChannelThemeAndTTL so groups update groups.history_ttl_sec and 1v1 DMs atomically
 	// update BOTH (me, peer) and (peer, me) rows with both history_ttl_sec & auto_delete_ttl_sec.
-	if err := s.store.SetChannelThemeAndTTL(r.Context(), claims.UID, req.ChannelID, req.ChannelType, nil, &req.AutoDeleteTTLSec); err != nil {
+	if err := s.store.SetChannelThemeAndTTL(r.Context(), claims.UID, req.ChannelID, req.ChannelType, nil, &ttlVal); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1452,21 +1459,21 @@ func (s *Server) handleSetAutoDelete(w http.ResponseWriter, r *http.Request) {
 		if existing, ok, pErr := s.store.GetChannelPref(r.Context(), claims.UID, req.ChannelID, req.ChannelType); pErr == nil && ok {
 			pref = existing
 		}
-		pref.AutoDeleteTTLSec = req.AutoDeleteTTLSec
-		pref.HistoryTTLSec = req.AutoDeleteTTLSec
+		pref.AutoDeleteTTLSec = ttlVal
+		pref.HistoryTTLSec = ttlVal
 		pref.ProtectContent = *req.ProtectContent
 		if err := s.store.UpsertChannelPref(r.Context(), pref); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 	}
-	s.emitSetChatTTLServiceMessage(r.Context(), claims, req.ChannelID, req.ChannelType, req.AutoDeleteTTLSec)
+	s.emitSetChatTTLServiceMessage(r.Context(), claims, req.ChannelID, req.ChannelType, ttlVal)
 	pref, _, _ := s.store.GetChannelPref(r.Context(), claims.UID, req.ChannelID, req.ChannelType)
 	pref.UserUID = claims.UID
 	pref.ChannelID = req.ChannelID
 	pref.ChannelType = req.ChannelType
-	pref.AutoDeleteTTLSec = req.AutoDeleteTTLSec
-	pref.HistoryTTLSec = req.AutoDeleteTTLSec
+	pref.AutoDeleteTTLSec = ttlVal
+	pref.HistoryTTLSec = ttlVal
 	if req.ProtectContent != nil {
 		pref.ProtectContent = *req.ProtectContent
 	}
@@ -2562,7 +2569,7 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	isSysAdmin := models.IsAdminRole(claims.Role)
-	isOwner := grp.OwnerUID == claims.UID
+	isOwner := grp.IsActiveOwner(claims.UID)
 	isGroupMgr := s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID)
 	if !isGroupMgr && claims.UID != targetUID && !isSysAdmin {
 		writeErr(w, http.StatusForbidden, "permission denied")
@@ -2570,7 +2577,7 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 	}
 	// Round 12 (P1-S6): Prevent kicking group owner or equal/higher group admin unless sys admin or owner!
 	if claims.UID != targetUID && !isSysAdmin {
-		if targetUID == grp.OwnerUID {
+		if grp.IsActiveOwner(targetUID) {
 			writeErr(w, http.StatusForbidden, "无法移出群主")
 			return
 		}
@@ -2587,15 +2594,13 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 	}
 	var newOwnerUID string
 	var dissolved bool
-	if targetUID == grp.OwnerUID {
+	if targetUID == grp.OwnerUID || grp.PendingCreatorUID == targetUID {
 		newOwnerUID, dissolved, err = s.store.LeaveGroupWithSuccession(r.Context(), gid, targetUID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if !dissolved && newOwnerUID != "" {
-			nowPending := time.Now().UTC()
-			_ = s.store.SetGroupPendingCreator(r.Context(), gid, newOwnerUID, &nowPending)
+		if !dissolved && newOwnerUID != "" && targetUID == grp.OwnerUID {
 			s.emitGroupCreatorServiceMessage(r.Context(), gid, targetUID, newOwnerUID, "new_creator_pending")
 		}
 	} else {

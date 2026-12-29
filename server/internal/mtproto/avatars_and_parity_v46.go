@@ -1153,6 +1153,11 @@ func matchSearchFilterForUser(m models.AuditMessage, filter tg.MessagesFilterCla
 	case *tg.InputMessagesFilterRoundVideo:
 		return isRound
 	case *tg.InputMessagesFilterMusic:
+		if isJSON {
+			if isAud, _ := pm["is_audio"].(bool); isAud && msgType == models.MsgTypeFile {
+				return true
+			}
+		}
 		return msgType == models.MsgTypeFile && strings.HasPrefix(mimeLower, "audio/")
 	case *tg.InputMessagesFilterPoll:
 		return msgType == models.MsgTypePoll
@@ -1711,6 +1716,9 @@ func (g *Gateway) handleMessagesGetReplies(r *reqCtx) (bin.Encoder, bool, error)
 		aliases = NormalizeTopicIDAliases(topicID)
 	}
 
+	settings, _ := g.store.GetSettings(r.ctx)
+	retainRecalled := g.shouldRetainRecalledForViewer(r.ctx, settings, me.UID)
+
 	msgs, total, err := g.store.ListChannelMessagesByTGID(r.ctx, models.TGHistoryQuery{
 		ChannelID:       rp.ChannelKey,
 		ChannelType:     rp.ChannelType,
@@ -1723,13 +1731,12 @@ func (g *Gateway) handleMessagesGetReplies(r *reqCtx) (bin.Encoder, bool, error)
 		TopicAliases:    aliases,
 		IncludeUntagged: includeUntagged,
 		ViewerUID:       me.UID,
+		ExcludeRecalled: !retainRecalled,
 	})
 	if err != nil {
 		return nil, true, tgerr.New(500, "INTERNAL")
 	}
 
-	settings, _ := g.store.GetSettings(r.ctx)
-	retainRecalled := g.shouldRetainRecalledForViewer(r.ctx, settings, me.UID)
 	tgMsgs := make([]tg.MessageClass, 0, len(msgs))
 	userMap := map[int64]*tg.User{}
 	chatMap := map[int64]*tg.Channel{}

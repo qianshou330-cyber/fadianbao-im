@@ -16,11 +16,13 @@ var (
 	ErrConflict             = errors.New("already exists")
 	ErrForbidden            = errors.New("forbidden")
 	ErrUsernameLocked       = errors.New("username change locked")
-	ErrPollClosed                = errors.New("poll closed")
-	ErrPollRevoteNotAllowed      = errors.New("revote not allowed")
-	ErrInvalidCloudStorageKey    = errors.New("invalid cloud storage key: must match ^[A-Za-z0-9_-]{1,128}$")
-	ErrCloudStorageValueTooLarge = errors.New("cloud storage value exceeds 4096 bytes")
-	ErrCloudStorageQuotaExceeded = errors.New("cloud storage key limit exceeded (max 1024 keys)")
+	ErrPollClosed                 = errors.New("poll closed")
+	ErrPollRevoteNotAllowed       = errors.New("revote not allowed")
+	ErrPollOptionInvalid          = errors.New("poll option invalid")
+	ErrPollCorrectOptionProtected = errors.New("cannot delete quiz correct answer")
+	ErrInvalidCloudStorageKey     = errors.New("invalid cloud storage key: must match ^[A-Za-z0-9_-]{1,128}$")
+	ErrCloudStorageValueTooLarge  = errors.New("cloud storage value exceeds 4096 bytes")
+	ErrCloudStorageQuotaExceeded  = errors.New("cloud storage key limit exceeded (max 1024 keys)")
 )
 
 type Store interface {
@@ -609,6 +611,16 @@ type Store interface {
 	IncrementAIUsageDaily(ctx context.Context, userUID, dayKey string, limit int) (int, bool, error)
 	SetAIChatStyle(ctx context.Context, userUID, peerKey, styleJSON string) error
 	GetAIChatStyle(ctx context.Context, userUID, peerKey string) (string, error)
+
+	// v4.6.22 (Round 30): Per-user AI tone saves, bulk AI chat styles, group shared theme,
+	// chatlist invite edits, deterministic future creator lookup, and left groups history.
+	SaveAIComposeToneForUser(ctx context.Context, userUID string, toneID int64, save bool) (changed bool, err error)
+	ListSavedAIComposeTones(ctx context.Context, userUID string) ([]models.AIComposeTone, error)
+	ListUserAIChatStyles(ctx context.Context, userUID string) (map[string]string, error)
+	SetGroupTheme(ctx context.Context, groupID, emoticon string) error
+	UpdateChatlistInvite(ctx context.Context, ownerUID, slug, title string, groupIDs []string) (*models.ChatlistInvite, error)
+	GetFutureGroupCreator(ctx context.Context, groupID string) (string, error)
+	ListLeftGroupsForUser(ctx context.Context, userUID string, offset, limit int) ([]models.Group, error)
 }
 
 func DefaultSettings() models.SystemSettings {

@@ -88,17 +88,34 @@ func (s *PostgresStore) CreatePoll(ctx context.Context, poll *models.Poll) error
 	correctOpt := poll.CorrectOption
 	if !poll.IsQuiz {
 		correctOpt = -1
+		poll.CorrectAnswers = nil
+	} else {
+		if len(poll.CorrectAnswers) == 0 && correctOpt >= 0 {
+			poll.CorrectAnswers = []int{correctOpt}
+		} else if len(poll.CorrectAnswers) > 0 && correctOpt < 0 {
+			correctOpt = poll.CorrectAnswers[0]
+			poll.CorrectOption = correctOpt
+		}
+	}
+	correctAnsBytes, _ := json.Marshal(poll.CorrectAnswers)
+	if len(correctAnsBytes) == 0 || string(correctAnsBytes) == "null" {
+		correctAnsBytes = []byte("[]")
 	}
 	optMetaJSON := strings.TrimSpace(poll.OptionMetaJSON)
 	if optMetaJSON == "" || optMetaJSON == "null" {
 		optMetaJSON = "{}"
 	}
+	for i, opt := range poll.Options {
+		if opt.MediaJSON != "" || opt.LinkURL != "" || opt.EntitiesJSON != "" {
+			optMetaJSON = mergePollOptionMeta(optMetaJSON, i, opt)
+		}
+	}
 	poll.OptionMetaJSON = optMetaJSON
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO polls (poll_id, message_id, channel_id, channel_type, creator_uid, question, description, allow_multiple, is_anonymous, is_quiz, open_answers, shuffle_answers, revoting_disabled, hide_results_until_close, option_meta_json, correct_option, solution, close_period, close_date)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+		INSERT INTO polls (poll_id, message_id, channel_id, channel_type, creator_uid, question, description, allow_multiple, is_anonymous, is_quiz, open_answers, shuffle_answers, revoting_disabled, hide_results_until_close, option_meta_json, correct_option, correct_answers, solution, close_period, close_date)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb, $18, $19, $20)
 		RETURNING created_at
-	`, poll.PollID, poll.MessageID, poll.ChannelID, poll.ChannelType, poll.CreatorUID, poll.Question, poll.Description, poll.AllowMultiple, poll.IsAnonymous, poll.IsQuiz, poll.OpenAnswers, poll.ShuffleAnswers, poll.RevotingDisabled, poll.HideResultsUntilClose, optMetaJSON, correctOpt, poll.Solution, poll.ClosePeriod, poll.CloseDate).Scan(&poll.CreatedAt); err != nil {
+	`, poll.PollID, poll.MessageID, poll.ChannelID, poll.ChannelType, poll.CreatorUID, poll.Question, poll.Description, poll.AllowMultiple, poll.IsAnonymous, poll.IsQuiz, poll.OpenAnswers, poll.ShuffleAnswers, poll.RevotingDisabled, poll.HideResultsUntilClose, optMetaJSON, correctOpt, string(correctAnsBytes), poll.Solution, poll.ClosePeriod, poll.CloseDate).Scan(&poll.CreatedAt); err != nil {
 		return err
 	}
 	for i, opt := range poll.Options {
@@ -118,26 +135,34 @@ func (s *PostgresStore) CreatePoll(ctx context.Context, poll *models.Poll) error
 
 func (s *PostgresStore) GetPoll(ctx context.Context, pollID string) (*models.Poll, error) {
 	var p models.Poll
+	var correctAnsRaw string
 	err := s.pool.QueryRow(ctx, `
 		SELECT poll_id, message_id, channel_id, channel_type, creator_uid, question, COALESCE(description, ''),
 		       allow_multiple, is_anonymous, is_closed,
 		       COALESCE(is_quiz, FALSE), COALESCE(open_answers, FALSE), COALESCE(shuffle_answers, FALSE),
 		       COALESCE(revoting_disabled, FALSE), COALESCE(hide_results_until_close, FALSE), COALESCE(option_meta_json, '{}'),
-		       COALESCE(correct_option, -1), COALESCE(solution, ''), COALESCE(close_period, 0), close_date, created_at
+		       COALESCE(correct_option, -1), COALESCE(correct_answers::text, '[]'), COALESCE(solution, ''), COALESCE(close_period, 0), close_date, created_at
 		FROM polls WHERE poll_id = $1
 	`, pollID).Scan(&p.PollID, &p.MessageID, &p.ChannelID, &p.ChannelType, &p.CreatorUID, &p.Question, &p.Description,
 		&p.AllowMultiple, &p.IsAnonymous, &p.IsClosed,
 		&p.IsQuiz, &p.OpenAnswers, &p.ShuffleAnswers,
 		&p.RevotingDisabled, &p.HideResultsUntilClose, &p.OptionMetaJSON,
-		&p.CorrectOption, &p.Solution, &p.ClosePeriod, &p.CloseDate, &p.CreatedAt)
+		&p.CorrectOption, &correctAnsRaw, &p.Solution, &p.ClosePeriod, &p.CloseDate, &p.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	if p.IsQuiz && p.CorrectOption >= 0 {
-		p.CorrectAnswers = []int{p.CorrectOption}
+	if p.IsQuiz {
+		if strings.TrimSpace(correctAnsRaw) != "" && strings.TrimSpace(correctAnsRaw) != "[]" {
+			_ = json.Unmarshal([]byte(correctAnsRaw), &p.CorrectAnswers)
+		}
+		if len(p.CorrectAnswers) == 0 && p.CorrectOption >= 0 {
+			p.CorrectAnswers = []int{p.CorrectOption}
+		} else if len(p.CorrectAnswers) > 0 && p.CorrectOption < 0 {
+			p.CorrectOption = p.CorrectAnswers[0]
+		}
 	}
 	optRows, err := s.pool.Query(ctx, `
 		SELECT option_index, option_text FROM poll_options WHERE poll_id = $1 ORDER BY option_index ASC
@@ -254,6 +279,14 @@ func (s *PostgresStore) VotePoll(ctx context.Context, pollID, userUID string, op
 		return nil, err
 	}
 	optRows.Close()
+
+	for _, idx := range optionIndices {
+		if !validIndices[idx] {
+			_ = tx.Rollback(ctx)
+			p, _ := s.GetPoll(ctx, pollID)
+			return p, ErrPollOptionInvalid
+		}
+	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM poll_votes WHERE poll_id = $1 AND user_uid = $2`, pollID, userUID); err != nil {
 		return nil, err

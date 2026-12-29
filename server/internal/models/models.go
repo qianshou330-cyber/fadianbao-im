@@ -803,6 +803,7 @@ type Group struct {
 	AllowMemberEditRank     bool              `json:"allow_member_edit_rank"`
 	PendingCreatorUID       string            `json:"pending_creator_uid,omitempty"`
 	PendingCreatorAt        *time.Time        `json:"pending_creator_at,omitempty"`
+	ThemeEmoticon           string            `json:"theme_emoticon,omitempty"`
 	MyIsMuted               bool              `json:"my_is_muted,omitempty"`
 	MyBannedRights          string            `json:"my_banned_rights,omitempty"`
 	MyRole                  string            `json:"my_role,omitempty"`
@@ -812,6 +813,14 @@ type Group struct {
 	BannedUIDs              []string          `json:"banned_uids,omitempty"`
 	MemberTitles            map[string]string `json:"member_titles,omitempty"`
 	CreatedAt               time.Time         `json:"created_at"`
+}
+
+// IsActiveOwner reports whether uid is the active (non-departed) owner of g.
+// During the 7-day owner-leave grace period (PendingCreatorUID != ""), the departing
+// owner retains OwnerUID as a reference for rejoin cancellation and day-7 settlement,
+// but does NOT hold active owner privileges unless they rejoin.
+func (g *Group) IsActiveOwner(uid string) bool {
+	return g != nil && uid != "" && g.OwnerUID == uid && g.PendingCreatorUID == ""
 }
 
 type GroupMemberInfo struct {
@@ -875,6 +884,7 @@ type DialogSummary struct {
 	ProtectContent       bool          `json:"protect_content"`
 	DraftText            string        `json:"draft_text,omitempty"`
 	DraftReplyTo         string        `json:"draft_reply_to,omitempty"`
+	DraftUpdatedAt       *time.Time    `json:"draft_updated_at,omitempty"`
 }
 
 type ChannelReadState struct {
@@ -1080,15 +1090,16 @@ type PinnedMessage struct {
 }
 
 type PollOption struct {
-	Index     int        `json:"index"`
-	Text      string     `json:"text"`
-	VoterUIDs []string   `json:"voter_uids"`
-	VoteCount int        `json:"vote_count"`
-	IsChosen  bool       `json:"is_chosen,omitempty"`
-	AddedBy   string     `json:"added_by,omitempty"`
-	AddedAt   *time.Time `json:"added_at,omitempty"`
-	MediaJSON string     `json:"media_json,omitempty"`
-	LinkURL   string     `json:"link_url,omitempty"`
+	Index        int        `json:"index"`
+	Text         string     `json:"text"`
+	EntitiesJSON string     `json:"entities_json,omitempty"`
+	VoterUIDs    []string   `json:"voter_uids"`
+	VoteCount    int        `json:"vote_count"`
+	IsChosen     bool       `json:"is_chosen,omitempty"`
+	AddedBy      string     `json:"added_by,omitempty"`
+	AddedAt      *time.Time `json:"added_at,omitempty"`
+	MediaJSON    string     `json:"media_json,omitempty"`
+	LinkURL      string     `json:"link_url,omitempty"`
 }
 
 type Poll struct {

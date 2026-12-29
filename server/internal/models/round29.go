@@ -217,6 +217,11 @@ func SanitizePollForViewer(p *Poll, viewerUID, viewerRole string) *Poll {
 	}
 	if !canSeeResults {
 		cp.TotalVoters = 0
+		if cp.IsQuiz {
+			cp.Solution = ""
+			cp.CorrectOption = -1
+			cp.CorrectAnswers = nil
+		}
 	}
 	return &cp
 }
@@ -291,21 +296,22 @@ func ClonePollForDelivery(
 			addedAtCopy = &t
 		}
 		clonedOpt := PollOption{
-			Index:     idx,
-			Text:      o.Text,
-			VoterUIDs: []string{},
-			VoteCount: 0,
-			IsChosen:  false,
-			AddedBy:   o.AddedBy,
-			AddedAt:   addedAtCopy,
-			MediaJSON: o.MediaJSON,
-			LinkURL:   o.LinkURL,
+			Index:        idx,
+			Text:         o.Text,
+			EntitiesJSON: o.EntitiesJSON,
+			VoterUIDs:    []string{},
+			VoteCount:    0,
+			IsChosen:     false,
+			AddedBy:      o.AddedBy,
+			AddedAt:      addedAtCopy,
+			MediaJSON:    o.MediaJSON,
+			LinkURL:      o.LinkURL,
 		}
 
 		var entry map[string]any
 		if oldMeta != nil {
 			if prev := oldMeta[strconv.Itoa(oldIdx)]; len(prev) > 0 {
-				entry = make(map[string]any, len(prev)+4)
+				entry = make(map[string]any, len(prev)+5)
 				for k, v := range prev {
 					entry[k] = v
 				}
@@ -331,11 +337,16 @@ func ClonePollForDelivery(
 						clonedOpt.LinkURL = s
 					}
 				}
+				if clonedOpt.EntitiesJSON == "" {
+					if s, ok := entry["entities_json"].(string); ok && s != "" {
+						clonedOpt.EntitiesJSON = s
+					}
+				}
 			}
 		}
-		if clonedOpt.AddedBy != "" || clonedOpt.AddedAt != nil || clonedOpt.MediaJSON != "" || clonedOpt.LinkURL != "" {
+		if clonedOpt.AddedBy != "" || clonedOpt.AddedAt != nil || clonedOpt.MediaJSON != "" || clonedOpt.LinkURL != "" || clonedOpt.EntitiesJSON != "" {
 			if entry == nil {
-				entry = make(map[string]any, 4)
+				entry = make(map[string]any, 5)
 			}
 			if clonedOpt.AddedBy != "" {
 				entry["added_by"] = clonedOpt.AddedBy
@@ -348,6 +359,9 @@ func ClonePollForDelivery(
 			}
 			if clonedOpt.LinkURL != "" {
 				entry["link_url"] = clonedOpt.LinkURL
+			}
+			if clonedOpt.EntitiesJSON != "" {
+				entry["entities_json"] = clonedOpt.EntitiesJSON
 			}
 		}
 		if len(entry) > 0 {

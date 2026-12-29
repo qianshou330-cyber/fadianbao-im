@@ -420,6 +420,11 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				return nil, true, tgerr.New(400, "PHONE_CODE_INVALID")
 			}
 			g.idMap.RegisterUser(res.User)
+			if !res.IsNewUser && g.has2FAEnabled(r.ctx, res.User.UID) {
+				r.session.setPending2FAUID(res.User.UID)
+				log.Printf("[mtproto] auth.signIn(sms-auth) requires 2FA uid=%s remote=%s key=%d", res.User.UID, ip, r.session.AuthKeyID64)
+				return nil, true, tgerr.New(401, "SESSION_PASSWORD_NEEDED")
+			}
 			g.bindSessionUser(r.ctx, r.session, res.User.UID)
 			if err := g.recordMTProtoUserSession(r, res.User.UID); err != nil {
 				g.bindSessionUser(r.ctx, r.session, "")
@@ -463,6 +468,11 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			g.recordSignInFailure(ip, login)
 			return nil, true, tgerr.New(400, "PHONE_CODE_INVALID")
 		}
+		if g.has2FAEnabled(r.ctx, u.UID) {
+			r.session.setPending2FAUID(u.UID)
+			log.Printf("[mtproto] auth.signIn requires 2FA uid=%s remote=%s key=%d", u.UID, ip, r.session.AuthKeyID64)
+			return nil, true, tgerr.New(401, "SESSION_PASSWORD_NEEDED")
+		}
 		g.bindSessionUser(r.ctx, r.session, u.UID)
 		if err := g.recordMTProtoUserSession(r, u.UID); err != nil {
 			g.bindSessionUser(r.ctx, r.session, "")
@@ -470,6 +480,45 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		g.notifyNewDeviceLogin(r, u)
 		log.Printf("[mtproto] auth.signIn ok uid=%s remote=%s key=%d", u.UID, ip, r.session.AuthKeyID64)
+		return &tg.AuthAuthorization{
+			User: g.mapUser(r.ctx, u, u.UID, true),
+		}, true, nil
+
+	case tg.AuthCheckPasswordRequestTypeID:
+		var req tg.AuthCheckPasswordRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		pendingUID := r.session.getPending2FAUID()
+		if pendingUID == "" {
+			return nil, true, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+		}
+		ip := g.remoteIP(r)
+		if !g.checkSignInAllowed(ip, "2fa:"+pendingUID) {
+			return nil, true, tgerr.New(420, "FLOOD_WAIT_60")
+		}
+		if err := g.verifyInputCheckPasswordSRP(r.ctx, pendingUID, req.Password); err != nil {
+			g.recordSignInFailure(ip, "2fa:"+pendingUID)
+			return nil, true, err
+		}
+		u, err := g.store.GetUserByUID(r.ctx, pendingUID)
+		if err == nil && u != nil && u.IsFrozen() {
+			r.session.setPending2FAUID("")
+			return nil, true, tgerr.New(401, "USER_DEACTIVATED_BAN")
+		}
+		if err != nil || u == nil || u.Status != "active" {
+			r.session.setPending2FAUID("")
+			return nil, true, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+		}
+		g.idMap.RegisterUser(u)
+		r.session.setPending2FAUID("")
+		g.bindSessionUser(r.ctx, r.session, u.UID)
+		if err := g.recordMTProtoUserSession(r, u.UID); err != nil {
+			g.bindSessionUser(r.ctx, r.session, "")
+			return nil, true, tgerr.New(500, "AUTH_SESSION_SAVE_FAILED")
+		}
+		g.notifyNewDeviceLogin(r, u)
+		log.Printf("[mtproto] auth.checkPassword ok uid=%s remote=%s key=%d", u.UID, ip, r.session.AuthKeyID64)
 		return &tg.AuthAuthorization{
 			User: g.mapUser(r.ctx, u, u.UID, true),
 		}, true, nil
@@ -575,6 +624,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			g.unbindAndDisconnectPermKeySiblings(r.ctx, permID, r.session)
 		}
 		g.bindSessionUser(r.ctx, r.session, "")
+		r.session.setPending2FAUID("")
 		return &tg.AuthLoggedOut{}, true, nil
 
 	case tg.AuthResetAuthorizationsRequestTypeID:
@@ -634,6 +684,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			}
 			if err != nil || u == nil || u.Status != "active" {
 				return nil, true, tgerr.New(401, "AUTH_TOKEN_EXPIRED")
+			}
+			if g.has2FAEnabled(r.ctx, u.UID) {
+				r.session.setPending2FAUID(u.UID)
+				return nil, true, tgerr.New(401, "SESSION_PASSWORD_NEEDED")
 			}
 			g.bindSessionUser(r.ctx, r.session, u.UID)
 			if err := g.recordMTProtoUserSession(r, u.UID); err != nil {
@@ -791,6 +845,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		if err != nil || u == nil || u.Status != "active" {
 			return nil, true, tgerr.New(401, "AUTH_TOKEN_EXPIRED")
+		}
+		if g.has2FAEnabled(r.ctx, u.UID) {
+			r.session.setPending2FAUID(u.UID)
+			return nil, true, tgerr.New(401, "SESSION_PASSWORD_NEEDED")
 		}
 		g.bindSessionUser(r.ctx, r.session, u.UID)
 		if err := g.recordMTProtoUserSession(r, u.UID); err != nil {
@@ -1511,13 +1569,26 @@ func (g *Gateway) handleBindTempAuthKey(r *reqCtx, req *tg.AuthBindTempAuthKeyRe
 	return &tg.BoolTrue{}, true, nil
 }
 
+func (g *Gateway) has2FAEnabled(ctx context.Context, uid string) bool {
+	if g == nil || g.store == nil || strings.TrimSpace(uid) == "" {
+		return false
+	}
+	pw, err := g.store.GetUser2FAPassword(ctx, uid)
+	return err == nil && pw != nil && pw.Enabled && len(pw.Verifier) > 0
+}
+
 func (g *Gateway) isUserOnline(uid string) bool {
 	if g.hub != nil && g.hub.IsOnline(uid) {
 		return true
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	return len(g.sessionsByUser[uid]) > 0
+	for _, ls := range g.sessionsByUser[uid] {
+		if ls != nil && !ls.withoutUpdates.Load() && !ls.isClientOffline() {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Gateway) notifyNewDeviceLogin(r *reqCtx, u *models.User) {

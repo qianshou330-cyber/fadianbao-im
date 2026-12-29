@@ -28,8 +28,8 @@ func TestRound29_PrivateAI_Masking_SSRF_Quota_Fallback_And_Tones(t *testing.T) {
 	}
 	var pub map[string]any
 	_ = json.Unmarshal(pubRec.Body.Bytes(), &pub)
-	if pub["version"] != "4.6.21" {
-		t.Fatalf("expected version 4.6.21, got %v", pub["version"])
+	if pub["version"] != "4.6.22" {
+		t.Fatalf("expected version 4.6.22, got %v", pub["version"])
 	}
 	if pub["ai_compose_enabled"] != false {
 		t.Fatalf("expected default ai_compose_enabled=false, got %v", pub["ai_compose_enabled"])
@@ -546,18 +546,21 @@ func TestRound29_REST_Welcome_MemberTags_Polls_RepeatScheduled_Reactions_GroupCa
 		t.Fatalf("REST owner leave failed: %d %s", lRec.Code, lRec.Body.String())
 	}
 	lgAfterLeave, _ := st.GetGroup(ctx, leaveGrp.GroupID)
-	if lgAfterLeave.OwnerUID != "u_r6_bob" || lgAfterLeave.PendingCreatorUID != "u_r6_bob" || lgAfterLeave.PendingCreatorAt == nil {
-		t.Fatalf("expected REST owner leave to set provisional pending creator, got %+v", lgAfterLeave)
+	if lgAfterLeave.OwnerUID != "u_r6_alice" || lgAfterLeave.PendingCreatorUID != "u_r6_bob" || lgAfterLeave.PendingCreatorAt == nil {
+		t.Fatalf("expected REST owner leave to keep departing owner_uid and set 7-day pending creator, got %+v", lgAfterLeave)
+	}
+	if st.IsGroupMember(ctx, leaveGrp.GroupID, "u_r6_alice") {
+		t.Fatalf("expected departing owner to be removed from active members")
 	}
 	_ = st.SetGroupPendingCreator(ctx, leaveGrp.GroupID, "u_r6_bob", &oldAt)
 	if n := srv.SettlePendingGroupCreators(ctx, time.Now().UTC()); n != 1 {
 		t.Fatalf("expected provisional owner-leave pending creator to settle, got %d", n)
 	}
-	if lgSettled, _ := st.GetGroup(ctx, leaveGrp.GroupID); lgSettled.PendingCreatorUID != "" || lgSettled.PendingCreatorAt != nil {
-		t.Fatalf("expected pending creator cleared after settlement, got %+v", lgSettled)
+	if lgSettled, _ := st.GetGroup(ctx, leaveGrp.GroupID); lgSettled.OwnerUID != "u_r6_bob" || lgSettled.PendingCreatorUID != "" || lgSettled.PendingCreatorAt != nil {
+		t.Fatalf("expected owner transferred to Bob and pending creator cleared after settlement, got %+v", lgSettled)
 	}
-	if logs, _ := st.ListChannelAdminLogs(ctx, leaveGrp.GroupID, "", 0, 0, 20); len(logs) == 0 || logs[0].Action != "change_creator" {
-		t.Fatalf("expected change_creator admin log on provisional 7d settlement, got %+v", logs)
+	if logs, _ := st.ListChannelAdminLogs(ctx, leaveGrp.GroupID, "", 0, 0, 20); len(logs) == 0 || logs[0].Action != "change_creator" || logs[0].PrevValue != "u_r6_alice" || logs[0].NewValue != "u_r6_bob" {
+		t.Fatalf("expected change_creator admin log (u_r6_alice -> u_r6_bob) on 7d settlement, got %+v", logs)
 	}
 
 	// GAP-04: Super poll add/delete option + real voted_at > CreatedAt + anonymous & HideResultsUntilClose redaction + closed delete 400

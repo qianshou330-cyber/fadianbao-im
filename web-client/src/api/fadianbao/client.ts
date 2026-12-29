@@ -415,6 +415,9 @@ class FdbClient {
   public sessionId = '';
   public currentUser?: GoUser;
   public antiRecallPolicy = 'all_users';
+  public pending2FAToken = '';
+  public pending2FAHint = '';
+  public pending2FAServerUrl?: string;
 
   // Local caches with LRU bounds for 50K+ scale
   public usersByUid = new Map<string, GoUser | GoContact>();
@@ -423,6 +426,13 @@ class FdbClient {
   public messagesByChatTgId = new Map<string, Map<number, ApiMessage>>();
   public rawMessagesByGoId = new Map<string, GoAuditMessage>();
   public typingTimers = new Map<string, number>();
+  public aiStylesByChatId = new Map<string, any>();
+
+  public clearPending2FA() {
+    this.pending2FAToken = '';
+    this.pending2FAHint = '';
+    this.pending2FAServerUrl = undefined;
+  }
 
   private groupCallCommentsByCallId = new Map<string, GroupCallCommentItem[]>();
   private groupCallCommentListeners = new Set<(callId: string, comments: GroupCallCommentItem[]) => void>();
@@ -1371,6 +1381,7 @@ class FdbClient {
       || path.includes('/auth/register')
       || path.includes('/auth/sms/send')
       || path.includes('/auth/sms/login-or-register')
+      || path.includes('/auth/2fa/verify')
     );
 
     const buildHeaders = () => {
@@ -1462,6 +1473,7 @@ class FdbClient {
       || path.includes('/auth/sms/send')
       || path.includes('/auth/sms/login-or-register')
       || path.includes('/auth/qr')
+      || path.includes('/auth/2fa/')
       || path.includes('/auth/logout');
 
     const isExplicitAccountBanOrFreeze = rawResp.status === 403
@@ -2714,30 +2726,64 @@ class FdbClient {
     });
   }
 
-  public async login(creds: AuthCredentials): Promise<GoUser> {
+  private handleTwoFaChallengePayload(
+    data: any,
+    serverUrl?: string,
+  ): { required: true; pendingToken: string; hint: string } | undefined {
+    if (!data || typeof data !== 'object') return undefined;
+    const code = String(data.code || data.error || '').toUpperCase();
+    const status = String(data.status || '').toLowerCase();
+    const isTwoFa = code === 'SESSION_PASSWORD_NEEDED'
+      || Boolean(data.two_fa_required)
+      || status === 'two_fa_required';
+    if (!isTwoFa) return undefined;
+    const pendingToken = String(data.pending_token || data.two_fa_pending_token || '').trim();
+    const hint = String(data.hint || '').trim();
+    if (!pendingToken) return undefined;
+    this.pending2FAToken = pendingToken;
+    this.pending2FAHint = hint;
+    this.pending2FAServerUrl = serverUrl;
+    this.emit({
+      '@type': 'updateAuthorizationState',
+      authorizationState: 'authorizationStateWaitPassword',
+      hint,
+    });
+    return { required: true, pendingToken, hint };
+  }
+
+  public async verifyTwoFactorLogin(
+    password: string,
+    pendingTokenOverride?: string,
+    serverUrlOverride?: string,
+  ): Promise<GoUser> {
+    const pendingToken = (pendingTokenOverride || this.pending2FAToken || '').trim();
+    if (!pendingToken) {
+      throw new FdbApiError('两步验证会话已失效，请重新登录', 400, 'SESSION_PASSWORD_EXPIRED');
+    }
+    const targetServerUrl = serverUrlOverride || this.pending2FAServerUrl;
     this.isSigningOut = false;
     this.voluntaryLogoutInFlight = false;
-    // Never poison localStorage with an unreachable serverUrl before login succeeds!
     const res = await this.apiFetch<{
       token: string;
+      refresh_token?: string;
       session_id?: string;
       user: GoUser;
       settings?: any;
-    }>('/api/v1/auth/login', {
+    }>('/api/v1/auth/2fa/verify', {
       method: 'POST',
       body: JSON.stringify({
-        login: creds.username.trim(),
-        username: creds.username.trim(),
-        password: creds.password,
+        pending_token: pendingToken,
+        password,
         device_flag: 1,
         install_id: getOrCreateInstallId(),
         platform: getPlatformTag(),
         device_name: isTauriRuntime() ? '发电报桌面端' : '发电报网页端',
       }),
-    }, creds.serverUrl);
+    }, targetServerUrl);
 
-    if (creds.serverUrl) {
-      setServerBaseUrl(creds.serverUrl);
+    this.clearPending2FA();
+    if (targetServerUrl) {
+      setServerBaseUrl(targetServerUrl);
     }
     fdbFeatureFlags.setCurrentRole(res.user.role);
     if (res.settings) {
@@ -2749,6 +2795,74 @@ class FdbClient {
     this.saveAuthToStorage(res.token, res.user, res.session_id);
     this.finishAuthenticatedBootstrap(res.user);
     return res.user;
+  }
+
+  public async login(creds: AuthCredentials): Promise<GoUser> {
+    this.isSigningOut = false;
+    this.voluntaryLogoutInFlight = false;
+    this.clearPending2FA();
+    // Never poison localStorage with an unreachable serverUrl before login succeeds!
+    let res: {
+      token?: string;
+      session_id?: string;
+      user?: GoUser;
+      settings?: any;
+      two_fa_required?: boolean;
+      pending_token?: string;
+      hint?: string;
+      code?: string;
+      error?: string;
+    };
+    try {
+      res = await this.apiFetch<typeof res>('/api/v1/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          login: creds.username.trim(),
+          username: creds.username.trim(),
+          password: creds.password,
+          device_flag: 1,
+          install_id: getOrCreateInstallId(),
+          platform: getPlatformTag(),
+          device_name: isTauriRuntime() ? '发电报桌面端' : '发电报网页端',
+        }),
+      }, creds.serverUrl);
+    } catch (err: any) {
+      const challenge = this.handleTwoFaChallengePayload(err?.data, creds.serverUrl);
+      if (challenge) {
+        throw new FdbApiError('SESSION_PASSWORD_NEEDED', 401, 'SESSION_PASSWORD_NEEDED', {
+          ...(err?.data || {}),
+          two_fa_required: true,
+          pending_token: challenge.pendingToken,
+          hint: challenge.hint,
+        });
+      }
+      throw err;
+    }
+
+    const bodyChallenge = this.handleTwoFaChallengePayload(res, creds.serverUrl);
+    if (bodyChallenge) {
+      throw new FdbApiError('SESSION_PASSWORD_NEEDED', 401, 'SESSION_PASSWORD_NEEDED', {
+        ...res,
+        two_fa_required: true,
+        pending_token: bodyChallenge.pendingToken,
+        hint: bodyChallenge.hint,
+      });
+    }
+
+    if (creds.serverUrl) {
+      setServerBaseUrl(creds.serverUrl);
+    }
+    const user = res.user!;
+    fdbFeatureFlags.setCurrentRole(user.role);
+    if (res.settings) {
+      if (res.settings.anti_recall_policy) {
+        this.antiRecallPolicy = res.settings.anti_recall_policy;
+      }
+      fdbFeatureFlags.applyServerSettings(res.settings);
+    }
+    this.saveAuthToStorage(res.token!, user, res.session_id);
+    this.finishAuthenticatedBootstrap(user);
+    return user;
   }
 
   public async sendRegisterSmsCode(
@@ -2792,43 +2906,74 @@ class FdbClient {
   }): Promise<GoUser> {
     this.isSigningOut = false;
     this.voluntaryLogoutInFlight = false;
+    this.clearPending2FA();
     const cleanPhone = params.phone.trim();
     const cleanCode = params.code.trim();
     const cleanInvite = (params.inviteCode || '').trim();
-    const res = await this.apiFetch<{
-      token: string;
+    let res: {
+      token?: string;
       session_id?: string;
-      user: GoUser;
+      user?: GoUser;
       settings?: any;
       is_new_user?: boolean;
-    }>('/api/v1/auth/sms/login-or-register', {
-      method: 'POST',
-      body: JSON.stringify({
-        phone: cleanPhone,
-        code: cleanCode,
-        sms_code: cleanCode,
-        invite_code: cleanInvite || undefined,
-        nickname: (params.nickname || '').trim() || undefined,
-        device_flag: 1,
-        install_id: getOrCreateInstallId(),
-        platform: getPlatformTag(),
-        device_name: isTauriRuntime() ? '发电报桌面端' : '发电报网页端',
-      }),
-    }, params.serverUrl);
+      two_fa_required?: boolean;
+      pending_token?: string;
+      hint?: string;
+      code?: string;
+      error?: string;
+    };
+    try {
+      res = await this.apiFetch<typeof res>('/api/v1/auth/sms/login-or-register', {
+        method: 'POST',
+        body: JSON.stringify({
+          phone: cleanPhone,
+          code: cleanCode,
+          sms_code: cleanCode,
+          invite_code: cleanInvite || undefined,
+          nickname: (params.nickname || '').trim() || undefined,
+          device_flag: 1,
+          install_id: getOrCreateInstallId(),
+          platform: getPlatformTag(),
+          device_name: isTauriRuntime() ? '发电报桌面端' : '发电报网页端',
+        }),
+      }, params.serverUrl);
+    } catch (err: any) {
+      const challenge = this.handleTwoFaChallengePayload(err?.data, params.serverUrl);
+      if (challenge) {
+        throw new FdbApiError('SESSION_PASSWORD_NEEDED', 401, 'SESSION_PASSWORD_NEEDED', {
+          ...(err?.data || {}),
+          two_fa_required: true,
+          pending_token: challenge.pendingToken,
+          hint: challenge.hint,
+        });
+      }
+      throw err;
+    }
+
+    const bodyChallenge = this.handleTwoFaChallengePayload(res, params.serverUrl);
+    if (bodyChallenge) {
+      throw new FdbApiError('SESSION_PASSWORD_NEEDED', 401, 'SESSION_PASSWORD_NEEDED', {
+        ...res,
+        two_fa_required: true,
+        pending_token: bodyChallenge.pendingToken,
+        hint: bodyChallenge.hint,
+      });
+    }
 
     if (params.serverUrl) {
       setServerBaseUrl(params.serverUrl);
     }
-    fdbFeatureFlags.setCurrentRole(res.user.role);
+    const user = res.user!;
+    fdbFeatureFlags.setCurrentRole(user.role);
     if (res.settings) {
       if (res.settings.anti_recall_policy) {
         this.antiRecallPolicy = res.settings.anti_recall_policy;
       }
       fdbFeatureFlags.applyServerSettings(res.settings);
     }
-    this.saveAuthToStorage(res.token, res.user, res.session_id);
-    this.finishAuthenticatedBootstrap(res.user);
-    return res.user;
+    this.saveAuthToStorage(res.token!, user, res.session_id);
+    this.finishAuthenticatedBootstrap(user);
+    return user;
   }
 
   public async register(creds: AuthCredentials): Promise<GoUser> {
@@ -2907,6 +3052,8 @@ class FdbClient {
   public async pollQrLoginStatus(token: string, serverUrl?: string): Promise<{
     status: string;
     user?: GoUser;
+    pendingToken?: string;
+    hint?: string;
   }> {
     let res: {
       status?: string;
@@ -2914,6 +3061,11 @@ class FdbClient {
       session_id?: string;
       user?: GoUser;
       settings?: any;
+      two_fa_required?: boolean;
+      pending_token?: string;
+      hint?: string;
+      code?: string;
+      error?: string;
     };
     try {
       res = await this.apiFetch(
@@ -2921,16 +3073,37 @@ class FdbClient {
         { method: 'GET' },
         serverUrl,
       );
-    } catch (err) {
+    } catch (err: any) {
+      const challenge = this.handleTwoFaChallengePayload(err?.data, serverUrl);
+      if (challenge) {
+        return { status: 'two_fa_required', pendingToken: challenge.pendingToken, hint: challenge.hint };
+      }
       if (err instanceof FdbApiError && err.status === 404) {
-        res = await this.apiFetch(
-          `/api/v1/auth/qr/${encodeURIComponent(token)}`,
-          { method: 'GET' },
-          serverUrl,
-        );
+        try {
+          res = await this.apiFetch(
+            `/api/v1/auth/qr/${encodeURIComponent(token)}`,
+            { method: 'GET' },
+            serverUrl,
+          );
+        } catch (fallbackErr: any) {
+          const fallbackChallenge = this.handleTwoFaChallengePayload(fallbackErr?.data, serverUrl);
+          if (fallbackChallenge) {
+            return {
+              status: 'two_fa_required',
+              pendingToken: fallbackChallenge.pendingToken,
+              hint: fallbackChallenge.hint,
+            };
+          }
+          throw fallbackErr;
+        }
       } else {
         throw err;
       }
+    }
+
+    const bodyChallenge = this.handleTwoFaChallengePayload(res, serverUrl);
+    if (bodyChallenge) {
+      return { status: 'two_fa_required', pendingToken: bodyChallenge.pendingToken, hint: bodyChallenge.hint };
     }
 
     const status = String(res?.status || 'pending').toLowerCase();
@@ -2941,6 +3114,7 @@ class FdbClient {
     ) {
       this.isSigningOut = false;
       this.voluntaryLogoutInFlight = false;
+      this.clearPending2FA();
       if (serverUrl) {
         setServerBaseUrl(serverUrl);
       }
@@ -4864,6 +5038,181 @@ class FdbClient {
       case 'sticker_pack.deleted': {
         invalidateRemoteStickerPacksCache();
         this.enqueueEmit({ '@type': 'updateStickerSets' });
+        break;
+      }
+
+      case 'message.reactions_updated': {
+        const payload = evt.payload || {};
+        const channelId = String(evt.channel_id || payload.channel_id || '').trim();
+        const channelType = Number(evt.channel_type ?? payload.channel_type ?? (channelId.startsWith('g_') ? 2 : 1));
+        const normalizedEvt: GoWSEvent = {
+          ...evt,
+          channel_id: channelId || evt.channel_id,
+          channel_type: channelType,
+        };
+        const { tgChatId } = this.resolveTgChatIdFromEvent(normalizedEvt);
+        const goMsgId = String(payload.message_id || payload.target_msg_id || payload.target_message_id || '').trim();
+        const srvMsgId = Number(payload.tg_msg_id || 0);
+        const tgMsgId = goMsgId
+          ? goMsgIdToTgNum(tgChatId, goMsgId, undefined, srvMsgId > 0 ? srvMsgId : undefined)
+          : (Number.isSafeInteger(srvMsgId) && srvMsgId > 0 ? srvMsgId : 0);
+        if (tgMsgId <= 0) break;
+        const rawReactions = payload.reactions;
+        const grouped: Record<string, string[]> = {};
+        if (Array.isArray(rawReactions)) {
+          for (const item of rawReactions) {
+            const em = String(item?.emoji || '').trim();
+            const uid = String(item?.uid || item?.user_uid || '').trim();
+            if (!em || !uid) continue;
+            if (!grouped[em]) grouped[em] = [];
+            if (!grouped[em].includes(uid)) grouped[em].push(uid);
+          }
+        } else if (rawReactions && typeof rawReactions === 'object') {
+          for (const [em, rawUids] of Object.entries(rawReactions)) {
+            if (!Array.isArray(rawUids)) continue;
+            const uids = rawUids.map((u) => String(u || '').trim()).filter(Boolean);
+            if (uids.length) grouped[em] = uids;
+          }
+        }
+        this.applyReactionsMap(tgChatId, tgMsgId, grouped);
+        break;
+      }
+
+      case 'group.deleted': {
+        const groupId = String(evt.payload?.group_id || evt.channel_id || '').trim();
+        if (!groupId) break;
+        const tgChatId = goGroupIdToTgId(groupId);
+        this.groupsById.delete(groupId);
+        this.messagesByChatTgId.delete(tgChatId);
+        this.emit({
+          '@type': 'updateChat',
+          id: tgChatId,
+          chat: { isForbidden: true, isNotJoined: true },
+          noTopChatsRequest: true,
+        });
+        this.emit({
+          '@type': 'updateChatLeave',
+          id: tgChatId,
+        });
+        break;
+      }
+
+      case 'pin.updated': {
+        const payload = evt.payload || {};
+        const rawChId = String(
+          (evt.channel_id && (evt.channel_id.startsWith('p:') || evt.channel_id.startsWith('g_')))
+            ? evt.channel_id
+            : (payload.channel_id || evt.channel_id || ''),
+        ).trim();
+        const chType = Number(payload.channel_type ?? evt.channel_type ?? (rawChId.startsWith('g_') ? 2 : 1));
+        const normalizedEvt: GoWSEvent = {
+          ...evt,
+          channel_id: rawChId || evt.channel_id,
+          channel_type: chType,
+        };
+        const { tgChatId } = this.resolveTgChatIdFromEvent(normalizedEvt);
+        const action = String(payload.action || '').toLowerCase();
+        const isPinned = action === 'pin'
+          ? true
+          : (action === 'unpin' || action === 'unpin_all'
+            ? false
+            : Boolean(payload.is_pinned ?? payload.pinned));
+        const rawGoIds: string[] = Array.isArray(payload.message_ids)
+          ? payload.message_ids.map((id: any) => String(id || '').trim()).filter(Boolean)
+          : (payload.message_id ? [String(payload.message_id).trim()] : []);
+        const rawTgIds: number[] = Array.isArray(payload.tg_msg_ids)
+          ? payload.tg_msg_ids.map((id: any) => Number(id || 0)).filter((n: number) => Number.isSafeInteger(n) && n > 0)
+          : (Number(payload.tg_msg_id || 0) > 0 ? [Number(payload.tg_msg_id)] : []);
+        const messageIds: number[] = [];
+        rawGoIds.forEach((goId, idx) => {
+          const srvId = rawTgIds[idx];
+          const num = goMsgIdToTgNum(tgChatId, goId, undefined, srvId && srvId > 0 ? srvId : undefined);
+          if (num > 0 && !messageIds.includes(num)) messageIds.push(num);
+        });
+        if (rawGoIds.length === 0 && rawTgIds.length > 0) {
+          rawTgIds.forEach((n) => {
+            if (!messageIds.includes(n)) messageIds.push(n);
+          });
+        }
+        const chatCache = this.messagesByChatTgId.get(tgChatId);
+        if (messageIds.length === 0 && !isPinned && chatCache) {
+          chatCache.forEach((msg, id) => {
+            if (msg.isPinned) {
+              messageIds.push(id);
+            }
+          });
+        }
+        if (chatCache) {
+          messageIds.forEach((id) => {
+            const cached = chatCache.get(id);
+            if (cached) cached.isPinned = isPinned;
+          });
+        }
+        this.emit({
+          '@type': 'updatePinnedIds',
+          chatId: tgChatId,
+          isPinned,
+          messageIds,
+        });
+        break;
+      }
+
+      case 'channel.theme_updated': {
+        const payload = evt.payload || {};
+        const channelId = String(payload.channel_id || evt.channel_id || '').trim();
+        const channelType = Number(payload.channel_type ?? evt.channel_type ?? (channelId.startsWith('g_') ? 2 : 1));
+        if (!channelId) break;
+        const normalizedEvt: GoWSEvent = {
+          ...evt,
+          channel_id: channelId,
+          channel_type: channelType,
+        };
+        const { tgChatId } = this.resolveTgChatIdFromEvent(normalizedEvt);
+        const emoticon = String(payload.theme_emoticon ?? payload.emoticon ?? '').trim();
+        const peerTheme = emoticon ? { type: 'emoticon' as const, emoticon } : undefined;
+        this.emit({
+          '@type': 'updateChatFullInfo',
+          id: tgChatId,
+          fullInfo: { peerTheme },
+        });
+        this.emit({
+          '@type': 'updatePeerTheme',
+          id: tgChatId,
+          peerTheme,
+        });
+        break;
+      }
+
+      case 'scheduled.sent': {
+        const payload = evt.payload || {};
+        const channelId = String(payload.channel_id || evt.channel_id || '').trim();
+        const channelType = Number(payload.channel_type ?? evt.channel_type ?? (channelId.startsWith('g_') ? 2 : 1));
+        const normalizedEvt: GoWSEvent = {
+          ...evt,
+          channel_id: channelId || evt.channel_id,
+          channel_type: channelType,
+        };
+        const { tgChatId } = this.resolveTgChatIdFromEvent(normalizedEvt);
+        const rawSchedId = String(payload.scheduled_id || payload.id || '').trim();
+        const schedGoId = rawSchedId
+          ? (rawSchedId.startsWith('sched_') ? rawSchedId : `sched_${rawSchedId}`)
+          : '';
+        const schedTgId = schedGoId
+          ? goMsgIdToTgNum(tgChatId, schedGoId)
+          : Number(payload.scheduled_tg_msg_id || 0);
+        const newGoId = String(payload.message_id || '').trim();
+        const srvNewTgId = Number(payload.tg_msg_id || 0);
+        const newTgId = newGoId
+          ? goMsgIdToTgNum(tgChatId, newGoId, undefined, srvNewTgId > 0 ? srvNewTgId : undefined)
+          : (Number.isSafeInteger(srvNewTgId) && srvNewTgId > 0 ? srvNewTgId : 0);
+        if (schedTgId > 0) {
+          this.emit({
+            '@type': 'deleteScheduledMessages',
+            chatId: tgChatId,
+            ids: [schedTgId],
+            ...(newTgId > 0 ? { newIds: [newTgId] } : {}),
+          });
+        }
         break;
       }
 

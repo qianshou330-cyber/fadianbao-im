@@ -28,6 +28,7 @@ import './FdbAuth.scss';
 
 type StateProps = {
   authState: GlobalState['auth']['state'];
+  authHint?: string;
 };
 
 function isLikelyNetworkError(err: any): boolean {
@@ -39,9 +40,15 @@ function formatFriendlyError(err: any): string {
   if (err?.code === 'ACCOUNT_FROZEN') {
     return '账号已冻结，请联系客服解冻';
   }
+  if (err?.code === 'PASSWORD_HASH_INVALID') {
+    return '二步验证密码错误，请重新输入';
+  }
   const raw = String(err?.message || '').trim();
   if (raw.includes('ACCOUNT_FROZEN')) {
     return '账号已冻结，请联系客服解冻';
+  }
+  if (raw.includes('PASSWORD_HASH_INVALID')) {
+    return '二步验证密码错误，请重新输入';
   }
   if (isLikelyNetworkError(err)) {
     return '网络连接异常，请检查网络状态后重试';
@@ -69,7 +76,7 @@ function maskCnPhone(cleanPhone: string): string {
 
 const DEFAULT_LOGIN_LOGO_TGS_PATH = './fdb-logo.tgs';
 
-const Auth = (_props: StateProps) => {
+const Auth = ({ authState, authHint }: StateProps) => {
   const {
     isAllowed,
     registrationMode,
@@ -113,6 +120,11 @@ const Auth = (_props: StateProps) => {
   const [authMode, setAuthMode] = useState<'sms' | 'password' | 'qr'>('sms');
   const [smsStep, setSmsStep] = useState<'phone' | 'code'>('phone');
   const [passwordSubMode, setPasswordSubMode] = useState<'login' | 'register'>('login');
+
+  // 2FA cloud password step (triggered by 401 SESSION_PASSWORD_NEEDED)
+  const [twoFaRequired, setTwoFaRequired] = useState(false);
+  const [twoFaHint, setTwoFaHint] = useState('');
+  const [twoFaPassword, setTwoFaPassword] = useState('');
 
   // QR code login flow state
   const [qrToken, setQrToken] = useState('');
@@ -314,6 +326,14 @@ const Auth = (_props: StateProps) => {
       });
     } catch (err: any) {
       lastSubmittedCodeRef.current = '';
+      if (err?.code === 'SESSION_PASSWORD_NEEDED' || err?.data?.two_fa_required) {
+        setTwoFaRequired(true);
+        setTwoFaHint(String(err?.data?.hint || fdbClient.pending2FAHint || ''));
+        setTwoFaPassword('');
+        setErrorMsg('');
+        setIsNetError(false);
+        return;
+      }
       setIsNetError(isLikelyNetworkError(err));
       setErrorMsg(formatFriendlyError(err));
     } finally {
@@ -368,6 +388,14 @@ const Auth = (_props: StateProps) => {
           serverUrl: activeServer,
         });
       } catch (err: any) {
+        if (err?.code === 'SESSION_PASSWORD_NEEDED' || err?.data?.two_fa_required) {
+          setTwoFaRequired(true);
+          setTwoFaHint(String(err?.data?.hint || fdbClient.pending2FAHint || ''));
+          setTwoFaPassword('');
+          setErrorMsg('');
+          setIsNetError(false);
+          return;
+        }
         setIsNetError(isLikelyNetworkError(err));
         setErrorMsg(formatFriendlyError(err));
       } finally {
@@ -409,6 +437,41 @@ const Auth = (_props: StateProps) => {
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  const handleTwoFaSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting) return;
+    if (!twoFaPassword) {
+      setErrorMsg('请输入二步验证密码');
+      return;
+    }
+    setErrorMsg('');
+    setIsNetError(false);
+    setIsSubmitting(true);
+    try {
+      await fdbClient.verifyTwoFactorLogin(twoFaPassword, undefined, getServerBaseUrl());
+      setTwoFaRequired(false);
+      setTwoFaPassword('');
+    } catch (err: any) {
+      setIsNetError(isLikelyNetworkError(err));
+      setErrorMsg(formatFriendlyError(err));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleCancelTwoFa = () => {
+    fdbClient.clearPending2FA();
+    setTwoFaRequired(false);
+    setTwoFaHint('');
+    setTwoFaPassword('');
+    setErrorMsg('');
+    setIsNetError(false);
+    fdbClient.emit({
+      '@type': 'updateAuthorizationState',
+      authorizationState: 'authorizationStateWaitPhoneNumber',
+    });
   };
 
   const loadQrLoginToken = async () => {
@@ -466,7 +529,7 @@ const Auth = (_props: StateProps) => {
   }, [authMode, qrStatus, qrUrl]);
 
   useEffect(() => {
-    if (authMode !== 'qr' || qrStatus !== 'ready' || !qrToken) return undefined;
+    if (authMode !== 'qr' || qrStatus !== 'ready' || !qrToken || twoFaRequired) return undefined;
     let stopped = false;
     let pollingInFlight = false;
     const timer = window.setInterval(() => {
@@ -475,6 +538,14 @@ const Auth = (_props: StateProps) => {
       void fdbClient.pollQrLoginStatus(qrToken, getServerBaseUrl())
         .then((res) => {
           if (stopped) return;
+          if (res.status === 'two_fa_required') {
+            setTwoFaRequired(true);
+            setTwoFaHint(String(res.hint || fdbClient.pending2FAHint || ''));
+            setTwoFaPassword('');
+            setErrorMsg('');
+            setIsNetError(false);
+            return;
+          }
           if (res.status === 'expired' || res.status === 'invalid' || res.status === 'consumed') {
             setQrStatus('expired');
           }
@@ -494,7 +565,7 @@ const Auth = (_props: StateProps) => {
       pollingInFlight = false;
       window.clearInterval(timer);
     };
-  }, [authMode, qrStatus, qrToken]);
+  }, [authMode, qrStatus, qrToken, twoFaRequired]);
 
   const switchToPasswordMode = () => {
     setAuthMode('password');
@@ -523,6 +594,8 @@ const Auth = (_props: StateProps) => {
     }
   }, [allowQrLogin, authMode]);
 
+  const isTwoFaStep = twoFaRequired || authState === 'authorizationStateWaitPassword';
+  const effectiveTwoFaHint = twoFaHint || authHint || fdbClient.pending2FAHint || '';
   const cleanPhonePreview = normalizeCnPhone(phone);
 
   return (
@@ -553,25 +626,89 @@ const Auth = (_props: StateProps) => {
         </div>
 
         <h1 className="FdbAuth__title">
-          {authMode === 'sms' && smsStep === 'code'
-            ? '输入验证码'
-            : (authMode === 'qr' ? '扫码登录发电报' : '发电报')}
+          {isTwoFaStep
+            ? '两步验证'
+            : (authMode === 'sms' && smsStep === 'code'
+              ? '输入验证码'
+              : (authMode === 'qr' ? '扫码登录发电报' : '发电报'))}
         </h1>
         <p className="FdbAuth__subtitle">
-          {authMode === 'qr'
-            ? '使用手机端「发电报」扫描下方二维码快捷安全登录'
-            : (authMode === 'sms'
-              ? (smsStep === 'phone'
-                ? '输入手机号快捷登录，未注册将自动创建账号'
-                : (deliveryChannel === 'app'
-                  ? '验证码已发送至您已登录设备的「发电报」服务通知，请打开原设备查看'
-                  : `已发送 6 位短信验证码至 +86 ${maskCnPhone(cleanPhonePreview)}`))
-              : (passwordSubMode === 'register' && canPasswordRegister
-                ? '创建您的发电报专属账号'
-                : '管理员与老用户账号密码登录'))}
+          {isTwoFaStep
+            ? '您的账号已开启两步验证，请输入云端二步验证密码完成登录'
+            : (authMode === 'qr'
+              ? '使用手机端「发电报」扫描下方二维码快捷安全登录'
+              : (authMode === 'sms'
+                ? (smsStep === 'phone'
+                  ? '输入手机号快捷登录，未注册将自动创建账号'
+                  : (deliveryChannel === 'app'
+                    ? '验证码已发送至您已登录设备的「发电报」服务通知，请打开原设备查看'
+                    : `已发送 6 位短信验证码至 +86 ${maskCnPhone(cleanPhonePreview)}`))
+                : (passwordSubMode === 'register' && canPasswordRegister
+                  ? '创建您的发电报专属账号'
+                  : '管理员与老用户账号密码登录')))}
         </p>
 
-        {authMode === 'sms' && smsStep === 'phone' && (
+        {isTwoFaStep && (
+          <form className="FdbAuth__form" onSubmit={handleTwoFaSubmit} data-testid="auth-2fa-form">
+            {effectiveTwoFaHint && (
+              <div className="FdbAuth__appOtpBanner">
+                <div className="FdbAuth__appOtpTitle">密码提示</div>
+                <div className="FdbAuth__appOtpDesc">{effectiveTwoFaHint}</div>
+              </div>
+            )}
+            <div className="FdbAuth__field">
+              <label className="FdbAuth__label" htmlFor="fdb-2fa-password">
+                二步验证密码
+              </label>
+              <input
+                id="fdb-2fa-password"
+                name="twoFaPassword"
+                type="password"
+                autoComplete="current-password"
+                className="FdbAuth__input"
+                placeholder={effectiveTwoFaHint ? `提示：${effectiveTwoFaHint}` : '请输入二步验证密码'}
+                value={twoFaPassword}
+                data-testid="auth-2fa-password"
+                onInput={(e) => {
+                  setTwoFaPassword((e.target as HTMLInputElement).value);
+                  if (errorMsg) {
+                    setErrorMsg('');
+                    setIsNetError(false);
+                  }
+                }}
+                disabled={isSubmitting}
+              />
+            </div>
+
+            {errorMsg && (
+              <div className="FdbAuth__error" role="alert">
+                <div>{errorMsg}</div>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              className="FdbAuth__submit"
+              disabled={isSubmitting || !twoFaPassword}
+              data-testid="auth-2fa-submit"
+            >
+              {isSubmitting ? '正在验证二步密码…' : '验证并登录'}
+            </button>
+
+            <div className="FdbAuth__switchRow">
+              <button
+                type="button"
+                className="FdbAuth__linkBtn"
+                onClick={handleCancelTwoFa}
+                disabled={isSubmitting}
+              >
+                返回重新登录
+              </button>
+            </div>
+          </form>
+        )}
+
+        {!isTwoFaStep && authMode === 'sms' && smsStep === 'phone' && (
           <form className="FdbAuth__form" onSubmit={handleSmsPhoneSubmit}>
             <div className="FdbAuth__field">
               <label className="FdbAuth__label" htmlFor="fdb-phone">
@@ -670,7 +807,7 @@ const Auth = (_props: StateProps) => {
           </form>
         )}
 
-        {authMode === 'sms' && smsStep === 'code' && (
+        {!isTwoFaStep && authMode === 'sms' && smsStep === 'code' && (
           <form className="FdbAuth__form" onSubmit={handleSmsCodeSubmit}>
             <div className="FdbAuth__phonePill">
               <span className="FdbAuth__phonePillNum">+86 {maskCnPhone(cleanPhonePreview)}</span>
@@ -786,7 +923,7 @@ const Auth = (_props: StateProps) => {
           </form>
         )}
 
-        {authMode === 'password' && (
+        {!isTwoFaStep && authMode === 'password' && (
           <form className="FdbAuth__form" onSubmit={handlePasswordSubmit}>
             {canPasswordRegister && (
               <div className="FdbAuth__tabs" role="tablist">
@@ -939,7 +1076,7 @@ const Auth = (_props: StateProps) => {
           </form>
         )}
 
-        {allowQrLogin && authMode === 'qr' && (
+        {!isTwoFaStep && allowQrLogin && authMode === 'qr' && (
           <div className="FdbAuth__qrPanel" data-testid="auth-qr-panel">
             <div className="FdbAuth__qrBox">
               <div ref={qrCanvasRef} className="FdbAuth__qrCanvas" />
@@ -1084,6 +1221,7 @@ export default memo(withGlobal(
   (global): Complete<StateProps> => {
     return {
       authState: global.auth.state,
+      authHint: global.auth.hint,
     };
   },
 )(Auth));

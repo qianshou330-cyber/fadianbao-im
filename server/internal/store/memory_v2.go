@@ -98,6 +98,11 @@ func (m *MemoryStore) CreatePoll(_ context.Context, poll *models.Poll) error {
 	if optMetaJSON == "" || optMetaJSON == "null" {
 		optMetaJSON = "{}"
 	}
+	for i, opt := range poll.Options {
+		if opt.MediaJSON != "" || opt.LinkURL != "" || opt.EntitiesJSON != "" {
+			optMetaJSON = mergePollOptionMeta(optMetaJSON, i, opt)
+		}
+	}
 	poll.OptionMetaJSON = optMetaJSON
 	cp := *poll
 	if poll.CloseDate != nil {
@@ -149,22 +154,27 @@ func (m *MemoryStore) computePollLocked(pollID string) (*models.Poll, error) {
 			addedAt = &t
 		}
 		cp.Options[i] = models.PollOption{
-			Index:     opt.Index,
-			Text:      opt.Text,
-			VoterUIDs: []string{},
-			VoteCount: 0,
-			AddedBy:   opt.AddedBy,
-			AddedAt:   addedAt,
-			MediaJSON: opt.MediaJSON,
-			LinkURL:   opt.LinkURL,
+			Index:        opt.Index,
+			Text:         opt.Text,
+			EntitiesJSON: opt.EntitiesJSON,
+			VoterUIDs:    []string{},
+			VoteCount:    0,
+			AddedBy:      opt.AddedBy,
+			AddedAt:      addedAt,
+			MediaJSON:    opt.MediaJSON,
+			LinkURL:      opt.LinkURL,
 		}
 		idxToPos[opt.Index] = i
 	}
 	applyPollOptionMeta(&cp)
 	votesByUser := m.pollVotes[pollID]
-	cp.TotalVoters = len(votesByUser)
 	cp.UserVotes = make(map[string][]int, len(votesByUser))
+	voterCount := 0
 	for uid, indices := range votesByUser {
+		if len(indices) == 0 {
+			continue
+		}
+		voterCount++
 		cp.UserVotes[uid] = append([]int(nil), indices...)
 		for _, idx := range indices {
 			if pos, ok := idxToPos[idx]; ok {
@@ -175,6 +185,7 @@ func (m *MemoryStore) computePollLocked(pollID string) (*models.Poll, error) {
 			}
 		}
 	}
+	cp.TotalVoters = voterCount
 	if !cp.IsAnonymous && m.pollVoteRecords != nil && len(m.pollVoteRecords[pollID]) > 0 {
 		cp.VoteRecords = append([]models.PollVoteRecord(nil), m.pollVoteRecords[pollID]...)
 	}
@@ -212,6 +223,12 @@ func (m *MemoryStore) VotePoll(_ context.Context, pollID, userUID string, option
 	for _, opt := range p.Options {
 		validIndices[opt.Index] = true
 	}
+	for _, idx := range optionIndices {
+		if !validIndices[idx] {
+			out, _ := m.computePollLocked(pollID)
+			return out, ErrPollOptionInvalid
+		}
+	}
 	// Remove previous vote records for userUID
 	kept := make([]models.PollVoteRecord, 0, len(m.pollVoteRecords[pollID]))
 	for _, rec := range m.pollVoteRecords[pollID] {
@@ -241,7 +258,11 @@ func (m *MemoryStore) VotePoll(_ context.Context, pollID, userUID string, option
 				}
 			}
 		}
-		m.pollVotes[pollID][userUID] = clean
+		if len(clean) == 0 {
+			delete(m.pollVotes[pollID], userUID)
+		} else {
+			m.pollVotes[pollID][userUID] = clean
+		}
 		m.pollVoteRecords[pollID] = kept
 	}
 	return m.computePollLocked(pollID)

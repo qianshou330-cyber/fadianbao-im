@@ -280,6 +280,7 @@ func (s *Server) handlePutGroupWelcomeMessages(w http.ResponseWriter, r *http.Re
 			return
 		}
 		list, _ := s.store.ListGroupWelcomeMessages(r.Context(), gid)
+		s.broadcastGroupWelcomeUpdated(r.Context(), gid, claims.UID, list)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": wm, "messages": list})
 		return
 	}
@@ -329,7 +330,31 @@ func (s *Server) handlePutGroupWelcomeMessages(w http.ResponseWriter, r *http.Re
 		}
 	}
 	list, _ := s.store.ListGroupWelcomeMessages(r.Context(), gid)
+	s.broadcastGroupWelcomeUpdated(r.Context(), gid, claims.UID, list)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "messages": list})
+}
+
+func (s *Server) broadcastGroupWelcomeUpdated(ctx context.Context, groupID, actorUID string, list []models.GroupWelcomeMessage) {
+	if s.hub == nil || groupID == "" {
+		return
+	}
+	grp, err := s.store.GetGroup(ctx, groupID)
+	if err != nil || grp == nil {
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"group_id": groupID,
+		"actor":    actorUID,
+		"count":    len(list),
+	})
+	s.hub.PushToUIDs(grp.MemberUIDs, wshub.Event{
+		Type:        "group.welcome_updated",
+		ChannelID:   groupID,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     actorUID,
+		Payload:     payload,
+		Timestamp:   time.Now().UnixMilli(),
+	})
 }
 
 func buildWelcomePayloadJSON(text string, entities []any, payload map[string]any, rawJSON string) (string, error) {
@@ -402,6 +427,7 @@ func (s *Server) handleDeleteGroupWelcomeMessage(w http.ResponseWriter, r *http.
 		return
 	}
 	list, _ := s.store.ListGroupWelcomeMessages(r.Context(), gid)
+	s.broadcastGroupWelcomeUpdated(r.Context(), gid, claims.UID, list)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "messages": list})
 }
 
@@ -419,6 +445,7 @@ func (s *Server) handleDeleteAllGroupWelcomeMessages(w http.ResponseWriter, r *h
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.broadcastGroupWelcomeUpdated(r.Context(), gid, claims.UID, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "messages": []models.GroupWelcomeMessage{}})
 }
 
@@ -516,15 +543,17 @@ func (s *Server) handleGetAccount2FA(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil || pw == nil || !pw.Enabled || len(pw.Verifier) == 0 {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"enabled": false,
-			"hint":    "",
+			"enabled":      false,
+			"has_password": false,
+			"hint":         "",
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":    true,
-		"hint":       pw.Hint,
-		"updated_at": pw.UpdatedAt.UTC().Format(time.RFC3339),
+		"enabled":      true,
+		"has_password": true,
+		"hint":         pw.Hint,
+		"updated_at":   pw.UpdatedAt.UTC().Format(time.RFC3339),
 	})
 }
 
@@ -535,14 +564,10 @@ func (s *Server) handleUpdateAccount2FA(w http.ResponseWriter, r *http.Request) 
 		NewPassword     string `json:"new_password"`
 		Hint            string `json:"hint"`
 		Disable         bool   `json:"disable"`
+		CheckOnly       bool   `json:"check_only"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
-		return
-	}
-	// R25-SRV-09: Fail-closed — unconfirmed or sessionless JWT MUST NOT enable, change, or disable 2FA!
-	if _, code, errMsg := s.requireConfirmedActiveSession(r.Context(), claims, "未确认的新设备无权修改二步验证密码，请先在已确认的旧设备上确认此设备"); code != 0 {
-		writeErr(w, code, errMsg)
 		return
 	}
 	existing, err := s.store.GetUser2FAPassword(r.Context(), claims.UID)
@@ -551,6 +576,27 @@ func (s *Server) handleUpdateAccount2FA(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	hasExisting := err == nil && existing != nil && existing.Enabled && len(existing.Verifier) > 0
+	if req.CheckOnly {
+		if !hasExisting {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "valid": true, "enabled": false, "has_password": false})
+			return
+		}
+		if strings.TrimSpace(req.CurrentPassword) == "" || !models.VerifyTelegramSRPPlaintextPassword(existing, req.CurrentPassword) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":   "PASSWORD_HASH_INVALID",
+				"code":    "PASSWORD_HASH_INVALID",
+				"message": "当前二步验证密码不正确",
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "valid": true, "enabled": true, "has_password": true})
+		return
+	}
+	// R25-SRV-09: Fail-closed — unconfirmed or sessionless JWT MUST NOT enable, change, or disable 2FA!
+	if _, code, errMsg := s.requireConfirmedActiveSession(r.Context(), claims, "未确认的新设备无权修改二步验证密码，请先在已确认的旧设备上确认此设备"); code != 0 {
+		writeErr(w, code, errMsg)
+		return
+	}
 	if hasExisting {
 		if strings.TrimSpace(req.CurrentPassword) == "" || !models.VerifyTelegramSRPPlaintextPassword(existing, req.CurrentPassword) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
@@ -561,16 +607,47 @@ func (s *Server) handleUpdateAccount2FA(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	if req.Disable || strings.TrimSpace(req.NewPassword) == "" {
+	// SRV-P1-9: ONLY disable/delete 2FA when req.Disable == true (NEVER on empty NewPassword!).
+	if req.Disable {
 		if !hasExisting {
-			writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "hint": ""})
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "has_password": false, "hint": ""})
 			return
 		}
 		if err := s.store.DeleteUser2FAPassword(r.Context(), claims.UID); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "hint": ""})
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "has_password": false, "hint": ""})
+		return
+	}
+	hint := strings.TrimSpace(req.Hint)
+	if utf8.RuneCountInString(hint) > 64 {
+		hint = models.TruncateRunes(hint, 64)
+	}
+	// Hint-only update when Disable == false && NewPassword == ""!
+	if strings.TrimSpace(req.NewPassword) == "" {
+		if !hasExisting {
+			writeErr(w, http.StatusBadRequest, "二步验证密码长度须在 4-128 位之间")
+			return
+		}
+		rec := &models.User2FAPassword{
+			UserUID:  claims.UID,
+			Salt1:    append([]byte(nil), existing.Salt1...),
+			Salt2:    append([]byte(nil), existing.Salt2...),
+			Verifier: append([]byte(nil), existing.Verifier...),
+			Hint:     hint,
+			Enabled:  true,
+		}
+		if err := s.store.UpsertUser2FAPassword(r.Context(), rec); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled":      true,
+			"has_password": true,
+			"hint":         rec.Hint,
+			"updated_at":   rec.UpdatedAt.UTC().Format(time.RFC3339),
+		})
 		return
 	}
 	if len(req.NewPassword) < 4 || len(req.NewPassword) > 128 {
@@ -587,10 +664,6 @@ func (s *Server) handleUpdateAccount2FA(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, "srp verifier generation failed")
 		return
 	}
-	hint := strings.TrimSpace(req.Hint)
-	if utf8.RuneCountInString(hint) > 64 {
-		hint = models.TruncateRunes(hint, 64)
-	}
 	rec := &models.User2FAPassword{
 		UserUID:  claims.UID,
 		Salt1:    salt1,
@@ -604,9 +677,10 @@ func (s *Server) handleUpdateAccount2FA(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":    true,
-		"hint":       rec.Hint,
-		"updated_at": rec.UpdatedAt.UTC().Format(time.RFC3339),
+		"enabled":      true,
+		"has_password": true,
+		"hint":         rec.Hint,
+		"updated_at":   rec.UpdatedAt.UTC().Format(time.RFC3339),
 	})
 }
 
@@ -661,28 +735,36 @@ func (s *Server) SettlePendingGroupCreators(ctx context.Context, now time.Time) 
 		if pendingUID == "" {
 			continue
 		}
-		activeTarget := s.store.IsGroupMember(ctx, g.GroupID, pendingUID) && !s.store.IsGroupBanned(ctx, g.GroupID, pendingUID)
+		targetUID := pendingUID
+		activeTarget := s.store.IsGroupMember(ctx, g.GroupID, targetUID) && !s.store.IsGroupBanned(ctx, g.GroupID, targetUID)
+		if !activeTarget {
+			// Fallback to next eligible active member if original pending successor left or was banned.
+			if nextUID, fErr := s.store.GetFutureGroupCreator(ctx, g.GroupID); fErr == nil && nextUID != "" &&
+				s.store.IsGroupMember(ctx, g.GroupID, nextUID) && !s.store.IsGroupBanned(ctx, g.GroupID, nextUID) {
+				targetUID = nextUID
+				activeTarget = true
+			}
+		}
 		if activeTarget {
 			oldOwner := g.OwnerUID
-			var settleErr error
-			if g.OwnerUID != pendingUID {
-				settleErr = s.store.TransferGroupOwner(ctx, g.GroupID, oldOwner, pendingUID)
-			} else {
-				// Provisional owner-leave succession: 7-day grace window elapsed -> finalize ownership.
-				settleErr = s.store.ClearGroupPendingCreator(ctx, g.GroupID)
+			if oldOwner == targetUID {
+				// Already owned by target: simply clear stale pending marker without emitting self-transfer!
+				_ = s.store.ClearGroupPendingCreator(ctx, g.GroupID)
+				settled++
+				continue
 			}
-			if settleErr == nil {
+			if settleErr := s.store.TransferGroupOwner(ctx, g.GroupID, oldOwner, targetUID); settleErr == nil {
 				_ = s.store.AppendChannelAdminLog(ctx, &models.ChannelAdminLog{
 					GroupID:   g.GroupID,
 					ActorUID:  oldOwner,
 					Action:    "change_creator",
-					TargetUID: pendingUID,
+					TargetUID: targetUID,
 					PrevValue: oldOwner,
-					NewValue:  pendingUID,
+					NewValue:  targetUID,
 				})
-				s.emitGroupCreatorServiceMessage(ctx, g.GroupID, oldOwner, pendingUID, "change_creator")
+				s.emitGroupCreatorServiceMessage(ctx, g.GroupID, oldOwner, targetUID, "change_creator")
 				if upd, uErr := s.store.GetGroup(ctx, g.GroupID); uErr == nil && upd != nil {
-					s.broadcastGroupUpdatedForTarget(ctx, upd, pendingUID)
+					s.broadcastGroupUpdatedForTarget(ctx, upd, targetUID)
 				}
 				settled++
 				continue
@@ -1557,6 +1639,10 @@ func (s *Server) handleDeletePollAnswer(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, http.StatusBadRequest, "该投票已截止")
 			return
 		}
+		if errors.Is(err, store.ErrPollCorrectOptionProtected) {
+			writeErr(w, http.StatusBadRequest, "无法删除测验的正确答案选项")
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "选项不存在")
 			return
@@ -1646,15 +1732,17 @@ func (s *Server) broadcastPollUpdated(ctx context.Context, actorUID string, poll
 	isClosed := poll.IsClosed || (poll.CloseDate != nil && !poll.CloseDate.IsZero() && !time.Now().Before(*poll.CloseDate))
 	if poll.HideResultsUntilClose && !isClosed && poll.CreatorUID != "" && s.hub != nil && targetID != "" {
 		creatorCmd, _ := json.Marshal(map[string]any{
-			"type":    models.MsgTypePollVote,
-			"poll_id": poll.PollID,
-			"poll":    models.SanitizePollForViewer(poll, poll.CreatorUID, ""),
+			"type":     models.MsgTypePollVote,
+			"poll_id":  poll.PollID,
+			"poll":     models.SanitizePollForViewer(poll, poll.CreatorUID, ""),
+			"only_uid": poll.CreatorUID,
 		})
 		s.hub.PushToUIDs([]string{poll.CreatorUID}, wshub.Event{
 			Type:        "message.event",
 			ChannelID:   targetID,
 			ChannelType: poll.ChannelType,
 			FromUID:     actorUID,
+			TargetUID:   poll.CreatorUID,
 			Payload:     creatorCmd,
 			Timestamp:   time.Now().UnixMilli(),
 		})
@@ -2563,24 +2651,35 @@ func (s *Server) handleListAITones(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims := getClaims(r.Context())
-	customTones, err := s.store.ListAIComposeTones(r.Context(), claims.UID)
+	ownTones, err := s.store.ListAIComposeTones(r.Context(), claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	savedTones, _ := s.store.ListSavedAIComposeTones(r.Context(), claims.UID)
 	defaults := defaultAITonesList()
-	combined := make([]any, 0, len(defaults)+len(customTones))
+	customTones := make([]models.AIComposeTone, 0, len(ownTones)+len(savedTones))
+	combined := make([]any, 0, len(defaults)+len(ownTones)+len(savedTones))
 	for _, d := range defaults {
 		combined = append(combined, d)
 	}
-	seenIDs := make(map[int64]bool, len(customTones))
-	for _, ct := range customTones {
+	seenIDs := make(map[int64]bool, len(ownTones)+len(savedTones))
+	for _, ct := range ownTones {
 		seenIDs[ct.ID] = true
+		customTones = append(customTones, ct)
 		combined = append(combined, ct)
+	}
+	for _, st := range savedTones {
+		if seenIDs[st.ID] {
+			continue
+		}
+		seenIDs[st.ID] = true
+		customTones = append(customTones, st)
+		combined = append(combined, st)
 	}
 	if qSlug := strings.TrimSpace(r.URL.Query().Get("slug")); qSlug != "" && !isBuiltinDefaultAIToneKey(qSlug) {
 		if t, tErr := s.store.GetAIComposeToneBySlug(r.Context(), qSlug); tErr == nil && t != nil {
-			if (t.OwnerUID == claims.UID || models.IsAdminRole(claims.Role)) && !seenIDs[t.ID] {
+			if !seenIDs[t.ID] {
 				combined = append(combined, *t)
 			}
 		}
@@ -2669,10 +2768,8 @@ func (s *Server) handleUpdateAITone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "风格不存在")
 		return
 	}
-	if existing.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusNotFound, "风格不存在")
-		return
-	}
+	// WEB-P1-13 / SRV-P1-9: Decode JSON body BEFORE owner check so any authenticated user
+	// can save/unsave a shared tone; field edits still enforce owner/admin check!
 	var req struct {
 		Title         *string `json:"title"`
 		Prompt        *string `json:"prompt"`
@@ -2686,29 +2783,36 @@ func (s *Server) handleUpdateAITone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hasFieldEdits := req.Title != nil || req.Prompt != nil || req.EmojiID != nil || req.DisplayAuthor != nil
-	if req.Save != nil || req.Unsave != nil {
-		delta := 0
+	if (req.Save != nil || req.Unsave != nil) && !hasFieldEdits {
+		doSave := true
 		if req.Unsave != nil && *req.Unsave {
-			delta = -1
-		} else if req.Save != nil && *req.Save {
-			delta = 1
+			doSave = false
 		} else if req.Save != nil && !*req.Save {
-			delta = -1
+			doSave = false
 		}
-		if delta != 0 {
-			if err := s.store.IncrementAIComposeToneInstalls(r.Context(), existing.ID, delta); err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-		}
-		if !hasFieldEdits {
-			reloaded, rErr := s.store.GetAIComposeToneByID(r.Context(), existing.ID)
-			if rErr != nil || reloaded == nil {
-				reloaded = existing
-			}
-			writeJSON(w, http.StatusOK, map[string]any{"tone": reloaded, "ok": true})
+		if _, sErr := s.store.SaveAIComposeToneForUser(r.Context(), claims.UID, existing.ID, doSave); sErr != nil {
+			writeErr(w, http.StatusInternalServerError, sErr.Error())
 			return
 		}
+		reloaded, rErr := s.store.GetAIComposeToneByID(r.Context(), existing.ID)
+		if rErr != nil || reloaded == nil {
+			reloaded = existing
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"tone": reloaded, "saved": doSave, "ok": true})
+		return
+	}
+	if existing.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusNotFound, "风格不存在")
+		return
+	}
+	if req.Save != nil || req.Unsave != nil {
+		doSave := true
+		if req.Unsave != nil && *req.Unsave {
+			doSave = false
+		} else if req.Save != nil && !*req.Save {
+			doSave = false
+		}
+		_, _ = s.store.SaveAIComposeToneForUser(r.Context(), claims.UID, existing.ID, doSave)
 	}
 	nextTitle := existing.Title
 	if req.Title != nil {

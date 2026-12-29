@@ -150,6 +150,10 @@ type MemoryStore struct {
 	aiChatStyles         map[string]map[string]string                     // userUID -> peerKey -> styleJSON
 	groupCallMessages    map[string][]models.GroupCallMessage             // callID -> msgs
 	nextGroupCallMsgID   int
+
+	// v4.6.22 (Round 30): Per-user AI tone saves and user left groups history
+	aiToneSaves    map[string]map[int64]time.Time  // userUID -> toneID -> savedAt
+	userLeftGroups map[string]map[string]time.Time // userUID -> groupID -> leftAt
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -257,6 +261,8 @@ func NewMemoryStore() *MemoryStore {
 		aiChatStyles:               make(map[string]map[string]string),
 		groupCallMessages:          make(map[string][]models.GroupCallMessage),
 		nextGroupCallMsgID:         1,
+		aiToneSaves:                make(map[string]map[int64]time.Time),
+		userLeftGroups:             make(map[string]map[string]time.Time),
 	}
 	return m
 }
@@ -739,6 +745,19 @@ func (m *MemoryStore) AddGroupMembers(_ context.Context, groupID string, memberU
 				m.userGroups[u] = make(map[string]struct{})
 			}
 			m.userGroups[u][groupID] = struct{}{}
+		}
+		if g.OwnerUID != "" && g.OwnerUID == u {
+			if m.groupMemberRoles[groupID] == nil {
+				m.groupMemberRoles[groupID] = make(map[string]string)
+			}
+			m.groupMemberRoles[groupID][u] = "owner"
+			if g.PendingCreatorUID != "" {
+				g.PendingCreatorUID = ""
+				g.PendingCreatorAt = nil
+			}
+		}
+		if left := m.userLeftGroups[u]; left != nil {
+			delete(left, groupID)
 		}
 	}
 	g.MemberCount = len(g.MemberUIDs)

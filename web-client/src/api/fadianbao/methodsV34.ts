@@ -27,7 +27,6 @@ import { fdbFeatureFlags } from './featureFlags';
 import { groupCallMesh } from './groupCallMesh';
 import {
   goGroupIdToTgId,
-  goMsgIdToTgNum,
   goUserIdToTgId,
   resolveGoPeer,
   tgIdToGoGroupId,
@@ -794,13 +793,18 @@ export async function dispatchFdbV34Method(
       return { handled: true, value: true };
     }
 
-    // Account Login Password Change (Frictionless login policy: NO 2nd login step!)
+    // Two-Step Verification (2FA Cloud Password -> /api/v1/account/2fa, isolated from login password)
     case 'getPasswordInfo': {
+      const res = await fdbClient.apiFetch<{
+        enabled?: boolean;
+        has_password?: boolean;
+        hint?: string;
+      }>('/api/v1/account/2fa').catch(() => undefined);
       return {
         handled: true,
         value: {
-          hasPassword: true,
-          hint: '当前账号登录密码',
+          hasPassword: Boolean(res?.enabled ?? res?.has_password),
+          hint: String(res?.hint || ''),
           hasRecovery: false,
           noRecoveryEmail: true,
         },
@@ -808,36 +812,70 @@ export async function dispatchFdbV34Method(
     }
 
     case 'checkPassword': {
-      const currentPassword = String(args[0] || '');
+      const currentPassword = String(args[0] ?? p?.currentPassword ?? '');
       try {
-        await fdbClient.apiFetch('/api/v1/account/password', {
+        await fdbClient.apiFetch('/api/v1/account/2fa', {
           method: 'POST',
-          body: JSON.stringify({ current_password: currentPassword, new_password: '' }),
+          body: JSON.stringify({
+            current_password: currentPassword,
+            check_only: true,
+          }),
         });
         return { handled: true, value: true };
-      } catch {
-        fdbClient.emit({ '@type': 'error', error: { message: 'PASSWORD_HASH_INVALID' } } as any);
+      } catch (err: any) {
+        const errCode = String(err?.code || err?.data?.code || err?.message || '').toUpperCase();
+        fdbClient.emit({
+          '@type': 'updateTwoFaError',
+          messageKey: { key: errCode.includes('PASSWORD_HASH_INVALID') ? 'ErrorIncorrectPassword' : 'ErrorUnexpected' },
+        });
         return { handled: true, value: false };
       }
     }
 
     case 'updatePassword': {
-      const currentPassword = String(args[0] || '');
-      const newPassword = String(args[1] || '');
+      const currentPassword = String(args[0] ?? p?.currentPassword ?? '');
+      const newPassword = String(args[1] ?? p?.password ?? p?.newPassword ?? '');
+      const hint = String(args[2] ?? p?.hint ?? '');
       try {
-        await fdbClient.apiFetch('/api/v1/account/password', {
+        await fdbClient.apiFetch('/api/v1/account/2fa', {
           method: 'POST',
-          body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+          body: JSON.stringify({
+            current_password: currentPassword,
+            new_password: newPassword,
+            hint,
+            disable: false,
+          }),
         });
         return { handled: true, value: true };
       } catch (err: any) {
-        fdbClient.emit({ '@type': 'error', error: { message: err?.message || '修改密码失败' } } as any);
+        const errCode = String(err?.code || err?.data?.code || err?.message || '').toUpperCase();
+        fdbClient.emit({
+          '@type': 'updateTwoFaError',
+          messageKey: { key: errCode.includes('PASSWORD_HASH_INVALID') ? 'ErrorIncorrectPassword' : 'ErrorUnexpected' },
+        });
         return { handled: true, value: false };
       }
     }
 
     case 'clearPassword': {
-      return { handled: true, value: false };
+      const currentPassword = String(args[0] ?? p?.currentPassword ?? '');
+      try {
+        await fdbClient.apiFetch('/api/v1/account/2fa', {
+          method: 'POST',
+          body: JSON.stringify({
+            current_password: currentPassword,
+            disable: true,
+          }),
+        });
+        return { handled: true, value: true };
+      } catch (err: any) {
+        const errCode = String(err?.code || err?.data?.code || err?.message || '').toUpperCase();
+        fdbClient.emit({
+          '@type': 'updateTwoFaError',
+          messageKey: { key: errCode.includes('PASSWORD_HASH_INVALID') ? 'ErrorIncorrectPassword' : 'ErrorUnexpected' },
+        });
+        return { handled: true, value: false };
+      }
     }
 
     case 'fetchWallpapers': {
@@ -1027,7 +1065,7 @@ export async function dispatchFdbV34Method(
 
     case 'uploadContactProfilePhoto': {
       const user: ApiUser | undefined = p?.user;
-      const file: File | Blob | undefined = p?.file;
+      const file: File | Blob | undefined = p?.photo || p?.file;
       const targetUid = user?.id ? tgIdToGoUserId(user.id) : undefined;
       if (targetUid && file instanceof Blob) {
         const uploaded = await fdbClient.uploadFile(file, 'contact-avatar.jpg', 'avatar');
@@ -1336,13 +1374,75 @@ export async function dispatchFdbV34Method(
 
     case 'deleteParticipantReaction': {
       const chat: ApiChat = p?.chat;
-      const goMsgId = chat?.id && p?.messageId ? tgMsgNumToGoId(chat.id, Number(p.messageId)) : undefined;
-      const targetUid = p?.peer?.id ? tgIdToGoUserId(p.peer.id) : undefined;
+      const msgNum = Number(p?.messageId || 0);
+      const goMsgId = chat?.id && msgNum ? tgMsgNumToGoId(chat.id, msgNum) : undefined;
+      const targetTgId = p?.peer?.id ? String(p.peer.id) : undefined;
+      const targetUid = targetTgId ? tgIdToGoUserId(targetTgId) : undefined;
       if (goMsgId && targetUid) {
-        await fdbClient.apiFetch(
+        const res = await fdbClient.apiFetch<{ reactions?: Record<string, string[]> | any[] }>(
           `/api/v1/messages/${encodeURIComponent(goMsgId)}/reactions/${encodeURIComponent(targetUid)}`,
           { method: 'DELETE' },
         ).catch(() => undefined);
+        if (res?.reactions !== undefined) {
+          const grouped: Record<string, string[]> = {};
+          if (Array.isArray(res.reactions)) {
+            for (const item of res.reactions) {
+              const em = String(item?.emoji || '').trim();
+              const uid = String(item?.uid || item?.user_uid || '').trim();
+              if (!em || !uid) continue;
+              if (!grouped[em]) grouped[em] = [];
+              if (!grouped[em].includes(uid)) grouped[em].push(uid);
+            }
+          } else if (res.reactions && typeof res.reactions === 'object') {
+            for (const [em, rawUids] of Object.entries(res.reactions)) {
+              if (!Array.isArray(rawUids)) continue;
+              const uids = rawUids.map((u) => String(u || '').trim()).filter(Boolean);
+              if (uids.length) grouped[em] = uids;
+            }
+          }
+          fdbClient.applyReactionsMap(chat.id, msgNum, grouped);
+        } else if (chat?.id && msgNum > 0 && targetTgId) {
+          const existing = fdbClient.messagesByChatTgId.get(chat.id)?.get(msgNum);
+          if (existing?.reactions) {
+            const prevRecent = existing.reactions.recentReactions || [];
+            const removedKeys = new Set<string>();
+            const nextRecent = prevRecent.filter((rr) => {
+              if (rr.peerId === targetTgId) {
+                const key = serializeApiReactionToGoKey(rr.reaction);
+                if (key) removedKeys.add(key);
+                return false;
+              }
+              return true;
+            });
+            const nextResults = (existing.reactions.results || [])
+              .map((resItem) => {
+                const key = serializeApiReactionToGoKey(resItem.reaction);
+                if (key && removedKeys.has(key)) {
+                  const nextCount = Math.max(0, (resItem.count || 0) - 1);
+                  const isSelfTarget = fdbClient.currentUser?.uid === targetUid;
+                  return {
+                    ...resItem,
+                    count: nextCount,
+                    ...(isSelfTarget ? { chosenOrder: undefined } : {}),
+                  };
+                }
+                return resItem;
+              })
+              .filter((r) => r.count > 0);
+            const nextReactions = {
+              ...existing.reactions,
+              results: nextResults,
+              recentReactions: nextRecent.length ? nextRecent : undefined,
+            };
+            existing.reactions = nextReactions;
+            fdbClient.emit({
+              '@type': 'updateMessageReactions',
+              chatId: chat.id,
+              id: msgNum,
+              reactions: nextReactions,
+            });
+          }
+        }
       }
       return { handled: true, value: true };
     }
@@ -1427,34 +1527,128 @@ export async function dispatchFdbV34Method(
       const res = await fdbClient.apiFetch<{ dialogs?: any[] }>('/api/v1/saved/dialogs').catch(() => ({ dialogs: [] }));
       const selfChat = mapGoUserToPrivateChat(me, me.uid, true);
       const selfMapped = mapGoUserToApiUser(me, me.uid);
+      const chatIds: string[] = [];
+      const chats: ApiChat[] = [];
+      const users: ApiUser[] = [selfMapped.user];
+      const userStatusesById: Record<string, any> = { [selfMapped.user.id]: selfMapped.status };
+      const orderedPinnedIds: string[] = [];
       const messages: ApiMessage[] = [];
       const lastMessageByChatId: Record<string, number> = {};
+      const seenChatIds = new Set<string>();
+      const seenUserIds = new Set<string>([selfMapped.user.id]);
+
       for (const d of res?.dialogs || []) {
-        if (d.last_message) {
+        const peerType = Number(d.peer_type || 1);
+        const peerId = String(d.peer_id || '').trim();
+        let targetChat: ApiChat | undefined;
+        if (peerType === 2 && peerId) {
+          const goGroup: GoGroup | undefined = d.group || fdbClient.groupsById.get(peerId);
+          if (goGroup) {
+            fdbClient.groupsById.set(goGroup.group_id, goGroup);
+            targetChat = mapGoGroupToApiChat(goGroup, me.uid, me.role).chat;
+          } else {
+            const tgId = goGroupIdToTgId(peerId);
+            targetChat = {
+              id: tgId,
+              type: 'chatTypeSuperGroup',
+              title: String(d.title || peerId),
+              isMin: false,
+            } as ApiChat;
+          }
+        } else if (peerId && peerId !== me.uid) {
+          const goUser: GoUser | undefined = d.peer_user || fdbClient.usersByUid.get(peerId);
+          if (goUser) {
+            fdbClient.usersByUid.set(goUser.uid, goUser);
+            const mappedUser = mapGoUserToApiUser(goUser, me.uid);
+            if (!seenUserIds.has(mappedUser.user.id)) {
+              seenUserIds.add(mappedUser.user.id);
+              users.push(mappedUser.user);
+              userStatusesById[mappedUser.user.id] = mappedUser.status;
+            }
+            targetChat = mapGoUserToPrivateChat(goUser, me.uid);
+          } else {
+            const tgId = goUserIdToTgId(peerId);
+            targetChat = {
+              id: tgId,
+              type: 'chatTypePrivate',
+              title: String(d.title || peerId),
+              isMin: false,
+            } as ApiChat;
+          }
+        } else {
+          targetChat = selfChat;
+        }
+
+        if (targetChat && !seenChatIds.has(targetChat.id)) {
+          seenChatIds.add(targetChat.id);
+          chats.push(targetChat);
+          chatIds.push(targetChat.id);
+        }
+        if (targetChat && (d.is_pinned || d.pinned) && !orderedPinnedIds.includes(targetChat.id)) {
+          orderedPinnedIds.push(targetChat.id);
+        }
+        if (d.last_message && targetChat) {
           const apiMsg = mapGoAuditMessageToApiMessage(d.last_message, selfChat.id, me.uid);
           messages.push(apiMsg);
-          lastMessageByChatId[selfChat.id] = apiMsg.id;
+          lastMessageByChatId[targetChat.id] = apiMsg.id;
         }
       }
+
+      if (!seenChatIds.has(selfChat.id)) {
+        chats.unshift(selfChat);
+        chatIds.unshift(selfChat.id);
+      }
+
       return {
         handled: true,
         value: {
-          chatIds: [selfChat.id],
-          chats: [selfChat],
-          users: [selfMapped.user],
-          userStatusesById: { [selfMapped.user.id]: selfMapped.status },
+          chatIds,
+          chats,
+          users,
+          userStatusesById,
           draftsById: {},
           aiStylesById: {},
           threadReadStatesById: {},
           threadInfos: [],
-          orderedPinnedIds: [],
-          totalChatCount: 1,
+          orderedPinnedIds,
+          totalChatCount: chatIds.length,
           messages,
           notifyExceptionById: {},
           lastMessageByChatId,
           isFullyLoaded: true,
         },
       };
+    }
+
+    case 'deleteSavedHistory': {
+      const chat: ApiChat | undefined = p?.chat;
+      if (!chat?.id) return { handled: true, value: false };
+      const peerKey = tgIdToGoGroupId(chat.id) || tgIdToGoUserId(chat.id) || chat.id;
+      await fdbClient.apiFetch(`/api/v1/saved/dialogs/${encodeURIComponent(peerKey)}`, {
+        method: 'DELETE',
+      }).catch(() => undefined);
+      fdbClient.emit({
+        '@type': 'deleteSavedHistory',
+        chatId: chat.id,
+      });
+      return { handled: true, value: true };
+    }
+
+    case 'toggleSavedDialogPinned': {
+      const chat: ApiChat | undefined = p?.chat;
+      if (!chat?.id) return { handled: true, value: false };
+      const shouldBePinned = Boolean(p?.shouldBePinned ?? p?.isPinned);
+      const peerKey = tgIdToGoGroupId(chat.id) || tgIdToGoUserId(chat.id) || chat.id;
+      await fdbClient.apiFetch(`/api/v1/saved/dialogs/${encodeURIComponent(peerKey)}/pin`, {
+        method: 'POST',
+        body: JSON.stringify({ pinned: shouldBePinned }),
+      }).catch(() => undefined);
+      fdbClient.emit({
+        '@type': 'updateSavedDialogPinned',
+        id: chat.id,
+        isPinned: shouldBePinned,
+      });
+      return { handled: true, value: true };
     }
 
     // ==================== 6. Collaborative TodoLists (Checklists) ====================
@@ -1604,12 +1798,18 @@ export async function dispatchFdbV34Method(
       if (!fdbFeatureFlags.isAllowed('allow_shared_folders')) {
         return { handled: true, value: { invites: [] } };
       }
-      const res = await fdbClient.apiFetch<{ invites?: any[] }>('/api/v1/chatlists/invites').catch(() => ({ invites: [] }));
+      const folderId = p?.folderId !== undefined && p?.folderId !== null ? String(p.folderId).trim() : '';
+      const path = folderId
+        ? `/api/v1/chatlists/invites?folder_id=${encodeURIComponent(folderId)}`
+        : '/api/v1/chatlists/invites';
+      const res = await fdbClient.apiFetch<{ invites?: any[] }>(path).catch(() => ({ invites: [] }));
       const origin = typeof window !== 'undefined' ? window.location.origin : '';
       const invites = (res?.invites || []).map((inv: any) => ({
         title: inv.title || '共享文件夹',
         url: `${origin}/#addlist/${inv.slug}`,
-        peerIds: (inv.group_ids || []).map((gid: string) => goGroupIdToTgId(gid)),
+        peerIds: (inv.group_ids || inv.peer_ids || []).map((gid: string) => (
+          gid.startsWith('g_') ? goGroupIdToTgId(gid) : goUserIdToTgId(gid)
+        )),
       }));
       return { handled: true, value: { invites } };
     }
@@ -1650,6 +1850,78 @@ export async function dispatchFdbV34Method(
           },
         },
       };
+    }
+
+    case 'editChatlistInvite': {
+      if (!fdbFeatureFlags.isAllowed('allow_shared_folders')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用共享文件夹链接功能', isSlowMode: false } });
+        return { handled: true, value: undefined };
+      }
+      const slug = String(p?.slug || '').replace(/^.*addlist\//, '').trim();
+      if (!slug) return { handled: true, value: undefined };
+      const peers: ApiChat[] = Array.isArray(p?.peers) ? p.peers : [];
+      const goPeerIds = peers
+        .map((c) => tgIdToGoGroupId(c?.id) || tgIdToGoUserId(c?.id))
+        .filter(Boolean) as string[];
+      const title = p?.title !== undefined ? String(p.title) : undefined;
+      const res = await fdbClient.apiFetch<{ invite?: any }>(
+        `/api/v1/chatlists/invites/${encodeURIComponent(slug)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            ...(title !== undefined ? { title } : {}),
+            group_ids: goPeerIds,
+            peers: goPeerIds,
+            peer_ids: goPeerIds,
+          }),
+        },
+      ).catch(() => undefined);
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      const inv = res?.invite;
+      const rawPeerIds: string[] = Array.isArray(inv?.peer_ids)
+        ? inv.peer_ids
+        : (Array.isArray(inv?.group_ids) ? inv.group_ids : []);
+      const mappedPeerIds = rawPeerIds.length
+        ? rawPeerIds.map((pid: string) => (pid.startsWith('g_') ? goGroupIdToTgId(pid) : goUserIdToTgId(pid)))
+        : peers.map((c) => c.id);
+      return {
+        handled: true,
+        value: {
+          title: inv?.title || title || '共享文件夹',
+          url: `${origin}/#addlist/${inv?.slug || slug}`,
+          peerIds: mappedPeerIds,
+        },
+      };
+    }
+
+    case 'leaveChatlist': {
+      if (!fdbFeatureFlags.isAllowed('allow_shared_folders')) {
+        return { handled: true, value: false };
+      }
+      const folderId = Number(p?.folderId || 0);
+      const peers: ApiChat[] = Array.isArray(p?.peers) ? p.peers : [];
+      const leavePeers = peers
+        .map((c) => tgIdToGoGroupId(c?.id) || tgIdToGoUserId(c?.id))
+        .filter(Boolean) as string[];
+      await fdbClient.apiFetch('/api/v1/chatlists/leave', {
+        method: 'POST',
+        body: JSON.stringify({
+          folder_id: folderId,
+          leave_peers: leavePeers.length > 0,
+          group_ids: leavePeers,
+        }),
+      }).catch(() => undefined);
+      if (folderId > 0) {
+        fdbClient.emit({ '@type': 'updateChatFolder', id: folderId, folder: undefined });
+      }
+      for (const peerChat of peers) {
+        const gid = tgIdToGoGroupId(peerChat?.id);
+        if (gid) {
+          fdbClient.groupsById.delete(gid);
+          fdbClient.emit({ '@type': 'updateChatLeave', id: peerChat.id });
+        }
+      }
+      return { handled: true, value: true };
     }
 
     case 'checkChatlistInvite': {
@@ -3103,16 +3375,10 @@ export async function dispatchFdbV34Method(
       const toneId = resolveAiToneIdentifier(p?.tone ?? p?.id);
       if (!toneId) return { handled: true, value: false };
       try {
-        if (p?.unsave) {
-          await fdbClient.apiFetch(`/api/v1/ai/tones/${encodeURIComponent(toneId)}`, {
-            method: 'DELETE',
-          });
-        } else {
-          await fdbClient.apiFetch(`/api/v1/ai/tones/${encodeURIComponent(toneId)}`, {
-            method: 'PATCH',
-            body: JSON.stringify({ save: true }),
-          });
-        }
+        await fdbClient.apiFetch(`/api/v1/ai/tones/${encodeURIComponent(toneId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(p?.unsave ? { unsave: true } : { save: true }),
+        });
         return { handled: true, value: true };
       } catch {
         return { handled: true, value: false };
@@ -3141,6 +3407,16 @@ export async function dispatchFdbV34Method(
             : null,
         }),
       }).catch(() => undefined);
+      if (p?.style) {
+        fdbClient.aiStylesByChatId.set(peerObj.id, p.style);
+      } else {
+        fdbClient.aiStylesByChatId.delete(peerObj.id);
+      }
+      fdbClient.emit({
+        '@type': 'updateAiChatStyle',
+        chatId: peerObj.id,
+        style: p?.style || undefined,
+      });
       return { handled: true, value: true };
     }
 

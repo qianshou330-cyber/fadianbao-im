@@ -1744,10 +1744,19 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			NewValue:  strconv.FormatBool(req.Enabled),
 		})
 		ch := g.mapChannel(r.ctx, updated, me.UID)
+		nowSec := int(time.Now().Unix())
+		g.pushUpdatesToUsers(g.groupMemberUIDs(r.ctx, gid, updated.MemberUIDs), r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			vch := g.mapChannel(sessCtx, updated, viewerUID)
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: vch.ID}},
+				Chats:   []tg.ChatClass{vch},
+				Date:    nowSec,
+			}
+		})
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
 			Chats:   []tg.ChatClass{ch},
-			Date:    int(time.Now().Unix()),
+			Date:    nowSec,
 		}, true, nil
 
 	case tg.MessagesCreateForumTopicRequestTypeID:
@@ -1799,8 +1808,10 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			iconColor = 0x6FB9F0
 		}
 		iconEmoji := ""
+		var iconEmojiID int64
 		if eid, ok := req.GetIconEmojiID(); ok && eid > 0 {
 			iconEmoji = strconv.FormatInt(eid, 10)
+			iconEmojiID = eid
 		}
 		topic := &models.ForumTopic{
 			TopicID:       "top_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10],
@@ -1822,8 +1833,8 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Title:     title,
 			IconColor: iconColor,
 		}
-		if eid, ok := req.GetIconEmojiID(); ok && eid > 0 {
-			action.SetIconEmojiID(eid)
+		if iconEmojiID > 0 {
+			action.SetIconEmojiID(iconEmojiID)
 		}
 		svcMsg := &tg.MessageService{
 			Out:    true,
@@ -1833,14 +1844,64 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Date:   int(topic.CreatedAt.Unix()),
 			Action: action,
 		}
-		topicPayloadRaw, _ := json.Marshal(map[string]any{"topic_id": topic.TopicID, "title": topic.Title})
+		svcMsgID := "svc_topic_" + topic.TopicID
+		topicPayloadMap := map[string]any{
+			"type":           models.MsgTypeService,
+			"message_id":     svcMsgID,
+			"tg_msg_id":      topicIntID,
+			"from_uid":       me.UID,
+			"from_name":      me.Nickname,
+			"service_action": "topic_create",
+			"topic_id":       topic.TopicID,
+			"title":          topic.Title,
+			"icon_color":     iconColor,
+			"text":           topic.Title,
+			"sent_at":        topic.CreatedAt.UTC().Format(time.RFC3339),
+		}
+		if iconEmojiID > 0 {
+			topicPayloadMap["icon_emoji_id"] = iconEmojiID
+		}
+		topicPayloadRaw, _ := json.Marshal(topicPayloadMap)
+		topicAudit := &models.AuditMessage{
+			MessageID:   svcMsgID,
+			ChannelID:   grp.GroupID,
+			ChannelType: models.ChannelTypeGroup,
+			FromUID:     me.UID,
+			MsgType:     models.MsgTypeService,
+			TopicID:     topic.TopicID,
+			PayloadJSON: string(topicPayloadRaw),
+			TGMsgID:     topicIntID,
+			CreatedAt:   topic.CreatedAt.UTC(),
+		}
+		_ = g.store.SaveAuditMessage(r.ctx, topicAudit)
 		pts := g.advanceChannelPtsLogged(r.ctx, grp.GroupID, 1, &models.MTProtoPtsLogEntry{
 			Kind:        "topic_create",
 			ChannelID:   grp.GroupID,
 			ChannelType: models.ChannelTypeGroup,
+			MessageID:   svcMsgID,
 			TGMsgID:     int64(topicIntID),
 			PtsCount:    1,
 			PayloadJSON: string(topicPayloadRaw),
+		})
+		g.markOriginSession(svcMsgID, r.session.key(), pts)
+		nowSec := int(time.Now().Unix())
+		g.pushUpdatesToUsers(g.groupMemberUIDs(r.ctx, grp.GroupID, grp.MemberUIDs), r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			vch := g.mapChannel(sessCtx, grp, viewerUID)
+			vme := g.mapUser(sessCtx, me, viewerUID, viewerUID == me.UID)
+			vMsg := &tg.MessageService{
+				Out:    viewerUID == me.UID,
+				ID:     topicIntID,
+				FromID: &tg.PeerUser{UserID: vme.ID},
+				PeerID: &tg.PeerChannel{ChannelID: vch.ID},
+				Date:   int(topic.CreatedAt.Unix()),
+				Action: action,
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateNewChannelMessage{Message: vMsg, Pts: pts, PtsCount: 1}},
+				Chats:   []tg.ChatClass{vch},
+				Users:   []tg.UserClass{vme},
+				Date:    nowSec,
+			}
 		})
 		var upds []tg.UpdateClass
 		if req.RandomID != 0 {
@@ -1852,7 +1913,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Updates: upds,
 			Chats:   []tg.ChatClass{ch},
 			Users:   []tg.UserClass{meTG},
-			Date:    int(time.Now().Unix()),
+			Date:    nowSec,
 		}, true, nil
 
 	case tg.MessagesGetForumTopicsRequestTypeID:
@@ -1897,9 +1958,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				}
 			}
 		}
-		topics := make([]tg.ForumTopicClass, 0, len(list))
-		topMsgs := make([]tg.MessageClass, 0, len(list))
-		userMap := map[int64]*tg.User{}
+		matchedList := make([]models.ForumTopic, 0, len(list))
 		for _, t := range list {
 			if q != "" && !strings.Contains(strings.ToLower(t.Title), q) {
 				continue
@@ -1907,6 +1966,42 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			if req.Closed && !t.IsClosed {
 				continue
 			}
+			matchedList = append(matchedList, t)
+		}
+		totalCount := len(matchedList)
+		startIdx := 0
+		if req.OffsetTopic != 0 || req.OffsetID != 0 {
+			for i, t := range matchedList {
+				tidInt := g.idMap.MsgID(t.TopicID)
+				topID := tidInt
+				if lm, ok := latestByTopic[t.TopicID]; ok && lm.TGMsgID > 0 {
+					topID = lm.TGMsgID
+				}
+				if (req.OffsetTopic != 0 && tidInt == req.OffsetTopic) || (req.OffsetID != 0 && topID == req.OffsetID) {
+					startIdx = i + 1
+					break
+				}
+			}
+		} else if req.OffsetDate > 0 {
+			for startIdx < len(matchedList) {
+				ts := int(matchedList[startIdx].LastMessageAt.Unix())
+				if ts == 0 {
+					ts = int(matchedList[startIdx].CreatedAt.Unix())
+				}
+				if ts >= req.OffsetDate {
+					startIdx++
+				} else {
+					break
+				}
+			}
+		}
+		if startIdx > len(matchedList) {
+			startIdx = len(matchedList)
+		}
+		topics := make([]tg.ForumTopicClass, 0, limit)
+		topMsgs := make([]tg.MessageClass, 0, limit)
+		userMap := map[int64]*tg.User{}
+		for _, t := range matchedList[startIdx:] {
 			topMsgID := g.idMap.MsgID(t.TopicID)
 			if lm, ok := latestByTopic[t.TopicID]; ok {
 				tgM, us, _ := g.mapAuditMessage(r.ctx, lm, me.UID)
@@ -1931,7 +2026,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		ch := g.mapChannel(r.ctx, grp, me.UID)
 		return &tg.MessagesForumTopics{
-			Count:    len(topics),
+			Count:    totalCount,
 			Topics:   topics,
 			Messages: topMsgs,
 			Chats:    []tg.ChatClass{ch},
@@ -2037,10 +2132,19 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		g.broadcastTopicUpdatedWS(grp.GroupID, updatedTopic, "")
 		ch := g.mapChannel(r.ctx, grp, me.UID)
+		nowSec := int(time.Now().Unix())
+		g.pushUpdatesToUsers(g.groupMemberUIDs(r.ctx, grp.GroupID, grp.MemberUIDs), r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			vch := g.mapChannel(sessCtx, grp, viewerUID)
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: vch.ID}},
+				Chats:   []tg.ChatClass{vch},
+				Date:    nowSec,
+			}
+		})
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
 			Chats:   []tg.ChatClass{ch},
-			Date:    int(time.Now().Unix()),
+			Date:    nowSec,
 		}, true, nil
 
 	case tg.MessagesUpdatePinnedForumTopicRequestTypeID:
@@ -2084,10 +2188,19 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		g.broadcastTopicUpdatedWS(grp.GroupID, updatedTopic, "")
 		ch := g.mapChannel(r.ctx, grp, me.UID)
+		nowSec := int(time.Now().Unix())
+		g.pushUpdatesToUsers(g.groupMemberUIDs(r.ctx, grp.GroupID, grp.MemberUIDs), r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			vch := g.mapChannel(sessCtx, grp, viewerUID)
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: vch.ID}},
+				Chats:   []tg.ChatClass{vch},
+				Date:    nowSec,
+			}
+		})
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
 			Chats:   []tg.ChatClass{ch},
-			Date:    int(time.Now().Unix()),
+			Date:    nowSec,
 		}, true, nil
 
 	case tg.MessagesGetRepliesRequestTypeID:
@@ -2622,6 +2735,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		peerStories := make([]tg.PeerStories, 0, len(order))
 		userMap := map[int64]*tg.User{}
+		var latestUnix int64
 		for _, ownerUID := range order {
 			ownerStories := byUser[ownerUID]
 			sort.Slice(ownerStories, func(i, j int) bool { return ownerStories[i].CreatedAt.Before(ownerStories[j].CreatedAt) })
@@ -2637,6 +2751,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			items := make([]tg.StoryItemClass, 0, len(ownerStories))
 			maxRead := 0
 			for _, st := range ownerStories {
+				if ts := st.CreatedAt.Unix(); ts > latestUnix {
+					latestUnix = ts
+				}
 				it := g.mapStoryItem(r.ctx, st, uid)
 				items = append(items, it)
 				if st.ViewedByMe && it.ID > maxRead {
@@ -2652,9 +2769,22 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}
 			peerStories = append(peerStories, ps)
 		}
+		stateStr := fmt.Sprintf("v1:%d:%d", len(peerStories), latestUnix)
+		if req.Next {
+			return &tg.StoriesAllStories{
+				HasMore:     false,
+				Count:       len(peerStories),
+				State:       stateStr,
+				PeerStories: []tg.PeerStories{},
+				Users:       []tg.UserClass{},
+			}, true, nil
+		}
+		if req.State != "" && req.State == stateStr {
+			return &tg.StoriesAllStoriesNotModified{State: stateStr}, true, nil
+		}
 		return &tg.StoriesAllStories{
 			Count:       len(peerStories),
-			State:       strconv.Itoa(len(peerStories)),
+			State:       stateStr,
 			PeerStories: peerStories,
 			Users:       mapValuesUsers(userMap),
 		}, true, nil
@@ -2877,34 +3007,78 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if limit <= 0 || limit > 100 {
 			limit = 50
 		}
-		viewers, _ := g.store.ListStoryViewers(r.ctx, goID, limit)
-		views := make([]tg.StoryViewClass, 0, len(viewers))
+		allViewers, _ := g.store.ListStoryViewers(r.ctx, goID, 500)
+		q := strings.ToLower(strings.TrimSpace(req.Q))
+		type viewerRow struct {
+			v  models.StoryViewer
+			tu *tg.User
+		}
+		filtered := make([]viewerRow, 0, len(allViewers))
+		totalReactions := 0
+		for _, v := range allViewers {
+			var tu *tg.User
+			if u, uErr := g.store.GetUserByUID(r.ctx, v.UID); uErr == nil && u != nil {
+				tu = g.mapUser(r.ctx, u, me.UID, false)
+				if q != "" {
+					hay := strings.ToLower(u.Nickname + " " + u.Username)
+					if !strings.Contains(hay, q) {
+						continue
+					}
+				}
+			} else if q != "" {
+				continue
+			}
+			if strings.TrimSpace(v.Reaction) != "" {
+				totalReactions++
+			}
+			filtered = append(filtered, viewerRow{v: v, tu: tu})
+		}
+		if req.ReactionsFirst {
+			sort.SliceStable(filtered, func(i, j int) bool {
+				ri := strings.TrimSpace(filtered[i].v.Reaction) != ""
+				rj := strings.TrimSpace(filtered[j].v.Reaction) != ""
+				return ri && !rj
+			})
+		}
+		startIdx := 0
+		if off, pErr := strconv.Atoi(strings.TrimSpace(req.Offset)); pErr == nil && off > 0 {
+			startIdx = off
+		}
+		if startIdx > len(filtered) {
+			startIdx = len(filtered)
+		}
+		endIdx := startIdx + limit
+		if endIdx > len(filtered) {
+			endIdx = len(filtered)
+		}
+		views := make([]tg.StoryViewClass, 0, endIdx-startIdx)
 		userMap := map[int64]*tg.User{}
-		reactCount := 0
-		for _, v := range viewers {
-			tgUID := g.idMap.UserID(r.ctx, g.store, v.UID)
-			if u, err := g.store.GetUserByUID(r.ctx, v.UID); err == nil && u != nil {
-				tu := g.mapUser(r.ctx, u, me.UID, false)
-				userMap[tu.ID] = tu
-				tgUID = tu.ID
+		for _, row := range filtered[startIdx:endIdx] {
+			tgUID := g.idMap.UserID(r.ctx, g.store, row.v.UID)
+			if row.tu != nil {
+				userMap[row.tu.ID] = row.tu
+				tgUID = row.tu.ID
 			}
 			sv := &tg.StoryView{
 				UserID: tgUID,
-				Date:   int(v.ViewedAt.Unix()),
+				Date:   int(row.v.ViewedAt.Unix()),
 			}
-			if strings.TrimSpace(v.Reaction) != "" {
-				sv.SetReaction(decodeReactionKeyR27(v.Reaction))
-				reactCount++
+			if strings.TrimSpace(row.v.Reaction) != "" {
+				sv.SetReaction(decodeReactionKeyR27(row.v.Reaction))
 			}
 			views = append(views, sv)
 		}
-		return &tg.StoriesStoryViewsList{
-			Count:          len(views),
-			ViewsCount:     len(views),
-			ReactionsCount: reactCount,
+		res := &tg.StoriesStoryViewsList{
+			Count:          len(filtered),
+			ViewsCount:     len(filtered),
+			ReactionsCount: totalReactions,
 			Views:          views,
 			Users:          mapValuesUsers(userMap),
-		}, true, nil
+		}
+		if endIdx < len(filtered) {
+			res.SetNextOffset(strconv.Itoa(endIdx))
+		}
+		return res, true, nil
 
 	case tg.StoriesGetChatsToSendRequestTypeID:
 		if _, err := g.requireAuth(r); err != nil {
@@ -3344,7 +3518,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := g.store.SetChannelThemeAndTTL(r.ctx, me.UID, rp.TargetID, rp.ChannelType, &emoticon, nil); err != nil {
 			return nil, true, tgerr.New(500, "THEME_UPDATE_FAILED")
 		}
-		if rp.ChannelType == models.ChannelTypePerson && rp.TargetID != me.UID {
+		if rp.ChannelType == models.ChannelTypeGroup {
+			_ = g.store.SetGroupTheme(r.ctx, rp.TargetID, emoticon)
+		} else if rp.ChannelType == models.ChannelTypePerson && rp.TargetID != me.UID {
 			_ = g.store.SetChannelThemeAndTTL(r.ctx, rp.TargetID, me.UID, rp.ChannelType, &emoticon, nil)
 		}
 		now := time.Now().UTC()
@@ -3387,6 +3563,11 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			g.markOriginSession(svcMsgID, r.session.key(), pts)
 			unlock()
 		}
+		if rp.ChannelType == models.ChannelTypeGroup {
+			if grpUpdated, gErr := g.store.GetGroup(r.ctx, rp.TargetID); gErr == nil && grpUpdated != nil {
+				g.broadcastChannelUpdate(r.ctx, grpUpdated)
+			}
+		}
 		if g.hub != nil {
 			_ = g.hub.SendMessage(r.ctx, me.UID, rp.TargetID, rp.ChannelType, payloadBytes)
 			wsBody, _ := json.Marshal(map[string]any{
@@ -3394,12 +3575,11 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				"channel_type":   rp.ChannelType,
 				"theme_emoticon": emoticon,
 				"actor_uid":      me.UID,
+				"origin":         "mtproto",
 			})
 			var wsUIDs []string
 			if rp.ChannelType == models.ChannelTypeGroup {
-				if grp, gErr := g.store.GetGroup(r.ctx, rp.TargetID); gErr == nil && grp != nil {
-					wsUIDs = grp.MemberUIDs
-				}
+				wsUIDs = g.groupMemberUIDs(r.ctx, rp.TargetID, nil)
 			} else {
 				wsUIDs = []string{me.UID}
 				if rp.TargetID != me.UID {
@@ -3780,43 +3960,75 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.MessagesMyStickers{Count: len(covered), Sets: covered}, true, nil
 
 	case tg.MessagesInstallStickerSetRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesInstallStickerSetRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		nowSec := int(time.Now().Unix())
+		g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateStickerSets{}},
+				Date:    nowSec,
+			}
+		})
 		return &tg.MessagesStickerSetInstallResultSuccess{}, true, nil
 
 	case tg.MessagesUninstallStickerSetRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesUninstallStickerSetRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		nowSec := int(time.Now().Unix())
+		g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateStickerSets{}},
+				Date:    nowSec,
+			}
+		})
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesReorderStickerSetsRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesReorderStickerSetsRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		nowSec := int(time.Now().Unix())
+		g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateStickerSets{}},
+				Date:    nowSec,
+			}
+		})
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesToggleStickerSetsRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesToggleStickerSetsRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		nowSec := int(time.Now().Unix())
+		g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateStickerSets{}},
+				Date:    nowSec,
+			}
+		})
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesSearchStickersRequestTypeID:

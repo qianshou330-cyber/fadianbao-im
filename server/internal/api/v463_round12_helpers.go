@@ -852,9 +852,11 @@ func (s *Server) handleQRLoginStatus(w http.ResponseWriter, r *http.Request) {
 	if platform == "" {
 		platform = "web"
 	}
-	s.finishAuthResponseWithExtra(w, r, u, 0, devName, platform, map[string]any{
-		"status": "authorized",
-	})
+	extra := map[string]any{"status": "authorized"}
+	if s.checkLogin2FAChallenge(w, r, u, 0, devName, platform, extra) {
+		return
+	}
+	s.finishAuthResponseWithExtra(w, r, u, 0, devName, platform, extra)
 }
 
 func (s *Server) handleQRLoginAccept(w http.ResponseWriter, r *http.Request) {

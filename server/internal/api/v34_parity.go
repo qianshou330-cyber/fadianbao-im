@@ -285,6 +285,7 @@ func (s *Server) handleSetPrivacyRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.notifyPrivacyUpdated(claims.UID)
+	s.pushUserSyncEvent(claims.UID, "privacy.updated", map[string]any{"key": canonKey, "rule": rule})
 	writeJSON(w, http.StatusOK, map[string]any{"key": canonKey, "rule": rule})
 }
 
@@ -363,6 +364,7 @@ func (s *Server) handleSetNotificationSettings(w http.ResponseWriter, r *http.Re
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.pushUserSyncEvent(claims.UID, "notifications.updated", map[string]any{"scope": req.Scope, "notifications": cur})
 	writeJSON(w, http.StatusOK, map[string]any{"notifications": cur})
 }
 
@@ -425,12 +427,14 @@ func (s *Server) handleSetBirthday(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if err := s.store.SetUserBirthday(r.Context(), claims.UID, strings.TrimSpace(req.Birthday)); err != nil {
+	bday := strings.TrimSpace(req.Birthday)
+	if err := s.store.SetUserBirthday(r.Context(), claims.UID, bday); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.notifyAuthCacheInvalidateUser(claims.UID)
-	writeJSON(w, http.StatusOK, map[string]any{"birthday": strings.TrimSpace(req.Birthday)})
+	s.pushUserSyncEvent(claims.UID, "profile.updated", map[string]any{"uid": claims.UID, "birthday": bday})
+	writeJSON(w, http.StatusOK, map[string]any{"birthday": bday})
 }
 
 // handleChangeOwnPassword verifies current login password and updates password hash (NO 2nd login step!).
@@ -1071,6 +1075,10 @@ func (s *Server) handleUpsertSavedReactionTag(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.pushUserSyncEvent(claims.UID, "saved_tags.updated", map[string]any{
+		"emoji": strings.TrimSpace(req.Emoji),
+		"title": strings.TrimSpace(req.Title),
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1079,25 +1087,10 @@ func (s *Server) handleListSavedDialogs(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	claims := getClaims(r.Context())
-	selfKey := auditChannelKey(claims.UID, claims.UID, models.ChannelTypePerson)
-	msgs, _, err := s.store.SearchMessagesV34(r.Context(), models.MessageSearchFilter{
-		UserUID:     claims.UID,
-		ChannelKey:  selfKey,
-		ChannelType: models.ChannelTypePerson,
-		Limit:       100,
-	})
+	dialogs, err := s.buildGroupedSavedDialogs(r, claims)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	dialogs := make([]models.SavedDialogSummary, 0)
-	if len(msgs) > 0 {
-		dialogs = append(dialogs, models.SavedDialogSummary{
-			PeerID:       claims.UID,
-			PeerType:     models.ChannelTypePerson,
-			LastMessage:  msgs[0],
-			MessageCount: len(msgs),
-		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"dialogs": dialogs})
 }
@@ -1488,6 +1481,17 @@ func (s *Server) handleListChatlistInvites(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if fid := strings.TrimSpace(r.URL.Query().Get("folder_id")); fid != "" {
+		mtfID := fmt.Sprintf("mtf:%s:%s", claims.UID, fid)
+		legacyID := "mtfolder_" + fid
+		filtered := make([]models.ChatlistInvite, 0, len(list))
+		for _, inv := range list {
+			if inv.FolderID == fid || inv.FolderID == mtfID || inv.FolderID == legacyID || strings.HasSuffix(inv.FolderID, ":"+fid) {
+				filtered = append(filtered, inv)
+			}
+		}
+		list = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"invites": list})
 }
