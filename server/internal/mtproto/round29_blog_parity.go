@@ -1734,6 +1734,9 @@ func (g *Gateway) handlePhoneSendGroupCallMessage(r *reqCtx) (bin.Encoder, bool,
 	if !g.isFeatureAllowed(r.ctx, me, "allow_group_call_comments") {
 		return nil, true, tgerr.New(403, "GROUPCALL_MESSAGES_DISABLED_BY_ADMIN")
 	}
+	if !models.IsAdminRole(me.Role) && me.IsMuted(time.Now()) {
+		return nil, true, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+	}
 	var req tg.PhoneSendGroupCallMessageRequest
 	if err := req.Decode(r.buf); err != nil {
 		return nil, true, err
@@ -1757,6 +1760,19 @@ func (g *Gateway) handlePhoneSendGroupCallMessage(r *reqCtx) (bin.Encoder, bool,
 	g.groupCallsMu.RUnlock()
 	if !callMsgsEnabled {
 		return nil, true, tgerr.New(403, "GROUPCALL_MESSAGES_DISABLED")
+	}
+	if !g.isGroupManager(r.ctx, grp, me) {
+		if grp.IsMutedAll || g.store.IsGroupMemberMuted(r.ctx, grp.GroupID, me.UID) {
+			return nil, true, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+		}
+		if defBR, hasDef := decodeChatBannedRights(grp.DefaultBannedRightsJSON, grp.IsMutedAll, nil); hasDef && (defBR.SendMessages || defBR.SendPlain) {
+			return nil, true, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+		}
+		if info, mErr := g.store.GetGroupMemberInfo(r.ctx, grp.GroupID, me.UID); mErr == nil && info != nil {
+			if mbr, hasM := decodeChatBannedRights(info.BannedRightsJSON, info.IsMuted, info.BannedUntil); hasM && (mbr.SendMessages || mbr.SendPlain) {
+				return nil, true, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+			}
+		}
 	}
 	if !g.allowMTGroupCallCommentRate(me.UID) {
 		return nil, true, tgerr.New(420, "FLOOD_WAIT_10")
@@ -1905,6 +1921,18 @@ func (g *Gateway) handleUsersSuggestBirthday(r *reqCtx) (bin.Encoder, bool, erro
 	targetUID, _, uErr := g.checkUserAccessHash(r.ctx, me, req.ID)
 	if uErr != nil || targetUID == "" || targetUID == me.UID || models.IsSystemUser(targetUID, "") {
 		return nil, true, tgerr.New(400, "USER_ID_INVALID")
+	}
+	targetUser, uErr := g.store.GetUserByUID(r.ctx, targetUID)
+	if uErr != nil || targetUser == nil || models.IsSystemUser(targetUser.UID, targetUser.Role) || targetUser.Status != "active" || targetUser.IsFrozen() {
+		return nil, true, tgerr.New(400, "USER_ID_INVALID")
+	}
+	rp := &resolvedPeer{
+		ChannelKey:  auditChannelKey(me.UID, targetUID, models.ChannelTypePerson),
+		ChannelType: models.ChannelTypePerson,
+		TargetID:    targetUID,
+	}
+	if sErr := g.checkCanSendBase(r.ctx, me, rp); sErr != nil {
+		return nil, true, sErr
 	}
 	if g.store.IsBlocked(r.ctx, targetUID, me.UID) || g.store.IsBlocked(r.ctx, me.UID, targetUID) {
 		return nil, true, tgerr.New(403, "USER_IS_BLOCKED")

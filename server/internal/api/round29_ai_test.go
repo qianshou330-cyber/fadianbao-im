@@ -2695,6 +2695,210 @@ func TestRound29_R9_MediaPathSmugglingAndNestedEntitiesValidation(t *testing.T) 
 	}
 }
 
+func TestRound29_W3T5_P1SEC01_P1SEC02_REST_SuggestBirthdayAndGroupCallMute(t *testing.T) {
+	srv, st, adminTok, aliceTok, bobTok := newRound6APITestServer(t)
+	h := srv.Handler()
+	ctx := context.Background()
+
+	// Create a non-contact stranger and a group admin/manager.
+	stranger := &models.User{
+		UID:      "u_w3t5_stranger",
+		Username: "w3t5_stranger",
+		Nickname: "W3T5 Stranger",
+		Role:     models.RoleMember,
+		Status:   "active",
+	}
+	grpMgr := &models.User{
+		UID:      "u_w3t5_rest_mgr",
+		Username: "w3t5_rest_mgr",
+		Nickname: "W3T5 REST Mgr",
+		Role:     models.RoleMember,
+		Status:   "active",
+	}
+	if err := st.CreateUser(ctx, stranger); err != nil {
+		t.Fatalf("CreateUser(stranger): %v", err)
+	}
+	if err := st.CreateUser(ctx, grpMgr); err != nil {
+		t.Fatalf("CreateUser(grpMgr): %v", err)
+	}
+	if err := st.CreateSession(ctx, &models.UserSession{SessionID: "sess_w3t5_rest_mgr", UID: grpMgr.UID, Platform: "web", DeviceName: "MgrTest", LastActiveAt: time.Now()}); err != nil {
+		t.Fatalf("CreateSession(grpMgr): %v", err)
+	}
+	mgrTok, err := srv.signJWTWithSession(grpMgr, "sess_w3t5_rest_mgr")
+	if err != nil {
+		t.Fatalf("signJWTWithSession(mgr): %v", err)
+	}
+
+	// ==================== P1-SEC-01: REST POST /api/v1/users/{uid}/suggest-birthday ====================
+	curSet, _ := st.GetSettings(ctx)
+	curSet.Features.AllowStrangerDM = false
+	curSet.Features.AllowGroupCall = true
+	curSet.Features.AllowGroupCallComments = true
+	if err := st.UpdateSettings(ctx, curSet); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	// 1. Stranger DM disabled -> 403 & zero conversation history poisoning.
+	strangerDMKey := auditChannelKey("u_r6_alice", stranger.UID, models.ChannelTypePerson)
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/users/"+stranger.UID+"/suggest-birthday", aliceTok, map[string]any{
+		"day": 14, "month": 7, "year": 1996,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("P1-SEC-01 REGRESSION (REST stranger suggest-birthday): expected 403, got %d %s", rec.Code, rec.Body.String())
+	}
+	if st.HasConversationHistory(ctx, "u_r6_alice", stranger.UID) {
+		t.Fatalf("P1-SEC-01 REGRESSION (REST): rejected stranger suggest-birthday poisoned HasConversationHistory")
+	}
+	if msgs, err := st.ListChannelMessages(ctx, strangerDMKey, models.ChannelTypePerson, 20); err != nil || len(msgs) != 0 {
+		t.Fatalf("P1-SEC-01 REGRESSION (REST): expected 0 audit rows for stranger, got len=%d err=%v", len(msgs), err)
+	}
+
+	// 2. Frozen or disabled target user MUST be rejected (400) with 0 audit rows.
+	bobDMKey := auditChannelKey("u_r6_alice", "u_r6_bob", models.ChannelTypePerson)
+	for _, badStatus := range []string{models.UserStatusFrozen, "disabled"} {
+		if _, err := st.BatchSetUserStatus(ctx, []string{"u_r6_bob"}, badStatus, "w3t5_rest_status"); err != nil {
+			t.Fatalf("BatchSetUserStatus(%s): %v", badStatus, err)
+		}
+		if rec := doReq(t, h, http.MethodPost, "/api/v1/users/u_r6_bob/suggest-birthday", aliceTok, map[string]any{
+			"day": 14, "month": 7, "year": 1996,
+		}); rec.Code != http.StatusBadRequest {
+			t.Fatalf("P1-SEC-01 REGRESSION (REST target status=%s): expected 400, got %d %s", badStatus, rec.Code, rec.Body.String())
+		}
+		if msgs, err := st.ListChannelMessages(ctx, bobDMKey, models.ChannelTypePerson, 20); err != nil || len(msgs) != 0 {
+			t.Fatalf("P1-SEC-01 REGRESSION (REST target status=%s): persisted %d audit rows (err=%v)", badStatus, len(msgs), err)
+		}
+	}
+	if _, err := st.BatchSetUserStatus(ctx, []string{"u_r6_bob"}, "active", ""); err != nil {
+		t.Fatalf("restore bob active: %v", err)
+	}
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/users/u_r6_bob/suggest-birthday", aliceTok, map[string]any{
+		"day": 14, "month": 7, "year": 1996,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("expected active contact REST suggest-birthday -> 200, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// ==================== P1-SEC-02: REST POST /api/v1/group-calls/{callID}/comments ====================
+	grp := &models.Group{
+		GroupID:    "g_r29_w3t5_rest_sec02",
+		Name:       "W3T5 REST Call Group",
+		Kind:       models.GroupKindGroup,
+		OwnerUID:   "u_r6_alice",
+		MemberUIDs: []string{"u_r6_alice", "u_r6_bob", grpMgr.UID, "u_admin"},
+	}
+	if err := st.CreateGroup(ctx, grp); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	if err := st.SetGroupAdmin(ctx, grp.GroupID, grpMgr.UID, "u_r6_alice", "admin", map[string]bool{"delete_messages": true}, "管理员"); err != nil {
+		t.Fatalf("SetGroupAdmin: %v", err)
+	}
+	gc, err := st.CreateOrGetGroupCall(ctx, grp.GroupID, "u_r6_alice", "W3T5 REST Call", false)
+	if err != nil || gc == nil {
+		t.Fatalf("CreateOrGetGroupCall: %v", err)
+	}
+	for _, uid := range []string{"u_r6_alice", "u_r6_bob", grpMgr.UID, "u_admin"} {
+		if _, jErr := st.JoinGroupCall(ctx, gc.CallID, uid, false, false); jErr != nil {
+			t.Fatalf("JoinGroupCall(%s): %v", uid, jErr)
+		}
+	}
+
+	commentPath := "/api/v1/group-calls/" + gc.CallID + "/comments"
+	expectedSaved := 0
+
+	// Baseline: normal unmuted member succeeds.
+	if rec := doReq(t, h, http.MethodPost, commentPath, bobTok, map[string]any{"text": "baseline ok"}); rec.Code != http.StatusCreated {
+		t.Fatalf("baseline REST comment failed: %d %s", rec.Code, rec.Body.String())
+	}
+	expectedSaved++
+
+	// 1. Global mute on bob -> 403 USER_MUTED.
+	muteUntil := time.Now().UTC().Add(time.Hour)
+	if _, err := st.BatchSetUserMute(ctx, []string{"u_r6_bob"}, &muteUntil, "w3t5_rest_global_mute"); err != nil {
+		t.Fatalf("BatchSetUserMute: %v", err)
+	}
+	if rec := doReq(t, h, http.MethodPost, commentPath, bobTok, map[string]any{"text": "blocked global mute"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("P1-SEC-02 REGRESSION (REST global mute): expected 403, got %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := st.BatchSetUserMute(ctx, []string{"u_r6_bob"}, nil, ""); err != nil {
+		t.Fatalf("unmute bob: %v", err)
+	}
+
+	// 2. Group IsMutedAll=true -> blocks bob (403 CHAT_WRITE_FORBIDDEN), allows owner/group-admin/sysadmin (201).
+	if _, err := st.UpdateGroupDefaultBannedRights(ctx, grp.GroupID, true, `{}`); err != nil {
+		t.Fatalf("UpdateGroupDefaultBannedRights(IsMutedAll): %v", err)
+	}
+	if rec := doReq(t, h, http.MethodPost, commentPath, bobTok, map[string]any{"text": "blocked muted-all"}); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "CHAT_WRITE_FORBIDDEN") {
+		t.Fatalf("P1-SEC-02 REGRESSION (REST IsMutedAll): expected 403 CHAT_WRITE_FORBIDDEN, got %d %s", rec.Code, rec.Body.String())
+	}
+	for _, tc := range []struct {
+		label string
+		tok   string
+	}{
+		{"owner", aliceTok},
+		{"group_admin", mgrTok},
+		{"sysadmin", adminTok},
+	} {
+		if rec := doReq(t, h, http.MethodPost, commentPath, tc.tok, map[string]any{"text": tc.label + " ok muted-all"}); rec.Code != http.StatusCreated {
+			t.Fatalf("expected %s allowed under IsMutedAll, got %d %s", tc.label, rec.Code, rec.Body.String())
+		}
+		expectedSaved++
+	}
+	if _, err := st.UpdateGroupDefaultBannedRights(ctx, grp.GroupID, false, `{}`); err != nil {
+		t.Fatalf("clear IsMutedAll: %v", err)
+	}
+
+	// 3. Per-member mi.IsMuted=true -> blocks bob (403 CHAT_WRITE_FORBIDDEN).
+	mutedTrue := true
+	mutedFalse := false
+	if err := st.UpdateGroupMember(ctx, grp.GroupID, "u_r6_bob", nil, &mutedTrue); err != nil {
+		t.Fatalf("UpdateGroupMember(muted=true): %v", err)
+	}
+	if rec := doReq(t, h, http.MethodPost, commentPath, bobTok, map[string]any{"text": "blocked member mute"}); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "CHAT_WRITE_FORBIDDEN") {
+		t.Fatalf("P1-SEC-02 REGRESSION (REST mi.IsMuted): expected 403 CHAT_WRITE_FORBIDDEN, got %d %s", rec.Code, rec.Body.String())
+	}
+	if err := st.UpdateGroupMember(ctx, grp.GroupID, "u_r6_bob", nil, &mutedFalse); err != nil {
+		t.Fatalf("UpdateGroupMember(muted=false): %v", err)
+	}
+
+	// 4. Group DefaultBannedRightsJSON restricting send_messages OR send_plain -> blocks bob, allows managers.
+	for _, brJSON := range []string{`{"send_messages":true}`, `{"send_plain":true}`} {
+		if _, err := st.UpdateGroupDefaultBannedRights(ctx, grp.GroupID, false, brJSON); err != nil {
+			t.Fatalf("UpdateGroupDefaultBannedRights(%s): %v", brJSON, err)
+		}
+		if rec := doReq(t, h, http.MethodPost, commentPath, bobTok, map[string]any{"text": "blocked def " + brJSON}); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "CHAT_WRITE_FORBIDDEN") {
+			t.Fatalf("P1-SEC-02 REGRESSION (REST DefaultBannedRights %s): expected 403 CHAT_WRITE_FORBIDDEN, got %d %s", brJSON, rec.Code, rec.Body.String())
+		}
+		if rec := doReq(t, h, http.MethodPost, commentPath, mgrTok, map[string]any{"text": "mgr ok " + brJSON}); rec.Code != http.StatusCreated {
+			t.Fatalf("expected group admin allowed under DefaultBannedRights %s, got %d %s", brJSON, rec.Code, rec.Body.String())
+		}
+		expectedSaved++
+	}
+	if _, err := st.UpdateGroupDefaultBannedRights(ctx, grp.GroupID, false, `{}`); err != nil {
+		t.Fatalf("clear DefaultBannedRights: %v", err)
+	}
+
+	// 5. Per-member BannedRightsJSON restricting send_messages OR send_plain -> blocks bob; clearing restores access.
+	futureUntil := time.Now().UTC().Add(time.Hour)
+	for _, brJSON := range []string{`{"send_messages":true}`, `{"send_plain":true}`} {
+		if err := st.UpdateGroupMemberBannedRights(ctx, grp.GroupID, "u_r6_bob", false, brJSON, &futureUntil); err != nil {
+			t.Fatalf("UpdateGroupMemberBannedRights(%s): %v", brJSON, err)
+		}
+		if rec := doReq(t, h, http.MethodPost, commentPath, bobTok, map[string]any{"text": "blocked member br " + brJSON}); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "CHAT_WRITE_FORBIDDEN") {
+			t.Fatalf("P1-SEC-02 REGRESSION (REST per-member BannedRights %s): expected 403 CHAT_WRITE_FORBIDDEN, got %d %s", brJSON, rec.Code, rec.Body.String())
+		}
+	}
+	if err := st.UpdateGroupMemberBannedRights(ctx, grp.GroupID, "u_r6_bob", false, `{}`, nil); err != nil {
+		t.Fatalf("clear per-member BannedRights: %v", err)
+	}
+	if rec := doReq(t, h, http.MethodPost, commentPath, bobTok, map[string]any{"text": "restored bob ok"}); rec.Code != http.StatusCreated {
+		t.Fatalf("expected restored bob comment -> 201, got %d %s", rec.Code, rec.Body.String())
+	}
+	expectedSaved++
+
+	saved, err := st.ListGroupCallMessages(ctx, gc.CallID, 50)
+	if err != nil || len(saved) != expectedSaved {
+		t.Fatalf("expected exactly %d persisted group call comments (0 from rejected requests), got %d err=%v", expectedSaved, len(saved), err)
+	}
+}
+
 
 
 

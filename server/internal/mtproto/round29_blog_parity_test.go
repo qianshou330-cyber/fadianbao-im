@@ -3898,6 +3898,310 @@ func TestRound29_RC1_BirthdayAuthCacheInvalidationAndFreshFullUser(t *testing.T)
 	}
 }
 
+func TestRound29_W3T5_P1SEC01_SuggestBirthdayAntiPoachingMuteAndTargetStatus(t *testing.T) {
+	gw, st, _, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	s1, u1 := signInTestSession(t, gw, 92981, "test01", "Test123456!")
+	pwHash, _ := bcrypt.GenerateFromPassword([]byte("Test123456!"), bcrypt.MinCost)
+	u2 := &models.User{
+		UID:          "u_w3t5_sec01_stranger",
+		Username:     "w3t5_sec01_stranger",
+		Nickname:     "W3T5 Stranger",
+		PasswordHash: string(pwHash),
+		Role:         models.RoleMember,
+		Status:       "active",
+	}
+	if err := st.CreateUser(ctx, u2); err != nil {
+		t.Fatalf("CreateUser(u2): %v", err)
+	}
+
+	// Put u1 and u2 in a shared group without adding them as contacts, and disable stranger DMs.
+	grp := &models.Group{
+		GroupID:    "g_r29_w3t5_sec01",
+		Name:       "W3T5 SEC01 Group",
+		Kind:       models.GroupKindGroup,
+		OwnerUID:   u1.UID,
+		MemberUIDs: []string{u1.UID, u2.UID},
+	}
+	if err := st.CreateGroup(ctx, grp); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	curSet, _ := st.GetSettings(ctx)
+	curSet.Features.AllowStrangerDM = false
+	curSet.Features.AllowAddContact = false
+	if err := st.UpdateSettings(ctx, curSet); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	u2TGID := gw.idMap.UserID(ctx, st, u2.UID)
+	u2AH := gw.idMap.AccessHash("user", u2TGID)
+	inUser2 := &tg.InputUser{UserID: u2TGID, AccessHash: u2AH}
+	inPeer2 := &tg.InputPeerUser{UserID: u2TGID, AccessHash: u2AH}
+	dmKey := auditChannelKey(u1.UID, u2.UID, models.ChannelTypePerson)
+
+	if st.HasContact(ctx, u2.UID, u1.UID) || st.HasConversationHistory(ctx, u1.UID, u2.UID) {
+		t.Fatalf("precondition failed: expected u1 & u2 to be non-contacts with no DM history")
+	}
+
+	bday := tg.Birthday{Day: 14, Month: 7}
+	bday.SetYear(1996)
+
+	// 1. allow_stranger_dm=false MUST reject users.suggestBirthday with 403 PEER_STRANGER_DM_DISABLED
+	// and MUST NOT poison HasConversationHistory or persist any audit row.
+	if _, err := callRPC(t, gw, s1, &tg.UsersSuggestBirthdayRequest{ID: inUser2, Birthday: bday}); !tgerr.Is(err, "PEER_STRANGER_DM_DISABLED") {
+		t.Fatalf("P1-SEC-01 REGRESSION: expected PEER_STRANGER_DM_DISABLED for stranger suggestBirthday, got %v", err)
+	}
+	if st.HasConversationHistory(ctx, u1.UID, u2.UID) {
+		t.Fatalf("P1-SEC-01 REGRESSION: rejected users.suggestBirthday poisoned HasConversationHistory=true")
+	}
+	if msgs, err := st.ListChannelMessages(ctx, dmKey, models.ChannelTypePerson, 20); err != nil || len(msgs) != 0 {
+		t.Fatalf("P1-SEC-01 REGRESSION: expected 0 audit messages after rejected suggestBirthday, got len=%d err=%v", len(msgs), err)
+	}
+	// Subsequent messages.sendMessage to that stranger MUST STILL be rejected!
+	if _, err := callRPC(t, gw, s1, &tg.MessagesSendMessageRequest{
+		Peer:     inPeer2,
+		Message:  "poaching attempt after rejected suggestBirthday",
+		RandomID: 9298101,
+	}); !tgerr.Is(err, "PEER_STRANGER_DM_DISABLED") {
+		t.Fatalf("P1-SEC-01 REGRESSION: subsequent messages.sendMessage bypassed allow_stranger_dm=false, got %v", err)
+	}
+
+	// Make u1 & u2 mutual contacts to test global mute, target status, and blocklist checks.
+	if err := st.AddFriend(ctx, u1.UID, u2.UID, ""); err != nil {
+		t.Fatalf("AddFriend u1->u2: %v", err)
+	}
+	if err := st.AddFriend(ctx, u2.UID, u1.UID, ""); err != nil {
+		t.Fatalf("AddFriend u2->u1: %v", err)
+	}
+
+	// 2. Globally muted sender calling users.suggestBirthday MUST be rejected (403 CHAT_WRITE_FORBIDDEN) with 0 audit rows.
+	muteUntil := time.Now().UTC().Add(time.Hour)
+	if _, err := st.BatchSetUserMute(ctx, []string{u1.UID}, &muteUntil, "w3t5_sec01_mute"); err != nil {
+		t.Fatalf("BatchSetUserMute: %v", err)
+	}
+	gw.InvalidateAuthCacheForUser(u1.UID)
+	if _, err := callRPC(t, gw, s1, &tg.UsersSuggestBirthdayRequest{ID: inUser2, Birthday: bday}); !tgerr.Is(err, "CHAT_WRITE_FORBIDDEN") {
+		t.Fatalf("P1-SEC-01 REGRESSION: globally muted sender expected CHAT_WRITE_FORBIDDEN, got %v", err)
+	}
+	if msgs, err := st.ListChannelMessages(ctx, dmKey, models.ChannelTypePerson, 20); err != nil || len(msgs) != 0 {
+		t.Fatalf("P1-SEC-01 REGRESSION: globally muted suggestBirthday persisted %d audit rows (err=%v)", len(msgs), err)
+	}
+	if _, err := st.BatchSetUserMute(ctx, []string{u1.UID}, nil, ""); err != nil {
+		t.Fatalf("unmute u1: %v", err)
+	}
+	gw.InvalidateAuthCacheForUser(u1.UID)
+
+	// 3. Frozen or disabled target user MUST be rejected with 400 USER_ID_INVALID and 0 audit rows.
+	for _, badStatus := range []string{models.UserStatusFrozen, "disabled"} {
+		if _, err := st.BatchSetUserStatus(ctx, []string{u2.UID}, badStatus, "w3t5_sec01_status"); err != nil {
+			t.Fatalf("BatchSetUserStatus(%s): %v", badStatus, err)
+		}
+		if _, err := callRPC(t, gw, s1, &tg.UsersSuggestBirthdayRequest{ID: inUser2, Birthday: bday}); !tgerr.Is(err, "USER_ID_INVALID") {
+			t.Fatalf("P1-SEC-01 REGRESSION: target status=%s expected USER_ID_INVALID, got %v", badStatus, err)
+		}
+		if msgs, err := st.ListChannelMessages(ctx, dmKey, models.ChannelTypePerson, 20); err != nil || len(msgs) != 0 {
+			t.Fatalf("P1-SEC-01 REGRESSION: target status=%s persisted %d audit rows (err=%v)", badStatus, len(msgs), err)
+		}
+	}
+	if _, err := st.BatchSetUserStatus(ctx, []string{u2.UID}, "active", ""); err != nil {
+		t.Fatalf("restore u2 active: %v", err)
+	}
+
+	// 4. Bidirectional block: caller blocked target -> 403 USER_IS_BLOCKED, 0 audit rows.
+	if err := st.BlockUser(ctx, u1.UID, u2.UID); err != nil {
+		t.Fatalf("BlockUser: %v", err)
+	}
+	if _, err := callRPC(t, gw, s1, &tg.UsersSuggestBirthdayRequest{ID: inUser2, Birthday: bday}); !tgerr.Is(err, "USER_IS_BLOCKED") {
+		t.Fatalf("P1-SEC-01 REGRESSION: caller-blocked target expected USER_IS_BLOCKED, got %v", err)
+	}
+	if err := st.UnblockUser(ctx, u1.UID, u2.UID); err != nil {
+		t.Fatalf("UnblockUser: %v", err)
+	}
+
+	// 5. Active, non-muted mutual contact succeeds cleanly.
+	upds, err := callRPC(t, gw, s1, &tg.UsersSuggestBirthdayRequest{ID: inUser2, Birthday: bday})
+	if err != nil {
+		t.Fatalf("expected active contact users.suggestBirthday to succeed, got %v", err)
+	}
+	svcAction := upds.(*tg.Updates).Updates[0].(*tg.UpdateNewMessage).Message.(*tg.MessageService).Action.(*tg.MessageActionSuggestBirthday)
+	if svcAction.Birthday.Day != 14 || svcAction.Birthday.Month != 7 {
+		t.Fatalf("unexpected MessageActionSuggestBirthday payload: %+v", svcAction)
+	}
+}
+
+func TestRound29_W3T5_P1SEC02_GroupCallCommentsGlobalAndGroupMute(t *testing.T) {
+	gw, st, _, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	sAdmin, uAdmin := signInTestSession(t, gw, 92990, "admin", "Admin123456!")
+	sOwner, uOwner := signInTestSession(t, gw, 92991, "test01", "Test123456!")
+	sMember, uMember := signInTestSession(t, gw, 92992, "test02", "Test123456!")
+
+	// Create a third user to serve as a non-sysadmin group admin/manager.
+	pwHash, _ := bcrypt.GenerateFromPassword([]byte("Test123456!"), bcrypt.MinCost)
+	uMgr := &models.User{
+		UID:          "u_w3t5_grp_mgr",
+		Username:     "w3t5_mgr",
+		Nickname:     "W3T5 Mgr",
+		PasswordHash: string(pwHash),
+		Role:         models.RoleMember,
+		Status:       "active",
+	}
+	if err := st.CreateUser(ctx, uMgr); err != nil {
+		t.Fatalf("CreateUser(uMgr): %v", err)
+	}
+	sMgr, _ := signInTestSession(t, gw, 92993, "w3t5_mgr", "Test123456!")
+
+	grp := &models.Group{
+		GroupID:    "g_r29_w3t5_sec02",
+		Name:       "W3T5 SEC02 Call Group",
+		Kind:       models.GroupKindGroup,
+		OwnerUID:   uOwner.UID,
+		MemberUIDs: []string{uOwner.UID, uMember.UID, uMgr.UID, uAdmin.UID},
+	}
+	if err := st.CreateGroup(ctx, grp); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	if err := st.SetGroupAdmin(ctx, grp.GroupID, uMgr.UID, uOwner.UID, "admin", map[string]bool{"delete_messages": true}, "管理员"); err != nil {
+		t.Fatalf("SetGroupAdmin: %v", err)
+	}
+
+	curSet, _ := st.GetSettings(ctx)
+	curSet.Features.AllowGroupCall = true
+	curSet.Features.AllowGroupCallComments = true
+	if err := st.UpdateSettings(ctx, curSet); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	chID := gw.idMap.GroupID(ctx, st, grp.GroupID)
+	chAH := gw.idMap.AccessHash("channel", chID)
+	inChPeer := &tg.InputPeerChannel{ChannelID: chID, AccessHash: chAH}
+
+	gcCreate, err := callRPC(t, gw, sOwner, &tg.PhoneCreateGroupCallRequest{Peer: inChPeer, RandomID: 929901, Title: "SEC02 Room"})
+	if err != nil {
+		t.Fatalf("PhoneCreateGroupCall: %v", err)
+	}
+	gcObj := gcCreate.(*tg.Updates).Updates[0].(*tg.UpdateGroupCall).Call.(*tg.GroupCall)
+	inGC := &tg.InputGroupCall{ID: gcObj.ID, AccessHash: gcObj.AccessHash}
+	activeGC, err := st.GetActiveGroupCallByGroup(ctx, grp.GroupID)
+	if err != nil || activeGC == nil {
+		t.Fatalf("GetActiveGroupCallByGroup: %v", err)
+	}
+	for _, uid := range []string{uMember.UID, uMgr.UID, uAdmin.UID} {
+		if _, jErr := st.JoinGroupCall(ctx, activeGC.CallID, uid, false, false); jErr != nil {
+			t.Fatalf("JoinGroupCall(%s): %v", uid, jErr)
+		}
+	}
+
+	var randSeq int64 = 929910
+	sendComment := func(sess *liveSession, text string) error {
+		randSeq++
+		_, err := callRPC(t, gw, sess, &tg.PhoneSendGroupCallMessageRequest{
+			Call:     inGC,
+			RandomID: randSeq,
+			Message:  tg.TextWithEntities{Text: text},
+		})
+		return err
+	}
+
+	// Baseline: unmuted member can comment.
+	if err := sendComment(sMember, "baseline ok"); err != nil {
+		t.Fatalf("baseline member comment failed: %v", err)
+	}
+
+	// 1. Globally muted non-admin member MUST be rejected (403 CHAT_WRITE_FORBIDDEN).
+	muteUntil := time.Now().UTC().Add(time.Hour)
+	if _, err := st.BatchSetUserMute(ctx, []string{uMember.UID}, &muteUntil, "w3t5_global_mute"); err != nil {
+		t.Fatalf("BatchSetUserMute(member): %v", err)
+	}
+	gw.InvalidateAuthCacheForUser(uMember.UID)
+	if err := sendComment(sMember, "blocked global mute member"); !tgerr.Is(err, "CHAT_WRITE_FORBIDDEN") {
+		t.Fatalf("P1-SEC-02 REGRESSION: globally muted member expected CHAT_WRITE_FORBIDDEN, got %v", err)
+	}
+	// Globally muted non-sysadmin group owner MUST ALSO be rejected (403 CHAT_WRITE_FORBIDDEN).
+	if _, err := st.BatchSetUserMute(ctx, []string{uOwner.UID}, &muteUntil, "w3t5_owner_global_mute"); err != nil {
+		t.Fatalf("BatchSetUserMute(owner): %v", err)
+	}
+	gw.InvalidateAuthCacheForUser(uOwner.UID)
+	if err := sendComment(sOwner, "blocked global mute owner"); !tgerr.Is(err, "CHAT_WRITE_FORBIDDEN") {
+		t.Fatalf("P1-SEC-02 REGRESSION: globally muted group owner expected CHAT_WRITE_FORBIDDEN, got %v", err)
+	}
+	if _, err := st.BatchSetUserMute(ctx, []string{uMember.UID, uOwner.UID}, nil, ""); err != nil {
+		t.Fatalf("unmute users: %v", err)
+	}
+	gw.InvalidateAuthCacheForUser(uMember.UID)
+	gw.InvalidateAuthCacheForUser(uOwner.UID)
+
+	// 2. Group IsMutedAll=true -> blocks normal member (403 CHAT_WRITE_FORBIDDEN), allows owner/group-admin/sysadmin.
+	if _, err := st.UpdateGroupDefaultBannedRights(ctx, grp.GroupID, true, `{}`); err != nil {
+		t.Fatalf("UpdateGroupDefaultBannedRights(IsMutedAll): %v", err)
+	}
+	if err := sendComment(sMember, "blocked muted-all"); !tgerr.Is(err, "CHAT_WRITE_FORBIDDEN") {
+		t.Fatalf("P1-SEC-02 REGRESSION: IsMutedAll expected CHAT_WRITE_FORBIDDEN for member, got %v", err)
+	}
+	if err := sendComment(sOwner, "owner ok muted-all"); err != nil {
+		t.Fatalf("expected group owner allowed under IsMutedAll, got %v", err)
+	}
+	if err := sendComment(sMgr, "group admin ok muted-all"); err != nil {
+		t.Fatalf("expected group admin allowed under IsMutedAll, got %v", err)
+	}
+	if err := sendComment(sAdmin, "sysadmin ok muted-all"); err != nil {
+		t.Fatalf("expected sysadmin allowed under IsMutedAll, got %v", err)
+	}
+	if _, err := st.UpdateGroupDefaultBannedRights(ctx, grp.GroupID, false, `{}`); err != nil {
+		t.Fatalf("clear IsMutedAll: %v", err)
+	}
+
+	// 3. Per-member mi.IsMuted=true -> blocks normal member (403 CHAT_WRITE_FORBIDDEN).
+	mutedTrue := true
+	mutedFalse := false
+	if err := st.UpdateGroupMember(ctx, grp.GroupID, uMember.UID, nil, &mutedTrue); err != nil {
+		t.Fatalf("UpdateGroupMember(muted=true): %v", err)
+	}
+	if err := sendComment(sMember, "blocked per-member mute"); !tgerr.Is(err, "CHAT_WRITE_FORBIDDEN") {
+		t.Fatalf("P1-SEC-02 REGRESSION: per-member mi.IsMuted expected CHAT_WRITE_FORBIDDEN, got %v", err)
+	}
+	if err := st.UpdateGroupMember(ctx, grp.GroupID, uMember.UID, nil, &mutedFalse); err != nil {
+		t.Fatalf("UpdateGroupMember(muted=false): %v", err)
+	}
+
+	// 4. Group DefaultBannedRightsJSON restricting send_messages OR send_plain -> blocks member, allows managers.
+	for _, brJSON := range []string{`{"send_messages":true}`, `{"send_plain":true}`} {
+		if _, err := st.UpdateGroupDefaultBannedRights(ctx, grp.GroupID, false, brJSON); err != nil {
+			t.Fatalf("UpdateGroupDefaultBannedRights(%s): %v", brJSON, err)
+		}
+		if err := sendComment(sMember, "blocked default br "+brJSON); !tgerr.Is(err, "CHAT_WRITE_FORBIDDEN") {
+			t.Fatalf("P1-SEC-02 REGRESSION: DefaultBannedRights %s expected CHAT_WRITE_FORBIDDEN for member, got %v", brJSON, err)
+		}
+		if err := sendComment(sMgr, "mgr ok default br "+brJSON); err != nil {
+			t.Fatalf("expected group admin allowed under DefaultBannedRights %s, got %v", brJSON, err)
+		}
+	}
+	if _, err := st.UpdateGroupDefaultBannedRights(ctx, grp.GroupID, false, `{}`); err != nil {
+		t.Fatalf("clear DefaultBannedRights: %v", err)
+	}
+
+	// 5. Per-member BannedRightsJSON restricting send_messages OR send_plain -> blocks member; clearing restores access.
+	futureUntil := time.Now().UTC().Add(time.Hour)
+	for _, brJSON := range []string{`{"send_messages":true}`, `{"send_plain":true}`} {
+		if err := st.UpdateGroupMemberBannedRights(ctx, grp.GroupID, uMember.UID, false, brJSON, &futureUntil); err != nil {
+			t.Fatalf("UpdateGroupMemberBannedRights(%s): %v", brJSON, err)
+		}
+		if err := sendComment(sMember, "blocked member br "+brJSON); !tgerr.Is(err, "CHAT_WRITE_FORBIDDEN") {
+			t.Fatalf("P1-SEC-02 REGRESSION: per-member BannedRights %s expected CHAT_WRITE_FORBIDDEN, got %v", brJSON, err)
+		}
+	}
+	if err := st.UpdateGroupMemberBannedRights(ctx, grp.GroupID, uMember.UID, false, `{}`, nil); err != nil {
+		t.Fatalf("clear per-member BannedRights: %v", err)
+	}
+	if err := sendComment(sMember, "restored member ok"); err != nil {
+		t.Fatalf("expected member comment to succeed after clearing restrictions, got %v", err)
+	}
+}
+
 
 
 

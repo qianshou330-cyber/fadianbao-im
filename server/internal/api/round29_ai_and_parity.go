@@ -1822,6 +1822,14 @@ func (s *Server) handleSendGroupCallComment(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusForbidden, "当前群通话已关闭弹幕评论")
 		return
 	}
+	if code, reason := s.checkGroupSendRestrictionsEx(r.Context(), claims, grp, models.MsgTypeText, false, false, true); code != 0 {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error":   "CHAT_WRITE_FORBIDDEN",
+			"code":    "CHAT_WRITE_FORBIDDEN",
+			"message": reason,
+		})
+		return
+	}
 	// Anti-flood rate limit: max 10 comments per 10 seconds per user
 	if !allowSlidingWindowRate(&s.groupCallCommentRateMu, &s.groupCallCommentRate, claims.UID, 10, 10*time.Second) {
 		writeErr(w, http.StatusTooManyRequests, "弹幕发送过于频繁，请稍后再试")
@@ -1987,8 +1995,17 @@ func (s *Server) handleSuggestBirthday(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "无效的目标好友")
 		return
 	}
-	if _, err := s.store.GetUserByUID(r.Context(), targetUID); err != nil {
+	target, err := s.store.GetUserByUID(r.Context(), targetUID)
+	if err != nil || target == nil {
 		writeErr(w, http.StatusNotFound, "目标用户不存在")
+		return
+	}
+	if models.IsSystemUser(target.UID, target.Role) {
+		writeErr(w, http.StatusBadRequest, "无效的目标好友")
+		return
+	}
+	if target.Status != "active" || target.IsFrozen() {
+		writeErr(w, http.StatusBadRequest, "目标用户账号已被禁用或冻结")
 		return
 	}
 	if s.store.IsBlocked(r.Context(), targetUID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, targetUID) {
