@@ -92,6 +92,8 @@ const BUNDLED_BUILTIN_DOC_ID_RANGES: ReadonlyArray<readonly [number, number]> = 
   [909400, 909405],
   [909500, 909505],
   [909600, 909606],
+  // 18 canonical 50%-centered reaction center_icon .tgs assets under public/stickers/reaction_center/
+  [905001, 905018],
 ];
 
 export function isBundledBuiltinStickerId(id?: string | number): boolean {
@@ -106,7 +108,12 @@ export function isBundledBuiltinStickerId(id?: string | number): boolean {
 }
 
 export function getBundledBuiltinStickerUrl(docId: string | number): string {
-  return `./stickers/builtin/${String(docId).trim()}.tgs?v=461`;
+  const trimmed = String(docId).trim();
+  const n = Number(trimmed);
+  if (n >= 905001 && n <= 905018) {
+    return `./stickers/reaction_center/${trimmed}.tgs?v=462`;
+  }
+  return `./stickers/builtin/${trimmed}.tgs?v=461`;
 }
 
 const PACK_OFFICIAL: LocalStickerEntry[] = [

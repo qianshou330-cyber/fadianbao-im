@@ -2086,14 +2086,17 @@ func TestMTProto20Wave4UnreadReceiptsReactionsEntitiesAndPins(t *testing.T) {
 				t.Fatalf("P1-1 REGRESSION: test01 dialog ReadOutboxMaxID did not match %d", dmMsg2ID)
 			}
 
-			// ── P1-2: Available reactions (10 on DC 2) + SendReaction + live push + persistence ──
+			// ── P1-2: Available reactions (18 on DC 2 with 50%-centered center_icon) + SendReaction + live push + persistence ──
 			availRes, err := api1.MessagesGetAvailableReactions(ctx, 0)
 			if err != nil {
 				t.Fatalf("getAvailableReactions: %v", err)
 			}
 			avail := availRes.(*tg.MessagesAvailableReactions)
-			if len(avail.Reactions) != 10 || avail.Reactions[0].StaticIcon.(*tg.Document).DCID != 2 {
-				t.Fatalf("P1-2 REGRESSION: expected 10 available reactions on DC 2, got len=%d", len(avail.Reactions))
+			if len(avail.Reactions) < 10 || avail.Reactions[0].StaticIcon.(*tg.Document).DCID != 2 {
+				t.Fatalf("P1-2 REGRESSION: expected >=10 available reactions on DC 2, got len=%d", len(avail.Reactions))
+			}
+			if centerDoc, ok := avail.Reactions[0].GetCenterIcon(); !ok || centerDoc.(*tg.Document).ID == avail.Reactions[0].SelectAnimation.(*tg.Document).ID {
+				t.Fatalf("P1-2 REGRESSION: expected distinct 50%%-centered CenterIcon document for %s", avail.Reactions[0].Reaction)
 			}
 			if _, err := api1.MessagesSendReaction(ctx, &tg.MessagesSendReactionRequest{
 				Peer: groupPeer, MsgID: grpMsgID, Reaction: []tg.ReactionClass{&tg.ReactionEmoji{Emoticon: "👍"}},

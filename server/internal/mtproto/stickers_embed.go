@@ -1,10 +1,14 @@
 package mtproto
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"embed"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -497,15 +501,186 @@ type dbStickerRef struct {
 	IsCustomEmoji bool
 }
 
+const reactionCenterSetID int64 = 9050
+
+var (
+	defaultCenterReactionVectorThumb []byte
+	reactionCenterFiles              map[string][]byte
+)
+
+// buildCenteredReactionTGS wraps an existing 512x512 gzipped Lottie (.tgs) composition inside a
+// single Precomp layer scaled to scalePct% (50%) and centered at (w/2, h/2). Wrapping via a Precomp
+// asset preserves every original layer's ind, parent, track matte (tt/td), masksProperties, and nested
+// assets verbatim across tdesktop, Android, iOS, and Web A rlottie engines.
+func buildCenteredReactionTGS(srcGzip []byte, scalePct float64) ([]byte, error) {
+	if len(srcGzip) == 0 {
+		return nil, fmt.Errorf("empty source tgs")
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(srcGzip))
+	if err != nil {
+		return nil, fmt.Errorf("gzip open: %w", err)
+	}
+	rawJSON, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil {
+		return nil, fmt.Errorf("gzip read: %w", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(rawJSON, &doc); err != nil {
+		return nil, fmt.Errorf("json unmarshal: %w", err)
+	}
+	origLayers, ok := doc["layers"].([]any)
+	if !ok || len(origLayers) == 0 {
+		return nil, fmt.Errorf("missing lottie layers")
+	}
+
+	w := 512.0
+	if v, ok := doc["w"].(float64); ok && v > 0 {
+		w = v
+	}
+	h := 512.0
+	if v, ok := doc["h"].(float64); ok && v > 0 {
+		h = v
+	}
+	ip := 0.0
+	if v, ok := doc["ip"].(float64); ok {
+		ip = v
+	}
+	op := 60.0
+	if v, ok := doc["op"].(float64); ok && v > ip {
+		op = v
+	}
+
+	existingIDs := make(map[string]struct{}, 8)
+	var assets []any
+	if rawAssets, ok := doc["assets"].([]any); ok {
+		assets = make([]any, len(rawAssets), len(rawAssets)+1)
+		copy(assets, rawAssets)
+		for _, a := range rawAssets {
+			if am, ok := a.(map[string]any); ok {
+				if idStr, ok := am["id"].(string); ok {
+					existingIDs[idStr] = struct{}{}
+				}
+			}
+		}
+	} else {
+		assets = make([]any, 0, 1)
+	}
+
+	refID := "fdb_center_src"
+	for idx := 2; ; idx++ {
+		if _, taken := existingIDs[refID]; !taken {
+			break
+		}
+		refID = fmt.Sprintf("fdb_center_src_%d", idx)
+	}
+	assets = append(assets, map[string]any{
+		"id":     refID,
+		"layers": origLayers,
+	})
+	doc["assets"] = assets
+
+	cx := w / 2.0
+	cy := h / 2.0
+	doc["layers"] = []any{
+		map[string]any{
+			"ddd":   0,
+			"ind":   1,
+			"ty":    0,
+			"nm":    "fdb_center_wrap",
+			"refId": refID,
+			"sr":    1,
+			"ks": map[string]any{
+				"o": map[string]any{"a": 0, "k": 100},
+				"r": map[string]any{"a": 0, "k": 0},
+				"p": map[string]any{"a": 0, "k": []float64{cx, cy, 0}},
+				"a": map[string]any{"a": 0, "k": []float64{cx, cy, 0}},
+				"s": map[string]any{"a": 0, "k": []float64{scalePct, scalePct, 100}},
+			},
+			"ao": 0,
+			"w":  w,
+			"h":  h,
+			"ip": ip,
+			"op": op,
+			"st": ip,
+			"bm": 0,
+		},
+	}
+
+	outJSON, err := json.Marshal(doc)
+	if err != nil {
+		return nil, fmt.Errorf("json marshal: %w", err)
+	}
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil, fmt.Errorf("gzip writer: %w", err)
+	}
+	if _, err := gw.Write(outJSON); err != nil {
+		_ = gw.Close()
+		return nil, fmt.Errorf("gzip write: %w", err)
+	}
+	if err := gw.Close(); err != nil {
+		return nil, fmt.Errorf("gzip close: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+type reactionOverlayFS struct {
+	base fs.FS
+}
+
+func (o reactionOverlayFS) Open(name string) (fs.File, error) {
+	if data, ok := reactionCenterFiles[name]; ok {
+		return &memStickerFile{name: name, data: data, r: bytes.NewReader(data)}, nil
+	}
+	return o.base.Open(name)
+}
+
+func (o reactionOverlayFS) ReadFile(name string) ([]byte, error) {
+	if data, ok := reactionCenterFiles[name]; ok {
+		return append([]byte(nil), data...), nil
+	}
+	return fs.ReadFile(o.base, name)
+}
+
+type memStickerFile struct {
+	name string
+	data []byte
+	r    *bytes.Reader
+}
+
+func (f *memStickerFile) Stat() (fs.FileInfo, error) {
+	return memStickerFileInfo{name: f.name, size: int64(len(f.data))}, nil
+}
+func (f *memStickerFile) Read(p []byte) (int, error) { return f.r.Read(p) }
+func (f *memStickerFile) Close() error               { return nil }
+
+type memStickerFileInfo struct {
+	name string
+	size int64
+}
+
+func (fi memStickerFileInfo) Name() string       { return fi.name }
+func (fi memStickerFileInfo) Size() int64        { return fi.size }
+func (fi memStickerFileInfo) Mode() fs.FileMode  { return 0o444 }
+func (fi memStickerFileInfo) ModTime() time.Time { return time.Unix(int64(builtinStickerInstall), 0).UTC() }
+func (fi memStickerFileInfo) IsDir() bool        { return false }
+func (fi memStickerFileInfo) Sys() any           { return nil }
+
 func init() {
 	// Smooth 512x512 circular vector outline for .tgs PhotoPathSize thumbs (required by Android isAnimatedStickerDocument).
 	defaultStickerVectorThumb = encodeTelegramSVGPath("256,64C362,64,448,150,448,256C448,362,362,448,256,448C150,448,64,362,64,256C64,150,150,64,256,64")
+	// 50%-centered circular SVG outline matching the 50%-scaled center_icon safe area.
+	defaultCenterReactionVectorThumb = encodeTelegramSVGPath("256,160C309,160,352,203,352,256C352,309,309,352,256,352C203,352,160,309,160,256C160,203,203,160,256,160")
 
-	builtinStickerByID = make(map[int64]builtinStickerDef, 300)
+	builtinStickerByID = make(map[int64]builtinStickerDef, 320)
 	builtinStickerByFile = make(map[string]builtinStickerDef, 256)
-	builtinStickerBytes = make(map[int64][]byte, 300)
+	builtinStickerBytes = make(map[int64][]byte, 320)
 	builtinPackByID = make(map[int64]builtinStickerPackDef, len(builtinStickerPacks)+8)
 	builtinPackByShort = make(map[string]builtinStickerPackDef, len(builtinStickerPacks)+8)
+	reactionCenterFiles = make(map[string][]byte, len(builtinReactionsList))
 
 	registerPack := func(p builtinStickerPackDef, registerByFile bool) {
 		builtinPackByID[p.SetID] = p
@@ -530,15 +705,41 @@ func init() {
 	for _, dp := range builtinDicePacks {
 		registerPack(dp, false)
 	}
+
+	// Pre-generate canonical 50%-centered reaction center_icon .tgs payloads (DocIDs 905001..905018).
+	for _, r := range builtinReactionsList {
+		if r.CenterDocID == 0 {
+			continue
+		}
+		srcRaw := builtinStickerBytes[r.DocID]
+		if len(srcRaw) == 0 {
+			continue
+		}
+		centeredRaw, err := buildCenteredReactionTGS(srcRaw, 50.0)
+		if err != nil || len(centeredRaw) == 0 {
+			continue
+		}
+		fname := fmt.Sprintf("%d.tgs", r.CenterDocID)
+		builtinStickerByID[r.CenterDocID] = builtinStickerDef{
+			DocID:     r.CenterDocID,
+			SetID:     reactionCenterSetID,
+			FileName:  fname,
+			Emoji:     r.Emoji,
+			ShortName: "fadianbao_reaction_centers",
+		}
+		builtinStickerBytes[r.CenterDocID] = centeredRaw
+		reactionCenterFiles[fname] = centeredRaw
+	}
 }
 
-// BuiltinStickersFS returns the sub-filesystem rooted at stickers_tgs/ for HTTP serving via /api/v1/stickers/builtin/{file}.
+// BuiltinStickersFS returns the sub-filesystem rooted at stickers_tgs/ (plus generated 9050xx.tgs
+// centered reaction center_icon assets) for HTTP serving via /api/v1/stickers/builtin/{file}.
 func BuiltinStickersFS() fs.FS {
 	sub, err := fs.Sub(builtinStickersFS, "stickers_tgs")
 	if err != nil {
-		return builtinStickersFS
+		return reactionOverlayFS{base: builtinStickersFS}
 	}
-	return sub
+	return reactionOverlayFS{base: sub}
 }
 
 // BuiltinStickerPacksForAPI returns built-in animated sticker packs formatted for Web/Admin HTTP APIs.
@@ -594,14 +795,18 @@ func (g *Gateway) buildStickerDocument(item builtinStickerDef, dcID int) *tg.Doc
 			&tg.DocumentAttributeFilename{FileName: item.FileName},
 		}
 	} else {
+		var stickerSet tg.InputStickerSetClass = &tg.InputStickerSetID{
+			ID:         item.SetID,
+			AccessHash: setHash,
+		}
+		if item.SetID == reactionCenterSetID {
+			stickerSet = &tg.InputStickerSetEmpty{}
+		}
 		attrs = []tg.DocumentAttributeClass{
 			&tg.DocumentAttributeImageSize{W: 512, H: 512},
 			&tg.DocumentAttributeSticker{
-				Alt: item.Emoji,
-				Stickerset: &tg.InputStickerSetID{
-					ID:         item.SetID,
-					AccessHash: setHash,
-				},
+				Alt:        item.Emoji,
+				Stickerset: stickerSet,
 			},
 			&tg.DocumentAttributeFilename{FileName: item.FileName},
 		}
@@ -618,11 +823,15 @@ func (g *Gateway) buildStickerDocument(item builtinStickerDef, dcID int) *tg.Doc
 	}
 	// Mandatory Telegram compressed SVG vector outline thumb so Android MessageObject.isAnimatedStickerDocument
 	// (!document.thumbs.isEmpty()) renders .tgs as native 60fps animated stickers!
-	if len(defaultStickerVectorThumb) > 0 {
+	vecThumb := defaultStickerVectorThumb
+	if item.SetID == reactionCenterSetID && len(defaultCenterReactionVectorThumb) > 0 {
+		vecThumb = defaultCenterReactionVectorThumb
+	}
+	if len(vecThumb) > 0 {
 		doc.SetThumbs([]tg.PhotoSizeClass{
 			&tg.PhotoPathSize{
 				Type:  "j",
-				Bytes: append([]byte(nil), defaultStickerVectorThumb...),
+				Bytes: append([]byte(nil), vecThumb...),
 			},
 		})
 	}

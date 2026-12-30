@@ -854,7 +854,7 @@ func (g *Gateway) handleMessagesGetTopReactions(req *tg.MessagesGetTopReactionsR
 		out = append(out, &tg.ReactionEmoji{Emoticon: e})
 	}
 	return &tg.MessagesReactions{
-		Hash:      46010,
+		Hash:      46011,
 		Reactions: out,
 	}
 }

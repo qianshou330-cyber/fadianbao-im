@@ -244,25 +244,40 @@ func decodeMessageEntities(raw any) []tg.MessageEntityClass {
 }
 
 type builtinReactionDef struct {
-	Emoji string
-	Title string
-	DocID int64
+	Emoji       string
+	Title       string
+	DocID       int64
+	CenterDocID int64
+	AroundDocID int64
 }
 
+// Canonical 18 standard reactions aligned 1:1 with official Telegram MTProto reaction protocol:
+//   - DocID (900xxx): full-bleed 512x512 animated Noto .tgs for picker (SelectAnimation/AppearAnimation/StaticIcon/ActivateAnimation)
+//   - CenterDocID (9050xx): 50%-scaled centered 512x512 Lottie Precomp .tgs for message bubble pill CenterIcon
+//     (required by tdesktop 32px/18px slot, Android ImageLoader 2x lastreactframe, iOS 2.0x ReactionIconView, Web A 1.9x multiplier)
+//   - AroundDocID: thematic burst animation for AroundAnimation/EffectAnimation
 var builtinReactionsList = []builtinReactionDef{
-	{Emoji: "👍", Title: "赞", DocID: 900101},
-	{Emoji: "❤️", Title: "红心", DocID: 900104},
-	{Emoji: "🔥", Title: "火热", DocID: 900103},
-	{Emoji: "😂", Title: "大笑", DocID: 900102},
-	{Emoji: "😮", Title: "惊讶", DocID: 900106},
-	{Emoji: "😢", Title: "难过", DocID: 900208},
-	{Emoji: "🎉", Title: "庆祝", DocID: 900105},
-	{Emoji: "👏", Title: "鼓掌", DocID: 900107},
-	{Emoji: "🙏", Title: "感谢", DocID: 900108},
-	{Emoji: "👎", Title: "踩", DocID: 900301},
+	{Emoji: "👍", Title: "赞", DocID: 900611, CenterDocID: 905001, AroundDocID: 900313},
+	{Emoji: "❤️", Title: "红心", DocID: 900601, CenterDocID: 905002, AroundDocID: 900104},
+	{Emoji: "🔥", Title: "火热", DocID: 900708, CenterDocID: 905003, AroundDocID: 900314},
+	{Emoji: "😂", Title: "大笑", DocID: 900501, CenterDocID: 905004, AroundDocID: 900316},
+	{Emoji: "😮", Title: "惊讶", DocID: 900527, CenterDocID: 905005, AroundDocID: 900313},
+	{Emoji: "😢", Title: "难过", DocID: 900525, CenterDocID: 905006, AroundDocID: 900313},
+	{Emoji: "🎉", Title: "庆祝", DocID: 900714, CenterDocID: 905007, AroundDocID: 900316},
+	{Emoji: "👏", Title: "鼓掌", DocID: 900613, CenterDocID: 905008, AroundDocID: 900316},
+	{Emoji: "🙏", Title: "感谢", DocID: 900615, CenterDocID: 905009, AroundDocID: 900103},
+	{Emoji: "👎", Title: "踩", DocID: 900612, CenterDocID: 905010, AroundDocID: 900313},
+	{Emoji: "💯", Title: "满分", DocID: 900707, CenterDocID: 905011, AroundDocID: 900313},
+	{Emoji: "👌", Title: "OK", DocID: 900617, CenterDocID: 905012, AroundDocID: 900103},
+	{Emoji: "🤝", Title: "合作", DocID: 900616, CenterDocID: 905013, AroundDocID: 900103},
+	{Emoji: "😍", Title: "喜欢", DocID: 900511, CenterDocID: 905014, AroundDocID: 900104},
+	{Emoji: "🤯", Title: "震撼", DocID: 900529, CenterDocID: 905015, AroundDocID: 900315},
+	{Emoji: "⭐", Title: "星标", DocID: 900311, CenterDocID: 905016, AroundDocID: 900313},
+	{Emoji: "💎", Title: "钻石", DocID: 900704, CenterDocID: 905017, AroundDocID: 900103},
+	{Emoji: "❤️‍🔥", Title: "炽热", DocID: 900104, CenterDocID: 905018, AroundDocID: 900314},
 }
 
-const fdbAvailableReactionsHash = 400101
+const fdbAvailableReactionsHash = 400202
 
 func (g *Gateway) buildAvailableReactions(dcID int, clientHash int) tg.MessagesAvailableReactionsClass {
 	if clientHash == fdbAvailableReactionsHash {
@@ -271,14 +286,27 @@ func (g *Gateway) buildAvailableReactions(dcID int, clientHash int) tg.MessagesA
 	if dcID <= 0 {
 		dcID = g.dcID
 	}
-	effectDoc := g.buildStickerDocument(builtinStickerByID[900104], dcID)
+	defaultEffectItem := builtinStickerByID[900313]
 	list := make([]tg.AvailableReaction, 0, len(builtinReactionsList))
 	for _, r := range builtinReactionsList {
 		item, ok := builtinStickerByID[r.DocID]
 		if !ok {
-			item = builtinStickerByID[900104]
+			item = builtinStickerByID[900611]
 		}
 		doc := g.buildStickerDocument(item, dcID)
+
+		aroundItem, okAround := builtinStickerByID[r.AroundDocID]
+		if !okAround {
+			aroundItem = defaultEffectItem
+		}
+		aroundDoc := g.buildStickerDocument(aroundItem, dcID)
+
+		centerItem, okCenter := builtinStickerByID[r.CenterDocID]
+		if !okCenter {
+			centerItem = item
+		}
+		centerDoc := g.buildStickerDocument(centerItem, dcID)
+
 		ar := tg.AvailableReaction{
 			Reaction:          r.Emoji,
 			Title:             r.Title,
@@ -286,10 +314,10 @@ func (g *Gateway) buildAvailableReactions(dcID int, clientHash int) tg.MessagesA
 			AppearAnimation:   doc,
 			SelectAnimation:   doc,
 			ActivateAnimation: doc,
-			EffectAnimation:   effectDoc,
+			EffectAnimation:   aroundDoc,
 		}
-		ar.SetAroundAnimation(effectDoc)
-		ar.SetCenterIcon(doc)
+		ar.SetAroundAnimation(aroundDoc)
+		ar.SetCenterIcon(centerDoc)
 		list = append(list, ar)
 	}
 	return &tg.MessagesAvailableReactions{

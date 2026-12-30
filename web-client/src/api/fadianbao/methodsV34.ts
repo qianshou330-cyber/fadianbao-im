@@ -172,7 +172,10 @@ function mapAiHttpError(err: any): 'floodPremium' | 'aiError' | 'toneInvalid' | 
   return 'generic';
 }
 
-const AVAILABLE_REACTION_EMOJIS = ['👍', '❤️', '🔥', '🎉', '😂', '😮', '😢', '🙏', '👏', '🤝'];
+const AVAILABLE_REACTION_EMOJIS = [
+  '👍', '❤️', '🔥', '😂', '😮', '😢', '🎉', '👏', '🙏', '👎',
+  '💯', '👌', '🤝', '😍', '🤯', '⭐', '💎', '❤️‍🔥',
+];
 
 // Short coalesced cache so 14 parallel fetchPrivacySettings calls hit the backend once
 let privacyCachePromise: Promise<Record<string, any>> | undefined;

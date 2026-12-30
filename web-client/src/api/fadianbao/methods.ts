@@ -157,21 +157,35 @@ import { webrtcCallManager } from './webrtcCall';
 import { EN_LANGUAGE, ZH_HANS_LANGUAGE, ZH_HANS_STRINGS } from './zhHansPack';
 
 const ALLOWED_SCHEDULE_REPEAT_PERIODS = new Set([0, 86400, 604800, 1209600, 2592000, 31536000]);
-const AVAILABLE_REACTION_EMOJIS = ['👍', '❤️', '🔥', '🎉', '😂', '😮', '😢', '🙏', '👏', '🤝', '⭐', '💎'];
-export const REACTION_TGS_BY_EMOJI: Record<string, { iconDocId: string; aroundDocId?: string; title: string }> = {
-  '👍': { iconDocId: '900611', aroundDocId: '900104', title: '赞' },
-  '❤️': { iconDocId: '900601', aroundDocId: '900104', title: '红心' },
-  '❤': { iconDocId: '900601', aroundDocId: '900104', title: '红心' },
-  '🔥': { iconDocId: '900708', aroundDocId: '900314', title: '火热' },
-  '🎉': { iconDocId: '900714', aroundDocId: '900316', title: '庆祝' },
-  '😂': { iconDocId: '900501', aroundDocId: '900316', title: '大笑' },
-  '😮': { iconDocId: '900527', aroundDocId: '900313', title: '惊讶' },
-  '😢': { iconDocId: '900525', aroundDocId: '900104', title: '难过' },
-  '🙏': { iconDocId: '900615', aroundDocId: '900311', title: '感谢' },
-  '👏': { iconDocId: '900613', aroundDocId: '900316', title: '鼓掌' },
-  '🤝': { iconDocId: '900616', aroundDocId: '900311', title: '合作' },
-  '⭐': { iconDocId: '900311', aroundDocId: '900313', title: '星标' },
-  '💎': { iconDocId: '900704', aroundDocId: '900106', title: '钻石' },
+const AVAILABLE_REACTION_EMOJIS = [
+  '👍', '❤️', '🔥', '😂', '😮', '😢', '🎉', '👏', '🙏', '👎',
+  '💯', '👌', '🤝', '😍', '🤯', '⭐', '💎', '❤️‍🔥',
+];
+export const REACTION_TGS_BY_EMOJI: Record<string, {
+  iconDocId: string;
+  centerDocId: string;
+  aroundDocId?: string;
+  title: string;
+}> = {
+  '👍': { iconDocId: '900611', centerDocId: '905001', aroundDocId: '900313', title: '赞' },
+  '❤️': { iconDocId: '900601', centerDocId: '905002', aroundDocId: '900104', title: '红心' },
+  '❤': { iconDocId: '900601', centerDocId: '905002', aroundDocId: '900104', title: '红心' },
+  '🔥': { iconDocId: '900708', centerDocId: '905003', aroundDocId: '900314', title: '火热' },
+  '😂': { iconDocId: '900501', centerDocId: '905004', aroundDocId: '900316', title: '大笑' },
+  '😮': { iconDocId: '900527', centerDocId: '905005', aroundDocId: '900313', title: '惊讶' },
+  '😢': { iconDocId: '900525', centerDocId: '905006', aroundDocId: '900313', title: '难过' },
+  '🎉': { iconDocId: '900714', centerDocId: '905007', aroundDocId: '900316', title: '庆祝' },
+  '👏': { iconDocId: '900613', centerDocId: '905008', aroundDocId: '900316', title: '鼓掌' },
+  '🙏': { iconDocId: '900615', centerDocId: '905009', aroundDocId: '900103', title: '感谢' },
+  '👎': { iconDocId: '900612', centerDocId: '905010', aroundDocId: '900313', title: '踩' },
+  '💯': { iconDocId: '900707', centerDocId: '905011', aroundDocId: '900313', title: '满分' },
+  '👌': { iconDocId: '900617', centerDocId: '905012', aroundDocId: '900103', title: 'OK' },
+  '🤝': { iconDocId: '900616', centerDocId: '905013', aroundDocId: '900103', title: '合作' },
+  '😍': { iconDocId: '900511', centerDocId: '905014', aroundDocId: '900104', title: '喜欢' },
+  '🤯': { iconDocId: '900529', centerDocId: '905015', aroundDocId: '900315', title: '震撼' },
+  '⭐': { iconDocId: '900311', centerDocId: '905016', aroundDocId: '900313', title: '星标' },
+  '💎': { iconDocId: '900704', centerDocId: '905017', aroundDocId: '900103', title: '钻石' },
+  '❤️‍🔥': { iconDocId: '900104', centerDocId: '905018', aroundDocId: '900314', title: '炽热' },
 };
 
 // Matches official MTProto & server free TGS message send effects 1:1
@@ -6742,6 +6756,9 @@ export async function dispatchFdbMethod(
         const tgsInfo = REACTION_TGS_BY_EMOJI[emoticon];
         if (tgsInfo && isBundledBuiltinStickerId(tgsInfo.iconDocId)) {
           const iconDoc = buildReactionTgsDocument(tgsInfo.iconDocId);
+          const centerDoc = tgsInfo.centerDocId && isBundledBuiltinStickerId(tgsInfo.centerDocId)
+            ? buildReactionTgsDocument(tgsInfo.centerDocId)
+            : iconDoc;
           const aroundDoc = tgsInfo.aroundDocId && isBundledBuiltinStickerId(tgsInfo.aroundDocId)
             ? buildReactionTgsDocument(tgsInfo.aroundDocId)
             : undefined;
@@ -6750,7 +6767,7 @@ export async function dispatchFdbMethod(
             title: tgsInfo.title || emoticon,
             appearAnimation: iconDoc,
             selectAnimation: iconDoc,
-            centerIcon: iconDoc,
+            centerIcon: centerDoc,
             ...(aroundDoc ? { aroundAnimation: aroundDoc } : {}),
             isLocalCache: true,
           };
