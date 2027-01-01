@@ -35,7 +35,10 @@ func (g *Gateway) canUserAccessMediaCached(ctx context.Context, uid, fileID stri
 	g.mediaACLMu.RUnlock()
 
 	allowed, err := g.store.CanUserAccessMediaFile(ctx, uid, fileID)
-	if err != nil {
+	if err != nil || !allowed {
+		// Never cache negative (allowed == false) ACL results: otherwise a non-member
+		// who probes before joining/being invited (or before media is attached to a
+		// welcome message / poll option) hits a stale 30s 403 CHAT_FORBIDDEN denial.
 		return false
 	}
 
@@ -54,11 +57,11 @@ func (g *Gateway) canUserAccessMediaCached(ctx context.Context, uid, fileID stri
 		}
 	}
 	g.mediaACLCache[cacheKey] = cachedMediaACLEntry{
-		allowed:   allowed,
+		allowed:   true,
 		expiresAt: now.Add(mediaACLCacheTTL),
 	}
 	g.mediaACLMu.Unlock()
-	return allowed
+	return true
 }
 
 // invalidateMediaACLCache clears cached media ACL entries (called on recall/delete/kick/ban).

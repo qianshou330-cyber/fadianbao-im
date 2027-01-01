@@ -994,5 +994,87 @@ func TestRound31_R4_MTProto_UnicodeSimpleFoldAndQueryPoisonURLClosure(t *testing
 	}
 }
 
+func TestRound31_MediaACLCacheNoNegativeCachePoisoning(t *testing.T) {
+	gw, st, _, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	s1, u1 := signInTestSession(t, gw, 998101, "test01", "Test123456!")
+	_, u2 := signInTestSession(t, gw, 998102, "test02", "Test123456!")
+
+	grp := &models.Group{
+		GroupID:    "g_r31_acl_negcache",
+		Name:       "R31 ACL NegCache Group",
+		OwnerUID:   u1.UID,
+		MemberUIDs: []string{u1.UID},
+		CreatedAt:  time.Now().UTC(),
+	}
+	if err := st.CreateGroup(ctx, grp); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	const fileID = "mf_r31_welcome_acl_negcache"
+	if err := st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID:      fileID,
+		UploaderUID: u1.UID,
+		MimeType:    "image/jpeg",
+		SizeBytes:   128,
+	}); err != nil {
+		t.Fatalf("SaveMediaFile: %v", err)
+	}
+	if err := st.UpsertGroupWelcomeMessage(ctx, &models.GroupWelcomeMessage{
+		GroupID:     grp.GroupID,
+		MsgSeq:      1,
+		PayloadJSON: `{"type":2,"text":"Welcome photo","file_id":"` + fileID + `"}`,
+		CreatedBy:   u1.UID,
+		UpdatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("UpsertGroupWelcomeMessage: %v", err)
+	}
+
+	// 1. Non-member u2 probe MUST return false AND MUST NOT poison mediaACLCache with a 30s negative entry.
+	if gw.canUserAccessMediaCached(ctx, u2.UID, fileID) {
+		t.Fatalf("non-member u2 unexpectedly allowed access to welcome media %s", fileID)
+	}
+	gw.mediaACLMu.RLock()
+	_, negCached := gw.mediaACLCache[u2.UID+"|"+fileID]
+	gw.mediaACLMu.RUnlock()
+	if negCached {
+		t.Fatalf("R31-T1-17 REGRESSION: negative ACL decision was cached in mediaACLCache")
+	}
+
+	// 2. Owner invites u2 into the group -> IMMEDIATE subsequent canUserAccessMediaCached MUST return true (0 stale 30s denial!).
+	chID := gw.idMap.RegisterGroup(grp)
+	inCh := &tg.InputChannel{ChannelID: chID, AccessHash: gw.idMap.AccessHash("channel", chID)}
+	u2ID := gw.idMap.RegisterUser(u2)
+	inU2 := &tg.InputUser{UserID: u2ID, AccessHash: gw.idMap.AccessHash("user", u2ID)}
+	if _, err := callRPC(t, gw, s1, &tg.ChannelsInviteToChannelRequest{
+		Channel: inCh,
+		Users:   []tg.InputUserClass{inU2},
+	}); err != nil {
+		t.Fatalf("ChannelsInviteToChannel: %v", err)
+	}
+	if !gw.canUserAccessMediaCached(ctx, u2.UID, fileID) {
+		t.Fatalf("R31-T1-17 REGRESSION: freshly-joined member u2 hit stale 403/false in canUserAccessMediaCached!")
+	}
+	gw.mediaACLMu.RLock()
+	posEntry, posCached := gw.mediaACLCache[u2.UID+"|"+fileID]
+	gw.mediaACLMu.RUnlock()
+	if !posCached || !posEntry.allowed {
+		t.Fatalf("expected positive ACL entry cached after member access, got cached=%v entry=%+v", posCached, posEntry)
+	}
+
+	// 3. Owner kicks u2 -> invalidateMediaACLCache evicts positive entry -> immediate denial returns false.
+	if _, err := callRPC(t, gw, s1, &tg.ChannelsEditBannedRequest{
+		Channel:      inCh,
+		Participant:  &tg.InputPeerUser{UserID: u2ID, AccessHash: inU2.AccessHash},
+		BannedRights: tg.ChatBannedRights{ViewMessages: true},
+	}); err != nil {
+		t.Fatalf("ChannelsEditBanned(kick): %v", err)
+	}
+	if gw.canUserAccessMediaCached(ctx, u2.UID, fileID) {
+		t.Fatalf("R31-T1-17 REGRESSION: kicked member u2 still allowed via stale positive mediaACLCache!")
+	}
+}
+
 
 

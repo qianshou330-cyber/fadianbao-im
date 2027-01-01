@@ -2520,7 +2520,7 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 	wantsTTL := req.AutoDeleteTTLSec != nil || req.HistoryTTLSec != nil
 	wantsProtect := req.ProtectContent != nil
 	wantsTheme := req.ThemeEmoticon != nil
-	if req.ChannelType == models.ChannelTypePerson && models.IsSystemUser(req.ChannelID, "") {
+	if req.ChannelType == models.ChannelTypePerson && (models.IsSystemUser(req.ChannelID, "") || req.ChannelID == "777000") {
 		if wantsTTL || wantsProtect || wantsTheme {
 			writeErr(w, http.StatusForbidden, "官方服务通知账号不支持设置自动删除、防转发保护或会话主题")
 			return

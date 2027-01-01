@@ -567,12 +567,20 @@ func TestRound31_SRV05_ChannelPrefsThemeIDORAnd1v1BidirectionalSync(t *testing.T
 	}); rec.Code != http.StatusForbidden {
 		t.Fatalf("SRV-R31-05 REGRESSION: non-admin member group theme MUST return 403, got %d %s", rec.Code, rec.Body.String())
 	}
-	// 3. System user 777000 -> 403.
-	if rec := doReq(t, h, http.MethodPut, "/api/v1/channels/prefs", aliceTok, map[string]any{
-		"channel_id": models.SystemServiceUID, "channel_type": models.ChannelTypePerson, "theme_emoticon": "🔥",
-	}); rec.Code != http.StatusForbidden {
-		t.Fatalf("SRV-R31-05 REGRESSION: system user 777000 theme MUST return 403, got %d %s", rec.Code, rec.Body.String())
+	// 3. System user sys_777000 AND raw 777000 -> 403 (even when allow_stranger_dm=true).
+	sysCfg, _ := st.GetSettings(ctx)
+	prevStrangerDM := sysCfg.Features.AllowStrangerDM
+	sysCfg.Features.AllowStrangerDM = true
+	_ = st.UpdateSettings(ctx, sysCfg)
+	for _, sysTarget := range []string{models.SystemServiceUID, "777000"} {
+		if rec := doReq(t, h, http.MethodPut, "/api/v1/channels/prefs", aliceTok, map[string]any{
+			"channel_id": sysTarget, "channel_type": models.ChannelTypePerson, "theme_emoticon": "🔥",
+		}); rec.Code != http.StatusForbidden {
+			t.Fatalf("SRV-R31-05 REGRESSION: system user %q theme MUST return 403, got %d %s", sysTarget, rec.Code, rec.Body.String())
+		}
 	}
+	sysCfg.Features.AllowStrangerDM = prevStrangerDM
+	_ = st.UpdateSettings(ctx, sysCfg)
 	// 4. Owner Alice on group -> 200 and persists Group.ThemeEmoticon.
 	if rec := doReq(t, h, http.MethodPut, "/api/v1/channels/prefs", aliceTok, map[string]any{
 		"channel_id": grp.GroupID, "channel_type": models.ChannelTypeGroup, "theme_emoticon": "🌟",
