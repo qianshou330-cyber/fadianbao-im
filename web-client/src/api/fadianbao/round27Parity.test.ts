@@ -62,11 +62,11 @@ describe('Round 27 Web A v4.6.20 Parity Suite', () => {
   });
 
   describe('1. Version bump & 70 boolean feature flags', () => {
-    it('bumps version to 4.6.22 in appUpdater and public/fdb-version.json', () => {
-      expect(FDB_CLIENT_VERSION).toBe('4.6.22');
+    it('bumps version to 4.6.23 in appUpdater and public/fdb-version.json', () => {
+      expect(FDB_CLIENT_VERSION).toBe('4.6.23');
       const manifest = JSON.parse(readFileSync(VERSION_MANIFEST_PATH, 'utf8'));
-      expect(manifest.version).toBe('4.6.22');
-      expect(String(manifest.changelog)).toContain('v4.6.22');
+      expect(manifest.version).toBe('4.6.23');
+      expect(String(manifest.changelog)).toContain('v4.6.23');
     });
 
     it('defines exactly 70 boolean flags with locked defaults and global non-bypass on allow_custom_proxy & allow_ai_tools', () => {

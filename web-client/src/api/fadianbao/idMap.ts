@@ -19,6 +19,8 @@ const tgToGoTopic = new Map<string, string>(); // key: `${groupId}:${tgTopicId}`
 const goMsgToTg = new Map<string, number>();
 const tgToGoMsg = new Map<string, string>(); // key: `${tgChatId}:${tgMsgId}` -> goMsgId
 
+const folderTgToGoId = new Map<number, string>();
+
 let monotonicMsgSeed = 1000;
 
 function fnv1a32(input: string): number {
@@ -209,6 +211,42 @@ export function tgMsgNumToGoId(tgChatId: string, tgMsgNum: number): string | und
   return tgToGoMsg.get(`${tgChatId}:${tgMsgNum}`);
 }
 
+export function setGoFolderIdMapping(tgFolderId: number, goFolderId: string): void {
+  if (Number.isFinite(tgFolderId) && goFolderId) {
+    folderTgToGoId.set(tgFolderId, goFolderId);
+  }
+}
+
+export function deleteGoFolderIdMapping(tgFolderId: number): void {
+  if (Number.isFinite(tgFolderId)) {
+    folderTgToGoId.delete(tgFolderId);
+  }
+}
+
+export function clearGoFolderIdMappings(): void {
+  folderTgToGoId.clear();
+}
+
+export function resolveGoFolderId(tgFolderId: number | string | undefined | null): string | undefined {
+  if (tgFolderId === undefined || tgFolderId === null) return undefined;
+  if (typeof tgFolderId === 'string') {
+    const trimmed = tgFolderId.trim();
+    if (!trimmed) return undefined;
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric) && folderTgToGoId.has(numeric)) {
+      return folderTgToGoId.get(numeric);
+    }
+    if (/^(fld_|mtf:|mtfolder_)/.test(trimmed)) {
+      return trimmed;
+    }
+    return undefined;
+  }
+  if (typeof tgFolderId === 'number' && Number.isFinite(tgFolderId)) {
+    return folderTgToGoId.get(tgFolderId);
+  }
+  return undefined;
+}
+
 export function clearIdMappings() {
   goUserToTg.clear();
   tgToGoUser.clear();
@@ -218,4 +256,5 @@ export function clearIdMappings() {
   tgToGoTopic.clear();
   goMsgToTg.clear();
   tgToGoMsg.clear();
+  folderTgToGoId.clear();
 }

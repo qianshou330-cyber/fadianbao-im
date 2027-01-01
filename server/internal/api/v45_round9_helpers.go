@@ -273,13 +273,46 @@ func (s *Server) handleConfirmSession(w http.ResponseWriter, r *http.Request) {
 		}
 		resp["confirmed"] = true
 	}
-	if req.CallsEnabled != nil {
-		resp["calls_enabled"] = *req.CallsEnabled
-	}
-	if req.SecretChatsEnabled != nil {
-		resp["secret_chats_enabled"] = *req.SecretChatsEnabled
+	if req.CallsEnabled != nil || req.SecretChatsEnabled != nil {
+		st := s.loadSessionAuthSettings(r.Context(), claims.UID, sid)
+		if req.CallsEnabled != nil {
+			st.CallRequestsDisabled = !*req.CallsEnabled
+			resp["calls_enabled"] = *req.CallsEnabled
+		}
+		if req.SecretChatsEnabled != nil {
+			st.EncryptedRequestsDisabled = !*req.SecretChatsEnabled
+			resp["secret_chats_enabled"] = *req.SecretChatsEnabled
+		}
+		if err := s.saveSessionAuthSettings(r.Context(), claims.UID, sid, st); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+type restSessionAuthSettings struct {
+	CallRequestsDisabled      bool `json:"call_requests_disabled,omitempty"`
+	EncryptedRequestsDisabled bool `json:"encrypted_requests_disabled,omitempty"`
+}
+
+func (s *Server) loadSessionAuthSettings(ctx context.Context, uid, sid string) restSessionAuthSettings {
+	var out restSessionAuthSettings
+	if s == nil || s.store == nil || uid == "" || sid == "" {
+		return out
+	}
+	if raw, err := s.store.GetSystemKV(ctx, "auth_settings:"+uid+":"+sid); err == nil && strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	return out
+}
+
+func (s *Server) saveSessionAuthSettings(ctx context.Context, uid, sid string, st restSessionAuthSettings) error {
+	if s == nil || s.store == nil || uid == "" || sid == "" {
+		return nil
+	}
+	raw, _ := json.Marshal(st)
+	return s.store.SetSystemKV(ctx, "auth_settings:"+uid+":"+sid, string(raw))
 }
 
 func (s *Server) notifyNewAuthorizationSession(uid string, sess *models.UserSession) {
@@ -825,7 +858,7 @@ func (s *Server) checkGroupSendRestrictionsEx(ctx context.Context, claims *Claim
 	if !s.store.IsGroupMember(ctx, g.GroupID, claims.UID) {
 		return http.StatusForbidden, "您不是该群组成员"
 	}
-	isGroupMgr := g.OwnerUID == claims.UID || s.store.IsGroupAdminOrOwner(ctx, g.GroupID, claims.UID)
+	isGroupMgr := g.IsActiveOwner(claims.UID) || s.store.IsGroupAdminOrOwner(ctx, g.GroupID, claims.UID)
 	if isGroupMgr {
 		return 0, ""
 	}
@@ -864,7 +897,7 @@ func (s *Server) checkGroupStructuredMediaAndLinksAllowed(ctx context.Context, c
 	if g == nil || claims == nil || (!isLocationOrContact && !hasLink) {
 		return 0, ""
 	}
-	if models.IsAdminRole(claims.Role) || g.OwnerUID == claims.UID || s.store.IsGroupAdminOrOwner(ctx, g.GroupID, claims.UID) {
+	if models.IsAdminRole(claims.Role) || g.IsActiveOwner(claims.UID) || s.store.IsGroupAdminOrOwner(ctx, g.GroupID, claims.UID) {
 		return 0, ""
 	}
 	checkBR := func(br apiBannedRights) (int, string) {
@@ -926,7 +959,7 @@ func (s *Server) checkLinkedDiscussionGroupCommentRestrictions(ctx context.Conte
 	if s.store.IsGroupBanned(ctx, discGrp.GroupID, claims.UID) {
 		return http.StatusForbidden, "您已被该讨论群组封禁"
 	}
-	if discGrp.OwnerUID == claims.UID || s.store.IsGroupAdminOrOwner(ctx, discGrp.GroupID, claims.UID) {
+	if discGrp.IsActiveOwner(claims.UID) || s.store.IsGroupAdminOrOwner(ctx, discGrp.GroupID, claims.UID) {
 		return 0, ""
 	}
 	if discGrp.JoinToSend && !s.store.IsGroupMember(ctx, discGrp.GroupID, claims.UID) {

@@ -427,6 +427,31 @@ export default function FeatureFlagsPage({
     setStoryDefaultNoforwards(s?.story_default_noforwards !== false);
   };
 
+  const applyServerSettings = (s: SystemSettings) => {
+    const resolvedPolicy = resolveVoiceCallPolicy(s);
+    const resolvedAntiRecall = resolveAntiRecallMode(s);
+    const resolvedScreenshotNotify =
+      s.enable_screenshot_notify !== undefined
+        ? s.enable_screenshot_notify
+        : s.features?.enable_screenshot_notify !== false;
+    setSettings(s);
+    setFlags({
+      ...DEFAULT_FEATURE_FLAGS,
+      ...(s.features || {}),
+      voice_call_policy: resolvedPolicy,
+      anti_recall_mode: resolvedAntiRecall,
+      enable_screenshot_notify: resolvedScreenshotNotify,
+    });
+    setVoiceCallPolicy(resolvedPolicy);
+    setAntiRecallMode(resolvedAntiRecall);
+    setAdminBypass(s.admin_bypass_flags !== false);
+    setEnableScreenshotNotify(resolvedScreenshotNotify);
+    setTranslateUrl(s.translate_api_url || '');
+    setTranslateKey(s.translate_api_key || '');
+    setTranslateModel(s.translate_model || '');
+    syncStoryPolicyFromSettings(s);
+  };
+
   const load = async () => {
     setLoading(true);
     setLoadError('');
@@ -435,28 +460,7 @@ export default function FeatureFlagsPage({
         client.getSettings(),
         client.getDashboard().catch(() => null),
       ]);
-      const resolvedPolicy = resolveVoiceCallPolicy(res.settings);
-      const resolvedAntiRecall = resolveAntiRecallMode(res.settings);
-      const resolvedScreenshotNotify =
-        res.settings.enable_screenshot_notify !== undefined
-          ? res.settings.enable_screenshot_notify
-          : res.settings.features?.enable_screenshot_notify !== false;
-      setSettings(res.settings);
-      setFlags({
-        ...DEFAULT_FEATURE_FLAGS,
-        ...(res.settings.features || {}),
-        voice_call_policy: resolvedPolicy,
-        anti_recall_mode: resolvedAntiRecall,
-        enable_screenshot_notify: resolvedScreenshotNotify,
-      });
-      setVoiceCallPolicy(resolvedPolicy);
-      setAntiRecallMode(resolvedAntiRecall);
-      setAdminBypass(res.settings.admin_bypass_flags !== false);
-      setEnableScreenshotNotify(resolvedScreenshotNotify);
-      setTranslateUrl(res.settings.translate_api_url || '');
-      setTranslateKey(res.settings.translate_api_key || '');
-      setTranslateModel(res.settings.translate_model || '');
-      syncStoryPolicyFromSettings(res.settings);
+      applyServerSettings(res.settings);
       if (dashRes?.stats) {
         setActiveUserCount(dashRes.stats.active_users ?? dashRes.stats.total_users ?? null);
       }
@@ -471,6 +475,31 @@ export default function FeatureFlagsPage({
     void load();
   }, [client]);
 
+  // Incremental single-field/single-flag PATCH so concurrent admin tabs never clobber unrelated flags.
+  const persistPatch = async (
+    patchPayload: Partial<Omit<SystemSettings, 'features'>> & { features?: Partial<FeatureFlags> },
+    keyTag: string,
+    label: string,
+    applyOptimistic: () => void,
+  ) => {
+    if (savingRef.current || loading) return;
+    savingRef.current = true;
+    setSavingKey(keyTag);
+    applyOptimistic();
+    try {
+      const res = await client.updateSettings(patchPayload);
+      applyServerSettings(res.settings);
+      showToast(`${label} — 已实时推送至 Web / EXE / Android / iOS 全部在线客户端`, 'ok');
+    } catch (err) {
+      showToast(`保存失败：${err instanceof Error ? err.message : '未知错误'}`, 'err');
+      await load();
+    } finally {
+      savingRef.current = false;
+      setSavingKey(null);
+    }
+  };
+
+  // Full-state persist retained exclusively for explicit presets (applyPreset*) and category bulk toggles (toggleCategory).
   const persist = async (
     nextFlags: FeatureFlags,
     nextBypass: boolean,
@@ -534,28 +563,7 @@ export default function FeatureFlagsPage({
         patchPayload.translate_model = translateOverride.translate_model;
       }
       const res = await client.updateSettings(patchPayload);
-      const returnedPolicy = resolveVoiceCallPolicy(res.settings);
-      const returnedAntiRecall = resolveAntiRecallMode(res.settings);
-      const returnedScreenshotNotify =
-        res.settings.enable_screenshot_notify !== undefined
-          ? res.settings.enable_screenshot_notify
-          : res.settings.features?.enable_screenshot_notify !== false;
-      setSettings(res.settings);
-      setFlags({
-        ...DEFAULT_FEATURE_FLAGS,
-        ...(res.settings.features || {}),
-        voice_call_policy: returnedPolicy,
-        anti_recall_mode: returnedAntiRecall,
-        enable_screenshot_notify: returnedScreenshotNotify,
-      });
-      setVoiceCallPolicy(returnedPolicy);
-      setAntiRecallMode(returnedAntiRecall);
-      setAdminBypass(res.settings.admin_bypass_flags !== false);
-      setEnableScreenshotNotify(returnedScreenshotNotify);
-      setTranslateUrl(res.settings.translate_api_url || '');
-      setTranslateKey(res.settings.translate_api_key || '');
-      setTranslateModel(res.settings.translate_model || '');
-      syncStoryPolicyFromSettings(res.settings);
+      applyServerSettings(res.settings);
       showToast(`${label} — 已实时推送至 Web / EXE / Android / iOS 全部在线客户端`, 'ok');
     } catch (err) {
       showToast(`保存失败：${err instanceof Error ? err.message : '未知错误'}`, 'err');
@@ -639,13 +647,18 @@ export default function FeatureFlagsPage({
   const changeVoiceCallPolicy = (nextPolicy: VoiceCallPolicy) => {
     if (isBusy || nextPolicy === voiceCallPolicy) return;
     const opt = VOICE_CALL_POLICY_OPTIONS.find((o) => o.value === nextPolicy);
-    void persist(
-      flags,
-      adminBypass,
+    void persistPatch(
+      { voice_call_policy: nextPolicy },
       'voice_call_policy',
       `1v1 语音通话策略已切换为「${opt?.shortLabel || nextPolicy}」`,
-      undefined,
-      nextPolicy,
+      () => {
+        setVoiceCallPolicy(nextPolicy);
+        setFlags((prev) => ({
+          ...prev,
+          voice_call_policy: nextPolicy,
+          allow_voice_call: nextPolicy === 'all_users',
+        }));
+      },
     );
   };
 
@@ -655,19 +668,32 @@ export default function FeatureFlagsPage({
       (nextMode === 'allow_normal' || nextMode === 'keep_with_notice') && !flags.allow_message_recall;
     if (nextMode === antiRecallMode && !needsRecallRepair) return;
     const opt = ANTI_RECALL_MODE_OPTIONS.find((o) => o.value === nextMode);
-    const nextFlags: FeatureFlags = {
-      ...flags,
-      allow_message_recall: true,
-      anti_recall_mode: nextMode,
-    };
-    void persist(
-      nextFlags,
-      adminBypass,
+    const currentAntiRecallPolicy = settings?.anti_recall_policy;
+    const normalizedAntiRecallPolicy =
+      nextMode === 'allow_normal'
+        ? 'disabled'
+        : !currentAntiRecallPolicy || currentAntiRecallPolicy === 'disabled'
+          ? 'all_users'
+          : currentAntiRecallPolicy;
+    void persistPatch(
+      {
+        anti_recall_mode: nextMode,
+        anti_recall_policy: normalizedAntiRecallPolicy,
+        features: {
+          anti_recall_mode: nextMode,
+          allow_message_recall: true,
+        },
+      },
       'anti_recall_mode',
       `防撤回模式已切换为「${opt?.shortLabel || nextMode}」`,
-      undefined,
-      undefined,
-      nextMode,
+      () => {
+        setAntiRecallMode(nextMode);
+        setFlags((prev) => ({
+          ...prev,
+          allow_message_recall: true,
+          anti_recall_mode: nextMode,
+        }));
+      },
     );
   };
 
@@ -675,21 +701,26 @@ export default function FeatureFlagsPage({
     if (isBusy) return;
     if (item.key === 'enable_screenshot_notify') {
       const nextVal = !enableScreenshotNotify;
-      void persist(
-        flags,
-        adminBypass,
+      void persistPatch(
+        { enable_screenshot_notify: nextVal },
         'enable_screenshot_notify',
         `${item.label}已${nextVal ? '开启' : '关闭'}`,
-        undefined,
-        undefined,
-        undefined,
-        nextVal,
+        () => {
+          setEnableScreenshotNotify(nextVal);
+          setFlags((prev) => ({ ...prev, enable_screenshot_notify: nextVal }));
+        },
       );
       return;
     }
     const nextVal = !flags[item.key];
-    const next = { ...flags, [item.key]: nextVal };
-    void persist(next, adminBypass, item.key, `${item.label}已${nextVal ? '开启' : '关闭'}`);
+    void persistPatch(
+      { features: { [item.key]: nextVal } },
+      item.key,
+      `${item.label}已${nextVal ? '开启' : '关闭'}`,
+      () => {
+        setFlags((prev) => ({ ...prev, [item.key]: nextVal }));
+      },
+    );
   };
 
   const toggleCategory = (catId: CategoryId, enable: boolean) => {
@@ -1030,7 +1061,15 @@ export default function FeatureFlagsPage({
             role="switch"
             aria-checked={adminBypass}
             disabled={isBusy}
-            onClick={() => void persist(flags, !adminBypass, 'admin_bypass', `管理员豁免限制已${!adminBypass ? '开启' : '关闭'}`)}
+            onClick={() => {
+              const nextBypass = !adminBypass;
+              void persistPatch(
+                { admin_bypass_flags: nextBypass },
+                'admin_bypass',
+                `管理员豁免限制已${nextBypass ? '开启' : '关闭'}`,
+                () => setAdminBypass(nextBypass),
+              );
+            }}
             className={`relative inline-flex h-7 w-12 shrink-0 rounded-full transition-colors ${
               adminBypass ? 'bg-sky-500' : 'bg-slate-700'
             } ${isBusy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}

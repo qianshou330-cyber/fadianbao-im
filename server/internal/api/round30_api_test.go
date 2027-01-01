@@ -248,9 +248,21 @@ func TestRound30_REST_Succession_AutoDeleteAlias_AIToneCrossUserSave_And_TTLTran
 	toneID := ctBody.Tone.ID
 	toneIDStr := strconv.FormatInt(toneID, 10)
 
-	bobSave := doReq(t, h, http.MethodPatch, "/api/v1/ai/tones/"+toneIDStr, bobTok, map[string]any{"save": true})
+	// SRV-R31-07: Numeric auto-increment ID save by non-owner MUST be blocked (404), while slug save succeeds without leaking Prompt.
+	bobSaveNumeric := doReq(t, h, http.MethodPatch, "/api/v1/ai/tones/"+toneIDStr, bobTok, map[string]any{"save": true})
+	if bobSaveNumeric.Code != http.StatusNotFound {
+		t.Fatalf("SRV-R31-07: expected 404 when non-owner saves tone via numeric ID, got %d %s", bobSaveNumeric.Code, bobSaveNumeric.Body.String())
+	}
+	bobSave := doReq(t, h, http.MethodPatch, "/api/v1/ai/tones/"+ctBody.Tone.Slug, bobTok, map[string]any{"save": true})
 	if bobSave.Code != http.StatusOK {
-		t.Fatalf("non-owner save tone failed: %d %s", bobSave.Code, bobSave.Body.String())
+		t.Fatalf("non-owner save tone via slug failed: %d %s", bobSave.Code, bobSave.Body.String())
+	}
+	var saveResp struct {
+		Tone models.AIComposeTone `json:"tone"`
+	}
+	_ = json.Unmarshal(bobSave.Body.Bytes(), &saveResp)
+	if saveResp.Tone.Prompt != "" {
+		t.Fatalf("SRV-R31-07: expected non-owner save response to strip Prompt, got %q", saveResp.Tone.Prompt)
 	}
 	bobList := doReq(t, h, http.MethodGet, "/api/v1/ai/tones", bobTok, nil)
 	var listBody struct {
@@ -261,6 +273,9 @@ func TestRound30_REST_Succession_AutoDeleteAlias_AIToneCrossUserSave_And_TTLTran
 	for _, tn := range listBody.Tones {
 		if tn.ID == toneID {
 			foundSaved = true
+			if tn.Prompt != "" {
+				t.Fatalf("SRV-R31-07: expected non-owner list response to strip Prompt, got %q", tn.Prompt)
+			}
 		}
 	}
 	if !foundSaved {

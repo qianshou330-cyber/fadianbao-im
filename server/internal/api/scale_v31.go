@@ -146,6 +146,10 @@ func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
 	showPresence := isAdmin || settings.Features.AllowOnlinePresence
 	allowOriginal, hideRecalled := antiRecallVisibility(settings, claims.Role)
 	allowDrafts := s.checkFeature(r.Context(), claims, "allow_cloud_drafts")
+	var aiStylesMap map[string]string
+	if models.EffectiveFeatureFlagsForRole(settings, claims.Role).AllowAITools {
+		aiStylesMap, _ = s.store.ListUserAIChatStyles(r.Context(), claims.UID)
+	}
 	lastMsgs := make([]*models.AuditMessage, 0, len(dialogs))
 
 	for i := range dialogs {
@@ -197,6 +201,31 @@ func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
 		}
 		if settings.Features.GlobalProtectContent && !(settings.AdminBypassFlags && isAdmin) {
 			dialogs[i].ProtectContent = true
+		}
+		if len(aiStylesMap) > 0 {
+			styleKey := fmt.Sprintf("%d:%s", dialogs[i].ChannelType, dialogs[i].ChannelID)
+			rawStyle := strings.TrimSpace(aiStylesMap[styleKey])
+			if rawStyle == "" {
+				if dialogs[i].ChannelType == models.ChannelTypeGroup {
+					rawStyle = strings.TrimSpace(aiStylesMap["g:"+dialogs[i].ChannelID])
+				} else {
+					rawStyle = strings.TrimSpace(aiStylesMap["u:"+dialogs[i].ChannelID])
+				}
+			}
+			if rawStyle == "" {
+				rawStyle = strings.TrimSpace(aiStylesMap[dialogs[i].ChannelID])
+			}
+			if rawStyle != "" && rawStyle != "{}" {
+				var parsed map[string]any
+				if json.Unmarshal([]byte(rawStyle), &parsed) == nil && len(parsed) > 0 {
+					if _, hasTrans := parsed["translate_to_lang"]; !hasTrans {
+						if toLang, ok := parsed["to_lang"].(string); ok && strings.TrimSpace(toLang) != "" {
+							parsed["translate_to_lang"] = strings.TrimSpace(toLang)
+						}
+					}
+					dialogs[i].AIStyle = parsed
+				}
+			}
 		}
 	}
 	s.backfillAuditMessagePtrsReactions(r.Context(), lastMsgs)
@@ -362,7 +391,7 @@ func (s *Server) handleUpdateGroupMember(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusForbidden, "您不是该群组活跃成员")
 		return
 	}
-	isOwner := g.OwnerUID == claims.UID
+	isOwner := g.IsActiveOwner(claims.UID)
 	canManageBan := isOwner || isSysAdmin
 	canManageRanks := isOwner || isSysAdmin
 	if !canManageBan || !canManageRanks {
@@ -402,7 +431,7 @@ func (s *Server) handleUpdateGroupMember(w http.ResponseWriter, r *http.Request)
 				writeErr(w, http.StatusForbidden, "仅群主或具标签管理权限的管理员可修改他人标签")
 				return
 			}
-			if !isOwner && !isSysAdmin && targetUID == g.OwnerUID {
+			if !isOwner && !isSysAdmin && g.IsActiveOwner(targetUID) {
 				writeErr(w, http.StatusForbidden, "普通管理员无权修改群主标签")
 				return
 			}
@@ -431,7 +460,7 @@ func (s *Server) handleUpdateGroupMember(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !isOwner && !isSysAdmin {
-		if targetUID == g.OwnerUID {
+		if g.IsActiveOwner(targetUID) {
 			writeErr(w, http.StatusForbidden, "普通管理员无权限制或修改群主权限")
 			return
 		}
@@ -508,7 +537,7 @@ func (s *Server) handleDeleteGroupByOwner(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusNotFound, "群组不存在")
 		return
 	}
-	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+	if !g.IsActiveOwner(claims.UID) && !models.IsAdminRole(claims.Role) {
 		writeErr(w, http.StatusForbidden, "仅群主或管理员可解散群组")
 		return
 	}
@@ -580,7 +609,7 @@ func (s *Server) handleResetGroupInvite(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "群组不存在")
 		return
 	}
-	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+	if !g.IsActiveOwner(claims.UID) && !models.IsAdminRole(claims.Role) {
 		writeErr(w, http.StatusForbidden, "仅群主或管理员可重置邀请链接")
 		return
 	}
@@ -602,7 +631,7 @@ func (s *Server) handleDeleteForumTopic(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "群组不存在")
 		return
 	}
-	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+	if !g.IsActiveOwner(claims.UID) && !models.IsAdminRole(claims.Role) {
 		writeErr(w, http.StatusForbidden, "仅群主或管理员可删除话题")
 		return
 	}

@@ -600,6 +600,8 @@ func (s *PostgresStore) DeleteUnreferencedMediaFiles(ctx context.Context, fileID
 		   OR EXISTS(SELECT 1 FROM user_contact_photos WHERE photo_url LIKE '%' || c.fid || '%' LIMIT 1)
 		   OR EXISTS(SELECT 1 FROM mini_apps WHERE url LIKE '%' || c.fid || '%' OR fallback_url LIKE '%' || c.fid || '%' OR icon_svg LIKE '%' || c.fid || '%' LIMIT 1)
 		   OR EXISTS(SELECT 1 FROM system_settings WHERE value LIKE '%' || c.fid || '%' LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM group_welcome_messages WHERE payload_json LIKE '%' || c.fid || '%' LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM polls WHERE option_meta_json LIKE '%' || c.fid || '%' LIMIT 1)
 	`, uniqueIDs)
 	if err != nil {
 		return nil, err

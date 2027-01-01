@@ -72,15 +72,15 @@ describe('Round 29 Web A v4.6.21 Parity, AI Gating & telegram-tt 13.0.7 Suite', 
     resetFlagsToDefaults();
   });
 
-  describe('1. Version 4.6.22, 282 Builtin .tgs & 70 Feature Flags + Live AI Revocation', () => {
-    it('aligns version 4.6.22 across appUpdater, public/fdb-version.json, vite.config.ts, and preserves 282 .tgs files', () => {
-      expect(FDB_CLIENT_VERSION).toBe('4.6.22');
+  describe('1. Version 4.6.23, 282 Builtin .tgs & 70 Feature Flags + Live AI Revocation', () => {
+    it('aligns version 4.6.23 across appUpdater, public/fdb-version.json, vite.config.ts, and preserves 282 .tgs files', () => {
+      expect(FDB_CLIENT_VERSION).toBe('4.6.23');
       const manifest = JSON.parse(readFileSync(VERSION_MANIFEST_PATH, 'utf8'));
-      expect(manifest.version).toBe('4.6.22');
-      expect(String(manifest.changelog)).toContain('v4.6.22');
+      expect(manifest.version).toBe('4.6.23');
+      expect(String(manifest.changelog)).toContain('v4.6.23');
       const viteSrc = readFileSync(VITE_CONFIG_PATH, 'utf8');
-      expect(viteSrc).toMatch(/FDB_APP_VERSION \|\| '4\.6\.22'/);
-      expect(viteSrc).toContain('v4.6.22：');
+      expect(viteSrc).toMatch(/FDB_APP_VERSION \|\| '4\.6\.23'/);
+      expect(viteSrc).toContain('v4.6.23：');
       const tgsFiles = readdirSync(BUILTIN_STICKERS_DIR).filter((f) => f.endsWith('.tgs'));
       expect(tgsFiles).toHaveLength(282);
     });
@@ -972,7 +972,7 @@ describe('Round 29 Web A v4.6.21 Parity, AI Gating & telegram-tt 13.0.7 Suite', 
       });
 
       const suggestedSrc = readSource('components/middle/message/actions/SuggestedBirthday.tsx');
-      expect(suggestedSrc).toContain('updateBirthday({ birthday })');
+      expect(suggestedSrc).toContain("updateBirthday({ birthday, successMessage: '已采纳好友建议的生日' })");
     });
   });
 

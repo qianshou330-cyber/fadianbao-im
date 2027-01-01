@@ -30,7 +30,7 @@ const STICKER_SIZE = 96;
 type MonthIndex = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
 
 const SuggestedBirthday = ({ message, action, peer }: OwnProps & StateProps) => {
-  const { openBirthdaySetupModal, updateBirthday, showNotification } = getActions();
+  const { openBirthdaySetupModal, updateBirthday } = getActions();
   const { isOutgoing } = message;
   const { birthday } = action;
 
@@ -44,8 +44,7 @@ const SuggestedBirthday = ({ message, action, peer }: OwnProps & StateProps) => 
   }, [lang, isOutgoing, peer]);
 
   const handleAccept = useLastCallback(() => {
-    updateBirthday({ birthday });
-    showNotification({ message: '已采纳好友建议的生日' });
+    updateBirthday({ birthday, successMessage: '已采纳好友建议的生日' });
   });
 
   const handleAcceptKeyDown = useLastCallback((e: React.KeyboardEvent) => {

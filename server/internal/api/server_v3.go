@@ -1016,7 +1016,12 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	staleCutoff := now.Add(-30 * 24 * time.Hour)
 	unconfCutoff := now.Add(-24 * time.Hour)
 	auxCutoff := now.Add(-1 * time.Hour)
-	filtered := make([]models.UserSession, 0, len(rawSessions))
+	type sessionWithSettings struct {
+		models.UserSession
+		CallsEnabled       bool `json:"calls_enabled"`
+		SecretChatsEnabled bool `json:"secret_chats_enabled"`
+	}
+	filtered := make([]sessionWithSettings, 0, len(rawSessions))
 	var toRevoke []string
 	for _, sess := range rawSessions {
 		if sess.RevokedAt != nil {
@@ -1041,7 +1046,12 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		sess.IPAddr = maskedSessionIPDisplay
-		filtered = append(filtered, sess)
+		st := s.loadSessionAuthSettings(r.Context(), claims.UID, sess.SessionID)
+		filtered = append(filtered, sessionWithSettings{
+			UserSession:        sess,
+			CallsEnabled:       !st.CallRequestsDisabled,
+			SecretChatsEnabled: !st.EncryptedRequestsDisabled,
+		})
 	}
 	if len(toRevoke) > 0 {
 		uidCopy := claims.UID
@@ -1053,8 +1063,13 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			}
 		}(toRevoke)
 	}
+	ttlDays, ttlErr := s.store.GetSessionTTL(r.Context(), claims.UID)
+	if ttlErr != nil || ttlDays <= 0 {
+		ttlDays = 365
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"current_session_id": claims.SessionID,
+		"ttl_days":           ttlDays,
 		"sessions":           filtered,
 	})
 }
@@ -2185,7 +2200,7 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusForbidden, "only owner or admin can update group settings")
 		return
 	}
-	isOwner := grp.OwnerUID == claims.UID
+	isOwner := grp.IsActiveOwner(claims.UID)
 	if !isOwner && !isSysAdmin {
 		if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) {
 			writeErr(w, http.StatusForbidden, "only owner or admin can update group settings")
@@ -2518,7 +2533,7 @@ func (s *Server) handleJoinGroupByInvite(w http.ResponseWriter, r *http.Request)
 	}
 
 	needApproval := g.JoinRequestRequired || (multiInv != nil && multiInv.RequestNeeded)
-	if needApproval && g.OwnerUID != claims.UID && !s.store.IsGroupAdminOrOwner(r.Context(), g.GroupID, claims.UID) {
+	if needApproval && !g.IsActiveOwner(claims.UID) && !s.store.IsGroupAdminOrOwner(r.Context(), g.GroupID, claims.UID) {
 		jr := &models.GroupJoinRequest{
 			GroupID:    g.GroupID,
 			UserUID:    claims.UID,
@@ -2971,7 +2986,7 @@ func (s *Server) handleAddChannelComment(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		if discGrp.SlowModeSec > 0 && !models.IsAdminRole(claims.Role) &&
-			discGrp.OwnerUID != claims.UID && !s.store.IsGroupAdminOrOwner(r.Context(), discGrp.GroupID, claims.UID) {
+			!discGrp.IsActiveOwner(claims.UID) && !s.store.IsGroupAdminOrOwner(r.Context(), discGrp.GroupID, claims.UID) {
 			if ok, remain := s.CheckAndRecordSlowMode(discGrp.GroupID, claims.UID, discGrp.SlowModeSec); !ok {
 				writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("群组慢速模式开启中，请 %d 秒后再发送", remain))
 				return

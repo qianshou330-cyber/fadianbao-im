@@ -154,6 +154,12 @@ type Server struct {
 	groupCallCommentRate   map[string][]time.Time
 	round29HookMu          sync.RWMutex
 	round29Hooks           Round29MTProtoHooks
+	pending2FAMu           sync.Mutex
+	pending2FANonces       map[string]*pending2FAEntry
+	twoFAFailRateMu        sync.Mutex
+	twoFAFailRateMap       map[string][]time.Time
+	twoFAInFlightMap       map[string]map[int64]time.Time
+	twoFAInFlightSeq       int64
 }
 
 func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
@@ -374,6 +380,7 @@ func (s *Server) routes() chi.Router {
 	r.Use(maxBodyBytesMiddleware(2<<20, maxUploadBody))
 
 	var authLimiter *IPRateLimiter
+	var qrStatusLimiter *IPRateLimiter
 	var telemetryLimiter *IPRateLimiter
 	var mediaLimiter *IPRateLimiter
 	var miniAppProxyLimiter *IPRateLimiter
@@ -384,6 +391,8 @@ func (s *Server) routes() chi.Router {
 			return p == "/api/v1/health" || strings.HasPrefix(p, "/api/v1/media/") || p == "/mtproto-ws"
 		}))
 		authLimiter = NewIPRateLimiterWithCDN(0.5, 20, s.cfg.TrustedProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
+		// SRV-R31-03: Dedicated polling rate limiter for QR status endpoints (120 req/min sustained, burst 20).
+		qrStatusLimiter = NewIPRateLimiterWithCDN(2, 20, s.cfg.TrustedProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
 		telemetryLimiter = NewIPRateLimiterWithCDN(1, 60, s.cfg.TrustedProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
 		mediaLimiter = NewIPRateLimiterWithCDN(60, 200, s.cfg.TrustedProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
 		miniAppProxyLimiter = NewIPRateLimiterWithCDN(15, 45, s.cfg.TrustedProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
@@ -462,8 +471,13 @@ func (s *Server) routes() chi.Router {
 	r.Head("/uploads/branding/{filename}", s.handleServeBrandingFile)
 	r.Get("/api/v1/stickers/builtin/{file}", s.handleBuiltinStickerFile)
 	r.Head("/api/v1/stickers/builtin/{file}", s.handleBuiltinStickerFile)
-	r.Get("/api/v1/auth/qr/status", s.handleQRLoginStatus)
-	r.Get("/api/v1/auth/qr/{token}", s.handleQRLoginStatus)
+	r.Group(func(qrR chi.Router) {
+		if qrStatusLimiter != nil {
+			qrR.Use(qrStatusLimiter.Middleware("qr_status"))
+		}
+		qrR.Get("/api/v1/auth/qr/status", s.handleQRLoginStatus)
+		qrR.Get("/api/v1/auth/qr/{token}", s.handleQRLoginStatus)
+	})
 	r.Post("/api/v1/webhooks/sms/report", s.handleSMSReportWebhook)
 	r.Post("/api/v1/webhooks/sms/mo", s.handleSMSMOWebhook)
 	r.Group(func(tr chi.Router) {
@@ -1679,7 +1693,7 @@ func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isSysAdmin := models.IsAdminRole(claims.Role)
-	isOwner := g.OwnerUID == claims.UID
+	isOwner := g.IsActiveOwner(claims.UID)
 	canUnban := isSysAdmin || isOwner
 	if !isSysAdmin && !isOwner {
 		actorInfo, _ := s.store.GetGroupMemberInfo(r.Context(), groupID, claims.UID)
@@ -1931,7 +1945,9 @@ func extractOSSStorageKeyFromCleanURLAPI(rawURL string) string {
 		return ""
 	}
 	p := parsed.Path
-	if !strings.HasPrefix(p, "/oss-media/") {
+	if !strings.HasPrefix(p, "/oss-media/") ||
+		!strings.HasPrefix(parsed.EscapedPath(), "/oss-media/") ||
+		(parsed.RawPath != "" && !strings.HasPrefix(parsed.RawPath, "/oss-media/")) {
 		return ""
 	}
 	rest := strings.TrimPrefix(p, "/oss-media/")
@@ -2652,7 +2668,7 @@ func (s *Server) checkGroupPayloadMediaRestrictions(
 	if s == nil || s.store == nil || g == nil || claims == nil {
 		return 0, ""
 	}
-	if models.IsAdminRole(claims.Role) || g.OwnerUID == claims.UID || s.store.IsGroupAdminOrOwner(ctx, g.GroupID, claims.UID) {
+	if models.IsAdminRole(claims.Role) || g.IsActiveOwner(claims.UID) || s.store.IsGroupAdminOrOwner(ctx, g.GroupID, claims.UID) {
 		return 0, ""
 	}
 	if hasBuiltinGIFRef {
@@ -3219,9 +3235,22 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			realNickname = u.Nickname
 		}
 		sanitizeClientMessagePayload(req.Payload, realNickname)
-		if msgType != models.MsgTypePoll {
-			delete(req.Payload, "poll")
-			delete(req.Payload, "poll_id")
+		if msgType == models.MsgTypePoll {
+			if code, errCode, msg := s.validateAndAuthorizeScheduledInlinePollPayload(r.Context(), claims, req.Payload); code != 0 {
+				if errCode == "MESSAGE_TOO_LONG" {
+					writeValidationErr(w, errCode, msg)
+				} else {
+					writeErr(w, code, msg)
+				}
+				return
+			}
+		} else {
+			for k := range req.Payload {
+				folded := models.FoldJSONKeyASCII(k)
+				if folded == "poll" || folded == "poll_id" {
+					delete(req.Payload, k)
+				}
+			}
 		}
 		req.Payload["from_uid"] = claims.UID
 		if req.TopicID != "" {
@@ -3259,8 +3288,11 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请使用 /api/v1/polls 创建投票")
 		return
 	}
-	delete(req.Payload, "poll")
-	delete(req.Payload, "poll_id")
+	for k := range req.Payload {
+		if strings.EqualFold(k, "poll") || strings.EqualFold(k, "poll_id") {
+			delete(req.Payload, k)
+		}
+	}
 	if schedWhenOnline {
 		// Peer is already online (or self/group chat): deliver immediately and clear pending marker.
 		delete(req.Payload, "schedule_when_online")
@@ -4063,28 +4095,35 @@ func (s *Server) extractLocalLinkPreviewMediaFileID(rawURL string) (string, bool
 	if trimmed == "" {
 		return "", false
 	}
-	if strings.HasPrefix(trimmed, "/api/v1/media/") {
-		fid, _ := extractSignedPathMediaFileID(trimmed)
-		return fid, true
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || u == nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Host == "" {
-		return "", false
-	}
-	if !strings.HasPrefix(u.Path, "/api/v1/media/") {
-		return "", false
-	}
-	ownBases := []string{s.mediaBaseURL(), s.cfg.PublicAPIURL, s.cfg.MediaCDNBaseURL}
-	for _, base := range ownBases {
-		base = strings.TrimSpace(base)
-		if base == "" {
-			continue
+	hasMediaMarker, hasOSSMarker, malformedPath := models.DetectLocalMediaURLMarkers(trimmed)
+	hasOSSExtracted := extractOSSStorageKeyFromCleanURLAPI(trimmed) != "" || extractOSSStorageKeyFromURL(trimmed) != ""
+	if hasMediaMarker || hasOSSMarker || malformedPath || hasOSSExtracted {
+		if (hasMediaMarker && (hasOSSMarker || hasOSSExtracted)) || hasOSSMarker || hasOSSExtracted || malformedPath {
+			return "", true
 		}
-		bu, bErr := url.Parse(base)
-		if bErr == nil && bu != nil && bu.Host != "" && strings.EqualFold(u.Host, bu.Host) {
+		if strings.HasPrefix(trimmed, "/") {
 			fid, _ := extractSignedPathMediaFileID(trimmed)
 			return fid, true
 		}
+		u, err := url.Parse(trimmed)
+		if err != nil || u == nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Host == "" {
+			return "", true
+		}
+		ownBases := []string{s.mediaBaseURL(), s.cfg.PublicAPIURL, s.cfg.MediaCDNBaseURL}
+		for _, base := range ownBases {
+			base = strings.TrimSpace(base)
+			if base == "" {
+				continue
+			}
+			bu, bErr := url.Parse(base)
+			if bErr == nil && bu != nil && bu.Host != "" && strings.EqualFold(u.Host, bu.Host) {
+				fid, _ := extractSignedPathMediaFileID(trimmed)
+				return fid, true
+			}
+		}
+		// Any absolute URL carrying a /api/v1/media/ marker (even on a foreign host or percent-encoded)
+		// MUST be treated as a forbidden local-media spoofing attempt (403), never silently accepted as 200.
+		return "", true
 	}
 	return "", false
 }
@@ -5043,7 +5082,7 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 	if orig.ChannelType == models.ChannelTypeGroup {
 		isGroupMember = isSysAdmin || s.store.IsGroupMember(r.Context(), orig.ChannelID, claims.UID)
 		if isGroupMember {
-			if grp, gErr := s.store.GetGroup(r.Context(), orig.ChannelID); gErr == nil && grp != nil && grp.OwnerUID == claims.UID {
+			if grp, gErr := s.store.GetGroup(r.Context(), orig.ChannelID); gErr == nil && grp != nil && grp.IsActiveOwner(claims.UID) {
 				canGroupAdminDelete = true
 			} else if info, mErr := s.store.GetGroupMemberInfo(r.Context(), orig.ChannelID, claims.UID); mErr == nil && info != nil {
 				if info.Role == "owner" {
@@ -5735,6 +5774,10 @@ func (s *Server) handleUpdateFolder(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	folderID := chi.URLParam(r, "folderID")
+	if unescaped, uErr := url.PathUnescape(folderID); uErr == nil {
+		folderID = unescaped
+	}
+	folderID = strings.TrimSpace(folderID)
 	var req struct {
 		Name      *string              `json:"name"`
 		ColorHex  *string              `json:"color_hex"`
@@ -5817,6 +5860,10 @@ func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	folderID := chi.URLParam(r, "folderID")
+	if unescaped, uErr := url.PathUnescape(folderID); uErr == nil {
+		folderID = unescaped
+	}
+	folderID = strings.TrimSpace(folderID)
 	if err := s.store.DeleteFolder(r.Context(), claims.UID, folderID); err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
@@ -5831,6 +5878,10 @@ func (s *Server) handleSetFolderItems(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	folderID := chi.URLParam(r, "folderID")
+	if unescaped, uErr := url.PathUnescape(folderID); uErr == nil {
+		folderID = unescaped
+	}
+	folderID = strings.TrimSpace(folderID)
 	var req struct {
 		Items []models.FolderItem `json:"items"`
 	}

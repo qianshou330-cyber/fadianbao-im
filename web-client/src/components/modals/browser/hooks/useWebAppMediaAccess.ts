@@ -66,6 +66,8 @@ function useWebAppMediaAccess(
         unavailableKindsRef.current = devices.length
           ? WEB_APP_MEDIA_KINDS.filter((kind) => !devices.some((device) => device.kind === DEVICE_KINDS[kind]))
           : [];
+      }).catch(() => {
+        unavailableKindsRef.current = [];
       });
     };
 

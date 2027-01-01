@@ -123,7 +123,7 @@ func (s *Server) attachGroupViewerRights(ctx context.Context, g *models.Group, v
 			"add_admins":      true,
 		}
 	}
-	if g.OwnerUID == viewerUID {
+	if g.IsActiveOwner(viewerUID) {
 		g.MyRole = "owner"
 		g.MyAdminRights = fullOwnerRights()
 		return

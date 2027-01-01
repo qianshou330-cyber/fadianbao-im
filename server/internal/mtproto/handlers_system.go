@@ -2037,17 +2037,39 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if pErr != nil || peerKey == "" {
 			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
 		}
-		if err := g.store.SetSavedDialogPinned(r.ctx, me.UID, peerKey, req.Pinned); err != nil {
-			return nil, true, tgerr.New(500, "SAVED_PIN_FAILED")
+		aliases := savedDialogPeerKeyAliasesMT(peerKey)
+		if !req.Pinned {
+			var firstErr error
+			for _, ak := range aliases {
+				if err := g.store.SetSavedDialogPinned(r.ctx, me.UID, ak, false); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+			if firstErr != nil {
+				return nil, true, tgerr.New(500, "SAVED_PIN_FAILED")
+			}
+		} else {
+			for _, ak := range aliases {
+				if ak != peerKey {
+					_ = g.store.SetSavedDialogPinned(r.ctx, me.UID, ak, false)
+				}
+			}
+			if err := g.store.SetSavedDialogPinned(r.ctx, me.UID, peerKey, true); err != nil {
+				return nil, true, tgerr.New(500, "SAVED_PIN_FAILED")
+			}
 		}
 		// Maintain explicit pin order in SystemKV for deterministic ordering alongside saved_dialog_pins.
+		aliasSet := make(map[string]bool, len(aliases))
+		for _, ak := range aliases {
+			aliasSet[ak] = true
+		}
 		order := g.loadSavedPinOrder(r.ctx, me.UID)
 		nextOrder := make([]string, 0, len(order)+1)
 		if req.Pinned {
 			nextOrder = append(nextOrder, peerKey)
 		}
 		for _, k := range order {
-			if k != "" && k != peerKey {
+			if k != "" && !aliasSet[k] {
 				nextOrder = append(nextOrder, k)
 			}
 		}
@@ -2894,9 +2916,44 @@ func (g *Gateway) saveGlobalPrivacyExt(ctx context.Context, uid string, ext stor
 	return g.store.SetSystemKV(ctx, "global_privacy_ext:"+uid, string(raw))
 }
 
+func savedDialogPeerKeyAliasesMT(peerKey string) []string {
+	pk := strings.TrimSpace(peerKey)
+	if pk == "" {
+		return nil
+	}
+	if strings.HasPrefix(pk, "c:") || strings.HasPrefix(pk, "g:") {
+		id := strings.TrimSpace(pk[2:])
+		if id == "" {
+			return []string{pk}
+		}
+		return []string{"c:" + id, "g:" + id, id}
+	}
+	if strings.HasPrefix(pk, "u:") {
+		id := strings.TrimSpace(pk[2:])
+		if id == "" {
+			return []string{pk}
+		}
+		return []string{"u:" + id, id}
+	}
+	return []string{pk, "u:" + pk, "c:" + pk, "g:" + pk}
+}
+
 func savedMessagePeerKey(payloadJSON, selfUID string) string {
 	var pm map[string]any
 	if json.Unmarshal([]byte(payloadJSON), &pm) == nil && pm != nil {
+		if sp, _ := pm["saved_peer_id"].(string); strings.TrimSpace(sp) != "" {
+			sp = strings.TrimSpace(sp)
+			if pt, ok := pm["saved_peer_type"].(float64); ok && int(pt) == int(models.ChannelTypeGroup) {
+				return "c:" + strings.TrimPrefix(strings.TrimPrefix(sp, "g:"), "c:")
+			}
+			if strings.HasPrefix(sp, "g:") {
+				return "c:" + strings.TrimPrefix(sp, "g:")
+			}
+			if strings.HasPrefix(sp, "c:") || strings.HasPrefix(sp, "u:") {
+				return sp
+			}
+			return "u:" + sp
+		}
 		if chID, _ := pm["fwd_from_channel_id"].(string); strings.TrimSpace(chID) != "" {
 			return "c:" + strings.TrimSpace(chID)
 		}
@@ -3023,16 +3080,40 @@ func (g *Gateway) buildSavedDialogsResponse(ctx context.Context, me *models.User
 		return &tg.MessagesSavedDialogs{}
 	}
 
+	normalizePinKey := func(raw string) string {
+		pk := strings.TrimSpace(raw)
+		if pk == "" {
+			return ""
+		}
+		if strings.HasPrefix(pk, "g:") {
+			return "c:" + strings.TrimPrefix(pk, "g:")
+		}
+		if strings.HasPrefix(pk, "c:") || strings.HasPrefix(pk, "u:") {
+			return pk
+		}
+		if _, ok := byPeer["c:"+pk]; ok {
+			return "c:" + pk
+		}
+		if _, ok := byPeer["u:"+pk]; ok {
+			return "u:" + pk
+		}
+		return pk
+	}
+
 	pinnedList, _ := g.store.ListPinnedSavedDialogs(ctx, me.UID)
 	pinnedSet := make(map[string]bool, len(pinnedList))
-	for _, pk := range pinnedList {
+	normPinned := make([]string, 0, len(pinnedList))
+	for _, rawPK := range pinnedList {
+		pk := normalizePinKey(rawPK)
 		if pk != "" {
 			pinnedSet[pk] = true
+			normPinned = append(normPinned, pk)
 		}
 	}
-	pinRank := make(map[string]int, len(pinnedList))
+	pinRank := make(map[string]int, len(pinnedSet))
 	nextRank := 0
-	for _, pk := range g.loadSavedPinOrder(ctx, me.UID) {
+	for _, rawPK := range g.loadSavedPinOrder(ctx, me.UID) {
+		pk := normalizePinKey(rawPK)
 		if pinnedSet[pk] {
 			if _, exists := pinRank[pk]; !exists {
 				pinRank[pk] = nextRank
@@ -3040,7 +3121,7 @@ func (g *Gateway) buildSavedDialogsResponse(ctx context.Context, me *models.User
 			}
 		}
 	}
-	for _, pk := range pinnedList {
+	for _, pk := range normPinned {
 		if _, exists := pinRank[pk]; !exists {
 			pinRank[pk] = nextRank
 			nextRank++

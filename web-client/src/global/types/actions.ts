@@ -2434,7 +2434,8 @@ export interface ActionPayloads {
   loadPersonalChannels: undefined;
   updateBirthday: {
     birthday?: ApiBirthday;
-  };
+    successMessage?: string;
+  } & WithTabId;
   suggestBirthday: {
     userId: string;
     birthday: ApiBirthday;

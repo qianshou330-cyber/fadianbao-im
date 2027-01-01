@@ -146,13 +146,16 @@ addActionHandler('loadPersonalChannels', async (global): Promise<void> => {
 });
 
 addActionHandler('updateBirthday', async (global, actions, payload): Promise<void> => {
-  const { birthday } = payload;
+  const { birthday, successMessage, tabId = getCurrentTabId() } = payload;
   const { currentUserId } = global;
   if (!currentUserId) return;
 
   const result = await callApi('updateBirthday', birthday);
   if (!result) return;
 
+  if (successMessage) {
+    actions.showNotification({ message: successMessage, tabId });
+  }
   actions.loadFullUser({ userId: currentUserId });
 });
 

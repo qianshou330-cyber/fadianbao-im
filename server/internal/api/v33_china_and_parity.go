@@ -168,6 +168,52 @@ func (s *Server) handleChannelBootstrap(w http.ResponseWriter, r *http.Request) 
 
 // ==================== 2. Multi-Admin & Owner Transfer ====================
 
+var camelToSnakeAdminRights = map[string]string{
+	"changeInfo":            "change_info",
+	"postMessages":          "post_messages",
+	"editMessages":          "edit_messages",
+	"deleteMessages":        "delete_messages",
+	"banUsers":              "ban_users",
+	"inviteUsers":           "invite_users",
+	"pinMessages":           "pin_messages",
+	"addAdmins":             "add_admins",
+	"anonymous":             "anonymous",
+	"other":                 "other",
+	"manageCall":            "manage_call",
+	"manageTopics":          "manage_topics",
+	"postStories":           "post_stories",
+	"editStories":           "edit_stories",
+	"deleteStories":         "delete_stories",
+	"manageDirectMessages":  "manage_direct_messages",
+	"manageRanks":           "manage_ranks",
+	"manageLinkedPeers":     "manage_linked_peers",
+	"manageWelcomeMessages": "manage_welcome_messages",
+}
+
+func normalizeAdminRightsMap(raw map[string]bool) (map[string]bool, bool) {
+	if len(raw) == 0 {
+		return map[string]bool{}, false
+	}
+	out := make(map[string]bool, len(raw))
+	anyTrue := false
+	for k, v := range raw {
+		canon := strings.TrimSpace(k)
+		if canon == "" {
+			continue
+		}
+		if mapped, ok := camelToSnakeAdminRights[canon]; ok {
+			canon = mapped
+		}
+		if v {
+			out[canon] = true
+			anyTrue = true
+		} else if _, exists := out[canon]; !exists {
+			out[canon] = false
+		}
+	}
+	return out, anyTrue
+}
+
 func (s *Server) handleSetGroupAdmin(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
@@ -177,35 +223,57 @@ func (s *Server) handleSetGroupAdmin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "群组不存在")
 		return
 	}
-	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+	if !g.IsActiveOwner(claims.UID) && !models.IsAdminRole(claims.Role) {
 		writeErr(w, http.StatusForbidden, "仅群主或系统管理员可设置群管理员")
 		return
 	}
 	var req struct {
 		Role        string          `json:"role"` // admin | member
 		AdminRights map[string]bool `json:"admin_rights"`
-		CustomTitle string          `json:"custom_title"`
+		CustomTitle *string         `json:"custom_title"`
+		Rank        *string         `json:"rank"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	normRights, anyTrue := normalizeAdminRightsMap(req.AdminRights)
 	role := strings.TrimSpace(req.Role)
 	if role == "" {
-		if len(req.AdminRights) > 0 {
+		if anyTrue {
 			role = "admin"
 		} else {
 			role = "member"
 		}
 	}
-	if err := s.store.SetGroupAdmin(r.Context(), gid, targetUID, claims.UID, role, req.AdminRights, strings.TrimSpace(req.CustomTitle)); err != nil {
+	var customTitle string
+	switch {
+	case req.CustomTitle != nil && strings.TrimSpace(*req.CustomTitle) != "":
+		customTitle = strings.TrimSpace(*req.CustomTitle)
+	case req.Rank != nil && strings.TrimSpace(*req.Rank) != "":
+		customTitle = strings.TrimSpace(*req.Rank)
+	case req.CustomTitle != nil || req.Rank != nil:
+		// Explicit empty string clears the title.
+		customTitle = ""
+	default:
+		// Neither custom_title nor rank was provided: preserve existing custom title when editing admin rights.
+		if role != "member" {
+			if prevInfo, pErr := s.store.GetGroupMemberInfo(r.Context(), gid, targetUID); pErr == nil && prevInfo != nil {
+				customTitle = strings.TrimSpace(prevInfo.CustomTitle)
+				if customTitle == "" {
+					customTitle = strings.TrimSpace(prevInfo.CustomRank)
+				}
+			}
+		}
+	}
+	if err := s.store.SetGroupAdmin(r.Context(), gid, targetUID, claims.UID, role, normRights, customTitle); err != nil {
 		writeErr(w, http.StatusNotFound, "目标成员不在群组内")
 		return
 	}
 	if updated, uErr := s.store.GetGroup(r.Context(), gid); uErr == nil && updated != nil {
 		s.broadcastGroupUpdatedForTarget(r.Context(), updated, targetUID)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "role": role, "admin_rights": req.AdminRights})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "role": role, "admin_rights": normRights, "custom_title": customTitle})
 }
 
 func (s *Server) handleTransferGroupOwner(w http.ResponseWriter, r *http.Request) {
@@ -216,7 +284,7 @@ func (s *Server) handleTransferGroupOwner(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusNotFound, "群组不存在")
 		return
 	}
-	if g.OwnerUID != claims.UID {
+	if !g.IsActiveOwner(claims.UID) {
 		writeErr(w, http.StatusForbidden, "仅群主可转让群组所有权")
 		return
 	}
@@ -233,7 +301,7 @@ func (s *Server) handleTransferGroupOwner(w http.ResponseWriter, r *http.Request
 		return
 	}
 	newOwnerUID := strings.TrimSpace(req.NewOwnerUID)
-	if newOwnerUID == g.OwnerUID {
+	if g.IsActiveOwner(newOwnerUID) {
 		writeErr(w, http.StatusBadRequest, "目标用户已是当前群主")
 		return
 	}
@@ -2377,7 +2445,7 @@ func (s *Server) handleTranscribeMessage(w http.ResponseWriter, r *http.Request)
 				writeErr(w, http.StatusForbidden, "无权访问该群消息")
 				return
 			}
-			if grp, gErr := s.store.GetGroup(r.Context(), msg.ChannelID); gErr == nil && grp != nil && grp.PreHistoryHidden && grp.OwnerUID != claims.UID {
+			if grp, gErr := s.store.GetGroup(r.Context(), msg.ChannelID); gErr == nil && grp != nil && grp.PreHistoryHidden && !grp.IsActiveOwner(claims.UID) {
 				if mi, miErr := s.store.GetGroupMemberInfo(r.Context(), msg.ChannelID, claims.UID); miErr == nil && mi != nil && !mi.JoinedAt.IsZero() && msg.CreatedAt.Before(mi.JoinedAt) {
 					writeErr(w, http.StatusForbidden, "无权转写入群前的历史语音消息")
 					return

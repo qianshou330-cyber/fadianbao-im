@@ -102,7 +102,7 @@ func (s *Server) canManageGroupWelcome(ctx context.Context, claims *Claims, grou
 	if !s.store.IsGroupMember(ctx, groupID, claims.UID) || s.store.IsGroupBanned(ctx, groupID, claims.UID) {
 		return false
 	}
-	if g.OwnerUID == claims.UID {
+	if g.IsActiveOwner(claims.UID) {
 		return true
 	}
 	mi, err := s.store.GetGroupMemberInfo(ctx, groupID, claims.UID)
@@ -264,9 +264,9 @@ func (s *Server) handlePutGroupWelcomeMessages(w http.ResponseWriter, r *http.Re
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("每个群组最多设置 %d 条欢迎消息", models.MaxWelcomeMessagesPerGroup))
 			return
 		}
-		pJSON, pErr := buildWelcomePayloadJSON(req.Text, req.Entities, req.Payload, req.PayloadJSON)
-		if pErr != nil {
-			writeErr(w, http.StatusBadRequest, pErr.Error())
+		pJSON, pCode, pMsg := s.buildAndAuthorizeWelcomePayloadJSON(r.Context(), claims, req.Text, req.Entities, req.Payload, req.PayloadJSON)
+		if pCode != 0 {
+			writeErr(w, pCode, pMsg)
 			return
 		}
 		wm := &models.GroupWelcomeMessage{
@@ -305,9 +305,9 @@ func (s *Server) handlePutGroupWelcomeMessages(w http.ResponseWriter, r *http.Re
 			return
 		}
 		seenSeq[seq] = true
-		pJSON, pErr := buildWelcomePayloadJSON(item.Text, item.Entities, item.Payload, item.PayloadJSON)
-		if pErr != nil {
-			writeErr(w, http.StatusBadRequest, pErr.Error())
+		pJSON, pCode, pMsg := s.buildAndAuthorizeWelcomePayloadJSON(r.Context(), claims, item.Text, item.Entities, item.Payload, item.PayloadJSON)
+		if pCode != 0 {
+			writeErr(w, pCode, pMsg)
 			return
 		}
 		prepared = append(prepared, &models.GroupWelcomeMessage{
@@ -338,8 +338,9 @@ func (s *Server) broadcastGroupWelcomeUpdated(ctx context.Context, groupID, acto
 	if s.hub == nil || groupID == "" {
 		return
 	}
-	grp, err := s.store.GetGroup(ctx, groupID)
-	if err != nil || grp == nil {
+	// SRV-R31-11: Use s.groupMemberUIDs so >200-member Postgres groups receive real-time welcome sync.
+	members := s.groupMemberUIDs(ctx, groupID)
+	if len(members) == 0 {
 		return
 	}
 	payload, _ := json.Marshal(map[string]any{
@@ -347,7 +348,7 @@ func (s *Server) broadcastGroupWelcomeUpdated(ctx context.Context, groupID, acto
 		"actor":    actorUID,
 		"count":    len(list),
 	})
-	s.hub.PushToUIDs(grp.MemberUIDs, wshub.Event{
+	s.hub.PushToUIDs(members, wshub.Event{
 		Type:        "group.welcome_updated",
 		ChannelID:   groupID,
 		ChannelType: models.ChannelTypeGroup,
@@ -357,11 +358,11 @@ func (s *Server) broadcastGroupWelcomeUpdated(ctx context.Context, groupID, acto
 	})
 }
 
-func buildWelcomePayloadJSON(text string, entities []any, payload map[string]any, rawJSON string) (string, error) {
+func (s *Server) buildAndAuthorizeWelcomePayloadJSON(ctx context.Context, claims *Claims, text string, entities []any, payload map[string]any, rawJSON string) (string, int, string) {
 	m := map[string]any{}
 	if strings.TrimSpace(rawJSON) != "" {
 		if err := json.Unmarshal([]byte(rawJSON), &m); err != nil {
-			return "", errors.New("invalid payload_json")
+			return "", http.StatusBadRequest, "invalid payload_json"
 		}
 		if m == nil {
 			m = map[string]any{}
@@ -378,29 +379,36 @@ func buildWelcomePayloadJSON(text string, entities []any, payload map[string]any
 	}
 	t := strings.TrimSpace(firstStringField(m, "text"))
 	if utf8.RuneCountInString(t) > MaxMessageTextRunes {
-		return "", errors.New("欢迎消息文本超过长度上限")
+		return "", http.StatusBadRequest, "欢迎消息文本超过长度上限"
 	}
 	if t == "" && m["media"] == nil && firstStringField(m, "file_id") == "" {
-		return "", errors.New("欢迎消息内容不能为空")
+		return "", http.StatusBadRequest, "欢迎消息内容不能为空"
 	}
 	if rawEnts, hasEnts := m["entities"]; hasEnts && rawEnts != nil {
 		entList, ok := rawEnts.([]any)
 		if !ok {
-			return "", errors.New("无效的消息格式实体")
+			return "", http.StatusBadRequest, "无效的消息格式实体"
 		}
 		entityText := firstStringField(m, "text", "caption")
 		if code, detail := ValidateEntityList(entList, entityText); code != "" {
-			return "", errors.New(detail)
+			return "", http.StatusBadRequest, detail
 		}
 		if err := validatePollEntityURLs(entList); err != nil {
-			return "", err
+			return "", http.StatusBadRequest, err.Error()
 		}
+	}
+	if err := validateStrictMediaJSONKeys(m, 0); err != nil {
+		return "", http.StatusBadRequest, err.Error()
+	}
+	// SRV-R31-02: Enforce media ACL, DLP ProtectContent, and TTL reuse guards on top-level & nested media.
+	if code, msg := s.authorizeNestedMediaValue(ctx, claims, m, 0); code != 0 {
+		return "", code, msg
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
-		return "", err
+		return "", http.StatusBadRequest, err.Error()
 	}
-	return string(b), nil
+	return string(b), 0, ""
 }
 
 func (s *Server) handleDeleteGroupWelcomeMessage(w http.ResponseWriter, r *http.Request) {
@@ -570,6 +578,12 @@ func (s *Server) handleUpdateAccount2FA(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	// SRV-R31-04 / R25-SRV-09: Fail-closed — unconfirmed or sessionless JWT MUST NOT probe (check_only),
+	// enable, change, or disable 2FA!
+	if _, code, errMsg := s.requireConfirmedActiveSession(r.Context(), claims, "未确认的新设备无权校验或修改二步验证密码，请先在已确认的旧设备上确认此设备"); code != 0 {
+		writeErr(w, code, errMsg)
+		return
+	}
 	existing, err := s.store.GetUser2FAPassword(r.Context(), claims.UID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusInternalServerError, "failed to load 2fa state")
@@ -581,7 +595,14 @@ func (s *Server) handleUpdateAccount2FA(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "valid": true, "enabled": false, "has_password": false})
 			return
 		}
-		if strings.TrimSpace(req.CurrentPassword) == "" || !models.VerifyTelegramSRPPlaintextPassword(existing, req.CurrentPassword) {
+		uidTok, ok := s.reserve2FAUIDAttempt(claims.UID)
+		if !ok {
+			write2FAFloodWaitError(w)
+			return
+		}
+		matched := strings.TrimSpace(req.CurrentPassword) != "" && models.VerifyTelegramSRPPlaintextPassword(existing, req.CurrentPassword)
+		s.finalize2FAUIDAttempt(claims.UID, uidTok, matched)
+		if !matched {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"error":   "PASSWORD_HASH_INVALID",
 				"code":    "PASSWORD_HASH_INVALID",
@@ -592,13 +613,15 @@ func (s *Server) handleUpdateAccount2FA(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "valid": true, "enabled": true, "has_password": true})
 		return
 	}
-	// R25-SRV-09: Fail-closed — unconfirmed or sessionless JWT MUST NOT enable, change, or disable 2FA!
-	if _, code, errMsg := s.requireConfirmedActiveSession(r.Context(), claims, "未确认的新设备无权修改二步验证密码，请先在已确认的旧设备上确认此设备"); code != 0 {
-		writeErr(w, code, errMsg)
-		return
-	}
 	if hasExisting {
-		if strings.TrimSpace(req.CurrentPassword) == "" || !models.VerifyTelegramSRPPlaintextPassword(existing, req.CurrentPassword) {
+		uidTok, ok := s.reserve2FAUIDAttempt(claims.UID)
+		if !ok {
+			write2FAFloodWaitError(w)
+			return
+		}
+		matched := strings.TrimSpace(req.CurrentPassword) != "" && models.VerifyTelegramSRPPlaintextPassword(existing, req.CurrentPassword)
+		s.finalize2FAUIDAttempt(claims.UID, uidTok, matched)
+		if !matched {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"error":   "PASSWORD_HASH_INVALID",
 				"code":    "PASSWORD_HASH_INVALID",
@@ -820,7 +843,7 @@ func (s *Server) checkPollAccess(ctx context.Context, claims *Claims, p *models.
 }
 
 func isAlwaysExternalLinkMetaKey(k string) bool {
-	kl := strings.ToLower(strings.TrimSpace(k))
+	kl := models.FoldJSONKeyASCII(strings.TrimSpace(k))
 	if kl == "" {
 		return false
 	}
@@ -839,7 +862,7 @@ func isURLMetaKey(k string) bool {
 	if isAlwaysExternalLinkMetaKey(k) {
 		return true
 	}
-	kl := strings.ToLower(strings.TrimSpace(k))
+	kl := models.FoldJSONKeyASCII(strings.TrimSpace(k))
 	if kl == "" {
 		return false
 	}
@@ -908,7 +931,7 @@ const (
 )
 
 func validateJSONNestedURLs(v any, depth int) error {
-	if depth > 8 {
+	if depth > maxMediaNestDepth {
 		return errors.New("选项媒体元数据嵌套过深")
 	}
 	switch t := v.(type) {
@@ -918,6 +941,7 @@ func validateJSONNestedURLs(v any, depth int) error {
 		}
 	case map[string]any:
 		for k, val := range t {
+			folded := models.FoldJSONKeyASCII(k)
 			if isURLMetaKey(k) {
 				if val == nil {
 					continue
@@ -929,7 +953,7 @@ func validateJSONNestedURLs(v any, depth int) error {
 				if trimmed := strings.TrimSpace(s); trimmed != "" && !ValidateTextURLScheme(trimmed) {
 					return errors.New("无效的选项媒体链接协议")
 				}
-			} else if strings.EqualFold(k, "entities") {
+			} else if folded == "entities" {
 				if val == nil {
 					continue
 				}
@@ -943,7 +967,7 @@ func validateJSONNestedURLs(v any, depth int) error {
 				if err := validateJSONNestedURLs(entList, depth+1); err != nil {
 					return err
 				}
-			} else if strings.EqualFold(k, "media_json") {
+			} else if folded == "media_json" {
 				if val == nil {
 					continue
 				}
@@ -982,8 +1006,107 @@ func validatePollOptionMediaJSON(raw string) error {
 	return validatePollOptionMediaJSONDepth(raw, 0)
 }
 
+func isStrictLowercaseMediaOrMetaKey(lower string) bool {
+	switch lower {
+	case "media_json", "option_meta_json", "entities_json", "entities",
+		"media", "items", "attachments", "options", "poll", "poll_id", "link_preview",
+		"file_id", "media_file_id", "video_file_id", "thumb_file_id", "sticker_id", "gif_id",
+		"url", "media_url", "thumb_url", "preview_url", "display_url", "poster_url",
+		"avatar_url", "avatar_video_url", "image_file_id", "image_url":
+		return true
+	default:
+		return false
+	}
+}
+
+// validateStrictMediaJSONKeys rejects non-lowercase case-variants of known media/poll metadata keys
+// (e.g. "Media_Json", "MEDIA_JSON", "Option_Meta_Json", "Options", "File_Id", "URL", "Media_Url")
+// and any duplicate case-folded keys within the same JSON object, preventing Go encoding/json
+// case-insensitive struct canonicalization differentials (SRV-R31-02 / SRV-R31-08).
+func validateStrictMediaJSONKeys(v any, depth int) error {
+	if v == nil {
+		return nil
+	}
+	if depth > maxMediaNestDepth {
+		return errors.New("选项媒体元数据嵌套过深")
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		seenFolded := make(map[string]bool, len(t))
+		for k, val := range t {
+			folded := models.FoldJSONKeyASCII(k)
+			if seenFolded[folded] {
+				return errors.New("无效的选项媒体元数据")
+			}
+			seenFolded[folded] = true
+			if (isStrictLowercaseMediaOrMetaKey(folded) && k != folded) ||
+				((folded == "link_url" || isURLMetaKey(folded)) && !models.IsPureASCII(k)) {
+				return errors.New("无效的选项媒体元数据")
+			}
+			if folded == "media_json" {
+				if val == nil {
+					continue
+				}
+				rawMedia, ok := val.(string)
+				if !ok {
+					return errors.New("无效的选项媒体元数据")
+				}
+				if trimmed := strings.TrimSpace(rawMedia); trimmed != "" {
+					if depth+1 > maxMediaNestDepth {
+						return errors.New("选项媒体元数据嵌套过深")
+					}
+					var sub map[string]any
+					if err := json.Unmarshal([]byte(trimmed), &sub); err != nil || sub == nil {
+						return errors.New("无效的选项媒体元数据")
+					}
+					if err := validateStrictMediaJSONKeys(sub, depth+1); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if folded == "option_meta_json" {
+				if val == nil {
+					continue
+				}
+				rawMeta, ok := val.(string)
+				if !ok {
+					return errors.New("无效的选项扩展元数据")
+				}
+				if trimmed := strings.TrimSpace(rawMeta); trimmed != "" && trimmed != "{}" {
+					if depth+1 > maxMediaNestDepth {
+						return errors.New("选项媒体元数据嵌套过深")
+					}
+					var sub map[string]any
+					if err := json.Unmarshal([]byte(trimmed), &sub); err != nil || sub == nil {
+						return errors.New("无效的选项扩展元数据")
+					}
+					if err := validateStrictMediaJSONKeys(sub, depth+1); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if val != nil {
+				if err := validateStrictMediaJSONKeys(val, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+	case []any:
+		for _, item := range t {
+			if item != nil {
+				if err := validateStrictMediaJSONKeys(item, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func validatePollOptionMediaJSONDepth(raw string, depth int) error {
-	if depth > 8 {
+	if depth > maxMediaNestDepth {
 		return errors.New("选项媒体元数据嵌套过深")
 	}
 	trimmed := strings.TrimSpace(raw)
@@ -997,12 +1120,15 @@ func validatePollOptionMediaJSONDepth(raw string, depth int) error {
 	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil || obj == nil {
 		return errors.New("无效的选项媒体元数据")
 	}
+	if err := validateStrictMediaJSONKeys(obj, depth); err != nil {
+		return err
+	}
 	return validateJSONNestedURLs(obj, depth)
 }
 
 // ValidatePollOptionMetaJSON validates per-option poll metadata JSON (non-null object,
-// recursive URL schemes including media_url/thumb_url, nested objects/arrays & depth<=8,
-// string media_json & entity URLs).
+// recursive URL schemes including media_url/thumb_url, nested objects/arrays & depth<=6,
+// strict lowercase media/metadata keys, string media_json & entity URLs).
 func ValidatePollOptionMetaJSON(raw string) error {
 	return validatePollOptionMetaJSON(raw)
 }
@@ -1019,6 +1145,9 @@ func validatePollOptionMetaJSON(raw string) error {
 		if entry == nil {
 			return errors.New("无效的选项扩展元数据")
 		}
+		if err := validateStrictMediaJSONKeys(entry, 0); err != nil {
+			return err
+		}
 		if err := validateJSONNestedURLs(entry, 0); err != nil {
 			return err
 		}
@@ -1026,8 +1155,10 @@ func validatePollOptionMetaJSON(raw string) error {
 	return nil
 }
 
-// sanitizePollOptionMetaJSON validates raw option_meta_json and strips client-spoofed
-// attribution keys (added_by, added_at, date; case-insensitive) from every option entry.
+// sanitizePollOptionMetaJSON validates raw option_meta_json, strips client-spoofed
+// attribution keys (added_by, added_at, date; case-insensitive), rejects duplicate case-folded keys
+// and non-lowercase media/metadata case-variants (e.g. "Media_Json", "MEDIA_JSON", "File_Id", "URL"),
+// and canonicalizes link_url so mixed-case keys can never enter polls.option_meta_json.
 func sanitizePollOptionMetaJSON(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "{}" {
@@ -1042,12 +1173,41 @@ func sanitizePollOptionMetaJSON(raw string) (string, error) {
 	}
 	cleanedMeta := make(map[string]map[string]any, len(metaMap))
 	for idxKey, entry := range metaMap {
+		seenFolded := make(map[string]bool, len(entry))
 		cleanedEntry := make(map[string]any, len(entry))
 		for k, v := range entry {
-			if strings.EqualFold(k, "added_by") || strings.EqualFold(k, "added_at") || strings.EqualFold(k, "date") {
+			folded := models.FoldJSONKeyASCII(k)
+			if seenFolded[folded] {
+				return "", errors.New("无效的选项扩展元数据")
+			}
+			seenFolded[folded] = true
+			if folded == "added_by" || folded == "added_at" || folded == "date" {
 				continue
 			}
-			cleanedEntry[k] = v
+			if (isStrictLowercaseMediaOrMetaKey(folded) && k != folded) ||
+				((folded == "link_url" || isURLMetaKey(folded)) && !models.IsPureASCII(k)) {
+				return "", errors.New("无效的选项扩展元数据")
+			}
+			outKey := k
+			if folded == "link_url" {
+				outKey = "link_url"
+			}
+			if folded == "media_json" && v != nil {
+				rawMJ, ok := v.(string)
+				if !ok {
+					return "", errors.New("无效的选项媒体元数据")
+				}
+				if strings.TrimSpace(rawMJ) != "" {
+					if err := validatePollOptionMediaJSONDepth(rawMJ, 1); err != nil {
+						return "", err
+					}
+				}
+			} else if v != nil {
+				if err := validateStrictMediaJSONKeys(v, 1); err != nil {
+					return "", err
+				}
+			}
+			cleanedEntry[outKey] = v
 		}
 		if len(cleanedEntry) > 0 {
 			cleanedMeta[idxKey] = cleanedEntry
@@ -1101,6 +1261,37 @@ func ValidateAndNormalizeInlinePoll(pollMap map[string]any, maxOpts int) (*model
 	}
 	if maxOpts <= 0 || maxOpts > MaxPollOptions {
 		maxOpts = MaxPollOptions
+	}
+	// Reject non-lowercase / Unicode SimpleFold variants (e.g. "Option_Meta_Json",
+	// "option_meta_j\u017fon", "option\u017f", "media_j\u017fon", "lin\u212a_preview", "lin\u212a_url")
+	// and duplicate SimpleFold-colliding keys before encoding/json struct unmarshaling.
+	seenTop := make(map[string]bool, len(pollMap))
+	for k, v := range pollMap {
+		folded := models.FoldJSONKeyASCII(k)
+		if seenTop[folded] {
+			return nil, "MESSAGE_POLL_INVALID", errors.New("invalid scheduled poll payload")
+		}
+		seenTop[folded] = true
+		if (isStrictLowercaseMediaOrMetaKey(folded) && k != folded) ||
+			((folded == "link_url" || isURLMetaKey(folded)) && !models.IsPureASCII(k)) {
+			return nil, "MESSAGE_POLL_INVALID", errors.New("invalid scheduled poll payload")
+		}
+		if folded == "option_meta_json" && v != nil {
+			if _, ok := v.(string); !ok {
+				return nil, "MESSAGE_POLL_INVALID", errors.New("无效的选项扩展元数据")
+			}
+		}
+		if folded == "options" && v != nil {
+			rawOpts, ok := v.([]any)
+			if !ok {
+				return nil, "MESSAGE_POLL_INVALID", errors.New("invalid scheduled poll payload")
+			}
+			for _, elem := range rawOpts {
+				if err := validateStrictMediaJSONKeys(elem, 0); err != nil {
+					return nil, "MESSAGE_POLL_INVALID", err
+				}
+			}
+		}
 	}
 	raw, err := json.Marshal(pollMap)
 	if err != nil {
@@ -1369,7 +1560,7 @@ func isExternalURLOrLinkValue(s string) bool {
 }
 
 func jsonValueContainsLink(v any, depth int) bool {
-	if depth > 8 {
+	if depth > maxMediaNestDepth {
 		return true
 	}
 	if v == nil {
@@ -1383,6 +1574,7 @@ func jsonValueContainsLink(v any, depth int) bool {
 		return textOrEntitiesContainURL(t, nil)
 	case map[string]any:
 		for k, val := range t {
+			folded := models.FoldJSONKeyASCII(k)
 			if isAlwaysExternalLinkMetaKey(k) {
 				if s, ok := val.(string); ok {
 					if strings.TrimSpace(s) != "" {
@@ -1399,11 +1591,11 @@ func jsonValueContainsLink(v any, depth int) bool {
 				} else if val != nil {
 					return true
 				}
-			} else if strings.EqualFold(k, "entities") {
+			} else if folded == "entities" {
 				if textOrEntitiesContainURL("", val) || jsonValueContainsLink(val, depth+1) {
 					return true
 				}
-			} else if strings.EqualFold(k, "media_json") {
+			} else if folded == "media_json" {
 				if s, ok := val.(string); ok {
 					if jsonStringContainsLinkDepth(s, depth+1) {
 						return true
@@ -1430,7 +1622,7 @@ func jsonStringContainsLinkDepth(raw string, depth int) bool {
 	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
 		return false
 	}
-	if depth > 8 {
+	if depth > maxMediaNestDepth {
 		return true
 	}
 	var obj any
@@ -1535,7 +1727,8 @@ func (s *Server) handleAddPollAnswer(w http.ResponseWriter, r *http.Request) {
 		for _, rawEnt := range req.Entities {
 			if m, ok := rawEnt.(map[string]any); ok {
 				for ek, ev := range m {
-					if strings.EqualFold(ek, "url") || strings.EqualFold(ek, "href") {
+					foldedEK := models.FoldJSONKeyASCII(ek)
+					if foldedEK == "url" || foldedEK == "href" {
 						if u, okU := ev.(string); okU && strings.TrimSpace(u) != "" {
 							linkURL = strings.TrimSpace(u)
 							break
@@ -1561,6 +1754,10 @@ func (s *Server) handleAddPollAnswer(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if code, msg := s.authorizePollOptionMediaJSON(r.Context(), claims, mediaJSON); code != 0 {
+			writeErr(w, code, msg)
+			return
+		}
 	}
 	if existing.ChannelType == models.ChannelTypeGroup && !models.IsAdminRole(claims.Role) {
 		grp, gErr := s.store.GetGroup(r.Context(), canonChID)
@@ -1578,13 +1775,20 @@ func (s *Server) handleAddPollAnswer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	entitiesJSON := ""
+	if len(req.Entities) > 0 {
+		if eb, mErr := json.Marshal(req.Entities); mErr == nil {
+			entitiesJSON = string(eb)
+		}
+	}
 	now := time.Now().UTC()
 	updated, err := s.store.AddPollOption(r.Context(), pollID, models.PollOption{
-		Text:      text,
-		AddedBy:   claims.UID,
-		AddedAt:   &now,
-		LinkURL:   linkURL,
-		MediaJSON: mediaJSON,
+		Text:         text,
+		AddedBy:      claims.UID,
+		AddedAt:      &now,
+		LinkURL:      linkURL,
+		MediaJSON:    mediaJSON,
+		EntitiesJSON: entitiesJSON,
 	}, MaxPollOptions)
 	if err != nil {
 		if errors.Is(err, store.ErrPollClosed) {
@@ -2532,7 +2736,7 @@ func (s *Server) handleAICompose(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			switch strings.ToLower(strings.TrimSpace(toneObj.Type)) {
-			case "id":
+			case "id", "custom":
 				if len(toneObj.ID) > 0 && string(toneObj.ID) != "null" {
 					rawID := strings.Trim(strings.TrimSpace(string(toneObj.ID)), `"`)
 					if parsed, pErr := strconv.ParseInt(rawID, 10, 64); pErr == nil && parsed > 0 {
@@ -2540,6 +2744,8 @@ func (s *Server) handleAICompose(w http.ResponseWriter, r *http.Request) {
 					} else if rawID != "" {
 						toneSlug = rawID
 					}
+				} else if sVal := strings.TrimSpace(toneObj.Slug); sVal != "" {
+					toneSlug = sVal
 				}
 			case "slug":
 				if sVal := strings.TrimSpace(toneObj.Slug); sVal != "" {
@@ -2559,7 +2765,14 @@ func (s *Server) handleAICompose(w http.ResponseWriter, r *http.Request) {
 					toneKey = sVal
 				}
 			default:
-				if tVal := strings.TrimSpace(toneObj.Tone); tVal != "" {
+				if len(toneObj.ID) > 0 && string(toneObj.ID) != "null" {
+					rawID := strings.Trim(strings.TrimSpace(string(toneObj.ID)), `"`)
+					if parsed, pErr := strconv.ParseInt(rawID, 10, 64); pErr == nil && parsed > 0 {
+						toneID = parsed
+					} else if rawID != "" {
+						toneSlug = rawID
+					}
+				} else if tVal := strings.TrimSpace(toneObj.Tone); tVal != "" {
 					toneKey = tVal
 				} else if sVal := strings.TrimSpace(toneObj.Slug); sVal != "" {
 					toneSlug = sVal
@@ -2574,7 +2787,7 @@ func (s *Server) handleAICompose(w http.ResponseWriter, r *http.Request) {
 	tonePrompt := customPrompt
 	if tonePrompt == "" && toneID > 0 {
 		t, tErr := s.store.GetAIComposeToneByID(r.Context(), toneID)
-		if tErr != nil || t == nil || (t.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role)) {
+		if tErr != nil || t == nil || (t.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) && !s.hasSavedAITone(r.Context(), claims.UID, t.ID)) {
 			writeErr(w, http.StatusNotFound, "风格不存在")
 			return
 		}
@@ -2585,7 +2798,7 @@ func (s *Server) handleAICompose(w http.ResponseWriter, r *http.Request) {
 			tonePrompt = DefaultAITonePrompt(toneSlug)
 		} else {
 			t, tErr := s.store.GetAIComposeToneBySlug(r.Context(), toneSlug)
-			if tErr != nil || t == nil || (t.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role)) {
+			if tErr != nil || t == nil {
 				writeErr(w, http.StatusNotFound, "风格不存在")
 				return
 			}
@@ -2646,6 +2859,33 @@ func (s *Server) requireAIToolsEnabled(w http.ResponseWriter, r *http.Request) b
 	return true
 }
 
+func sanitizeAIToneForViewer(t models.AIComposeTone, viewerUID, viewerRole string) models.AIComposeTone {
+	if t.OwnerUID == viewerUID || models.IsAdminRole(viewerRole) {
+		return t
+	}
+	t.Prompt = ""
+	if !t.DisplayAuthor {
+		t.OwnerUID = ""
+	}
+	return t
+}
+
+func (s *Server) hasSavedAITone(ctx context.Context, viewerUID string, toneID int64) bool {
+	if s == nil || s.store == nil || viewerUID == "" || toneID <= 0 {
+		return false
+	}
+	saved, err := s.store.ListSavedAIComposeTones(ctx, viewerUID)
+	if err != nil {
+		return false
+	}
+	for _, st := range saved {
+		if st.ID == toneID {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleListAITones(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAIToolsEnabled(w, r) {
 		return
@@ -2674,13 +2914,14 @@ func (s *Server) handleListAITones(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seenIDs[st.ID] = true
-		customTones = append(customTones, st)
-		combined = append(combined, st)
+		clean := sanitizeAIToneForViewer(st, claims.UID, claims.Role)
+		customTones = append(customTones, clean)
+		combined = append(combined, clean)
 	}
 	if qSlug := strings.TrimSpace(r.URL.Query().Get("slug")); qSlug != "" && !isBuiltinDefaultAIToneKey(qSlug) {
 		if t, tErr := s.store.GetAIComposeToneBySlug(r.Context(), qSlug); tErr == nil && t != nil {
 			if !seenIDs[t.ID] {
-				combined = append(combined, *t)
+				combined = append(combined, sanitizeAIToneForViewer(*t, claims.UID, claims.Role))
 			}
 		}
 	}
@@ -2763,13 +3004,8 @@ func (s *Server) handleUpdateAITone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid tone id")
 		return
 	}
-	existing, err := s.lookupCustomAIToneByIDOrSlug(r.Context(), rawID)
-	if err != nil || existing == nil {
-		writeErr(w, http.StatusNotFound, "风格不存在")
-		return
-	}
-	// WEB-P1-13 / SRV-P1-9: Decode JSON body BEFORE owner check so any authenticated user
-	// can save/unsave a shared tone; field edits still enforce owner/admin check!
+	// SRV-R31-07 / WEB-P1-13: Decode JSON body BEFORE tone lookup to close malformed-JSON
+	// 400-vs-404 numeric ID existence oracle and allow save/unsave of shared tones.
 	var req struct {
 		Title         *string `json:"title"`
 		Prompt        *string `json:"prompt"`
@@ -2782,6 +3018,13 @@ func (s *Server) handleUpdateAITone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	existing, err := s.lookupCustomAIToneByIDOrSlug(r.Context(), rawID)
+	if err != nil || existing == nil {
+		writeErr(w, http.StatusNotFound, "风格不存在")
+		return
+	}
+	_, parseNumErr := strconv.ParseInt(rawID, 10, 64)
+	isNumericID := parseNumErr == nil
 	hasFieldEdits := req.Title != nil || req.Prompt != nil || req.EmojiID != nil || req.DisplayAuthor != nil
 	if (req.Save != nil || req.Unsave != nil) && !hasFieldEdits {
 		doSave := true
@@ -2789,6 +3032,14 @@ func (s *Server) handleUpdateAITone(w http.ResponseWriter, r *http.Request) {
 			doSave = false
 		} else if req.Save != nil && !*req.Save {
 			doSave = false
+		}
+		// SRV-R31-07: Block numeric auto-increment ID enumeration when saving another user's private tone;
+		// allow saving via unguessable slug, and allow unsaving by ID ONLY if already saved by viewer.
+		if existing.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) && isNumericID {
+			if doSave || !s.hasSavedAITone(r.Context(), claims.UID, existing.ID) {
+				writeErr(w, http.StatusNotFound, "风格不存在")
+				return
+			}
 		}
 		if _, sErr := s.store.SaveAIComposeToneForUser(r.Context(), claims.UID, existing.ID, doSave); sErr != nil {
 			writeErr(w, http.StatusInternalServerError, sErr.Error())
@@ -2798,7 +3049,8 @@ func (s *Server) handleUpdateAITone(w http.ResponseWriter, r *http.Request) {
 		if rErr != nil || reloaded == nil {
 			reloaded = existing
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"tone": reloaded, "saved": doSave, "ok": true})
+		sanitized := sanitizeAIToneForViewer(*reloaded, claims.UID, claims.Role)
+		writeJSON(w, http.StatusOK, map[string]any{"tone": sanitized, "saved": doSave, "ok": true})
 		return
 	}
 	if existing.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
@@ -2918,8 +3170,14 @@ func (s *Server) handleGetAIToneExample(w http.ResponseWriter, r *http.Request) 
 		toneTitle = defaultAIToneTitle(rawID)
 		tonePrompt = DefaultAITonePrompt(rawID)
 	} else {
+		_, parseNumErr := strconv.ParseInt(rawID, 10, 64)
+		isNumericID := parseNumErr == nil
 		tone, err := s.lookupCustomAIToneByIDOrSlug(r.Context(), rawID)
-		if err != nil || tone == nil || (tone.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role)) {
+		if err != nil || tone == nil {
+			writeErr(w, http.StatusNotFound, "风格不存在")
+			return
+		}
+		if tone.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) && isNumericID && !s.hasSavedAITone(r.Context(), claims.UID, tone.ID) {
 			writeErr(w, http.StatusNotFound, "风格不存在")
 			return
 		}

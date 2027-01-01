@@ -1859,7 +1859,9 @@ func extractMediaFileIDFromURLAPI(rawURL string) string {
 		return ""
 	}
 	p := parsed.Path
-	if !strings.HasPrefix(p, "/api/v1/media/") {
+	if !strings.HasPrefix(p, "/api/v1/media/") ||
+		!strings.HasPrefix(parsed.EscapedPath(), "/api/v1/media/") ||
+		(parsed.RawPath != "" && !strings.HasPrefix(parsed.RawPath, "/api/v1/media/")) {
 		return ""
 	}
 	rest := strings.TrimPrefix(p, "/api/v1/media/")

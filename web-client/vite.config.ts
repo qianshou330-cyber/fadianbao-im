@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.22';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.23';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.22：Round 30 全栈深度缺陷修复与官方源码追平（修复fetchConfig缺失expiresAt引发的高频刷新死循环、sendPollVote投票解析、群邀请链接预览/创建/编辑与置顶对话返回结构、两步验证设置与登录挑战闭环、副标签页SW渐进式音视频播放与文件下载、全部位置/键名参数适配、自动销毁TTL统一、AI风格取消收藏PATCH、5类WS实时同步事件及管理后台策略局部保存）',
+          changelog: 'v4.6.23：Round 31 全栈深度安全与一致性修复（修复群管19项权限键名映射与自定义头衔保留、定时投票按计划投递、单聊禁转发状态即时同步、全局防泄密CacheStorage与SW零缓存清理、SW下载中文文件名去重编码、投票人与回应人实体同步、会话TTL与通话开关水合、翻译偏好与5类WS实时同步、2FA超时自动重置与二维码刷新、PollModal最少2选项校验及多处异常兜底）',
         }, null, 2),
       });
     },

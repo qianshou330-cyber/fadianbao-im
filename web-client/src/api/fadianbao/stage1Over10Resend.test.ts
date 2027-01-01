@@ -300,15 +300,15 @@ describe('Stage 1 Web A v4.6.20 — Over-10 Mixed Media Commit Barrier & Click-t
     resetFlagsToDefaults();
   });
 
-  describe('Version 4.6.22 manifest & config alignment', () => {
-    it('aligns appUpdater, public/fdb-version.json, and vite.config.ts to 4.6.22', () => {
-      expect(FDB_CLIENT_VERSION).toBe('4.6.22');
+  describe('Version 4.6.23 manifest & config alignment', () => {
+    it('aligns appUpdater, public/fdb-version.json, and vite.config.ts to 4.6.23', () => {
+      expect(FDB_CLIENT_VERSION).toBe('4.6.23');
       const manifest = JSON.parse(readFileSync(VERSION_MANIFEST_PATH, 'utf8'));
-      expect(manifest.version).toBe('4.6.22');
-      expect(String(manifest.changelog)).toContain('v4.6.22');
+      expect(manifest.version).toBe('4.6.23');
+      expect(String(manifest.changelog)).toContain('v4.6.23');
       const viteSrc = readFileSync(VITE_CONFIG_PATH, 'utf8');
-      expect(viteSrc).toMatch(/FDB_APP_VERSION \|\| '4\.6\.22'/);
-      expect(viteSrc).toContain('v4.6.22：');
+      expect(viteSrc).toMatch(/FDB_APP_VERSION \|\| '4\.6\.23'/);
+      expect(viteSrc).toContain('v4.6.23：');
     });
   });
 

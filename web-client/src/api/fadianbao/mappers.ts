@@ -1,5 +1,6 @@
 // Maps FaDianBao Go v3.4 DTOs into official Telegram Web A Api* types
 import type {
+  ApiAiComposeStyle,
   ApiAudio,
   ApiChat,
   ApiChatAdminRights,
@@ -948,10 +949,85 @@ export function parseServerAdminRights(raw: unknown): ApiChatAdminRights | undef
   if (pick('delete_stories', 'deleteStories')) rights.deleteStories = true;
   if (pick('manage_direct_messages', 'manageDirectMessages')) rights.manageDirectMessages = true;
   if (pick('manage_ranks', 'manageRanks')) rights.manageRanks = true;
+  if (pick('manage_linked_peers', 'manageLinkedPeers')) rights.manageLinkedPeers = true;
   if (pick('manage_welcome_messages', 'manageWelcomeMessages')) rights.manageWelcomeMessages = true;
   if (pick('other', 'other')) rights.other = true;
 
   return Object.keys(rights).length > 0 ? rights : undefined;
+}
+
+const ADMIN_RIGHTS_CAMEL_TO_SNAKE: ReadonlyArray<[keyof ApiChatAdminRights, string]> = [
+  ['changeInfo', 'change_info'],
+  ['postMessages', 'post_messages'],
+  ['editMessages', 'edit_messages'],
+  ['deleteMessages', 'delete_messages'],
+  ['banUsers', 'ban_users'],
+  ['inviteUsers', 'invite_users'],
+  ['pinMessages', 'pin_messages'],
+  ['addAdmins', 'add_admins'],
+  ['anonymous', 'anonymous'],
+  ['other', 'other'],
+  ['manageCall', 'manage_call'],
+  ['manageTopics', 'manage_topics'],
+  ['postStories', 'post_stories'],
+  ['editStories', 'edit_stories'],
+  ['deleteStories', 'delete_stories'],
+  ['manageDirectMessages', 'manage_direct_messages'],
+  ['manageRanks', 'manage_ranks'],
+  ['manageLinkedPeers', 'manage_linked_peers'],
+  ['manageWelcomeMessages', 'manage_welcome_messages'],
+];
+
+export function mapApiAdminRightsToServer(
+  raw?: Record<string, unknown> | ApiChatAdminRights,
+): Record<string, boolean> {
+  const src = (raw && typeof raw === 'object') ? (raw as Record<string, unknown>) : {};
+  const out: Record<string, boolean> = {};
+  for (const [camel, snake] of ADMIN_RIGHTS_CAMEL_TO_SNAKE) {
+    if (camel in src) {
+      out[snake] = Boolean(src[camel]);
+    } else if (snake in src) {
+      out[snake] = Boolean(src[snake]);
+    }
+  }
+  return out;
+}
+
+export function mapServerAiChatStyleToApi(raw: any): ApiAiComposeStyle | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  let tone: ApiAiComposeStyle['tone'];
+  const rawTone = raw.tone;
+  if (typeof rawTone === 'string' && rawTone.trim()) {
+    tone = { type: 'default', tone: rawTone.trim() };
+  } else if (rawTone && typeof rawTone === 'object') {
+    const tType = String(rawTone.type || '').trim();
+    if (tType === 'default' && (rawTone.tone || rawTone.slug)) {
+      tone = { type: 'default', tone: String(rawTone.tone || rawTone.slug).trim() };
+    } else if (tType === 'id' && rawTone.id !== undefined && rawTone.id !== null && String(rawTone.id).trim()) {
+      const idStr = String(rawTone.id).trim();
+      tone = {
+        type: 'id',
+        id: idStr,
+        accessHash: String(rawTone.accessHash ?? rawTone.access_hash ?? idStr),
+      };
+    } else if (tType === 'slug' && rawTone.slug) {
+      tone = { type: 'slug', slug: String(rawTone.slug).trim() };
+    } else if (!tType && (rawTone.tone || rawTone.slug)) {
+      tone = { type: 'default', tone: String(rawTone.tone || rawTone.slug).trim() };
+    }
+  }
+  const translateToLang = String(raw.translate_to_lang ?? raw.translateToLang ?? '').trim() || undefined;
+  const isEmojify = Boolean(raw.emojify ?? raw.isEmojify) ? (true as const) : undefined;
+  const shouldProofread = Boolean(raw.proofread ?? raw.shouldProofread) ? (true as const) : undefined;
+  if (!tone && !translateToLang && !isEmojify && !shouldProofread) {
+    return undefined;
+  }
+  return {
+    ...(tone ? { tone } : {}),
+    ...(translateToLang ? { translateToLang } : {}),
+    ...(isEmojify ? { isEmojify } : {}),
+    ...(shouldProofread ? { shouldProofread } : {}),
+  };
 }
 
 const FULL_GROUP_ADMIN_RIGHTS: ApiChatAdminRights = {
@@ -1189,7 +1265,23 @@ export function mapGoPollToApiPoll(
       isCorrect: isCorrect ? true : undefined,
     };
     const meta = opt.meta || optionMetaMap[key] || {};
-    const optEntities = serverEntitiesToApiEntities(meta.entities);
+    let rawOptEntities: any[] | undefined = Array.isArray(meta.entities)
+      ? meta.entities
+      : (Array.isArray(opt.entities) ? opt.entities : undefined);
+    if (!rawOptEntities) {
+      const rawEntitiesJson = opt.entities_json ?? meta.entities_json;
+      if (typeof rawEntitiesJson === 'string' && rawEntitiesJson.trim()) {
+        try {
+          const parsed = JSON.parse(rawEntitiesJson);
+          if (Array.isArray(parsed)) {
+            rawOptEntities = parsed;
+          }
+        } catch {
+          // ignore malformed poll option entities_json
+        }
+      }
+    }
+    const optEntities = serverEntitiesToApiEntities(rawOptEntities);
     const addedByUid = String(opt.added_by || meta.added_by || '').trim();
     const rawOptDate = parseServerUnixTimestamp(
       (opt as any).added_at ?? opt.date ?? meta.added_at ?? meta.date,
@@ -1280,8 +1372,8 @@ export function mapGoSessionToApiSession(
     ip: '安全加密连接',
     country: '',
     region: '',
-    areCallsEnabled: true,
-    areSecretChatsEnabled: false,
+    areCallsEnabled: s.calls_enabled ?? true,
+    areSecretChatsEnabled: s.secret_chats_enabled ?? false,
   };
 }
 
@@ -1985,9 +2077,9 @@ export function mapGoAuditMessageToApiMessage(
   } else if (msgType === 11 && payload.todo) {
     // Collaborative TodoList (Checklist)
     content.todo = mapGoTodoToApiMediaTodo(payload.todo);
-  } else if (msgType === 5 && payload.poll?.poll_id) {
-    // Native Interactive Poll
-    content.pollId = String(payload.poll.poll_id);
+  } else if (msgType === 5 && (payload.poll?.poll_id || payload.poll?.question)) {
+    // Native Interactive Poll (live poll_id or inline scheduled poll preview)
+    content.pollId = String(payload.poll.poll_id || msg.message_id);
     // NEVER fall back to rawText ("[投票] " + question preview placeholder from server_v2.go:1640)
     const pollDesc = String(payload.poll?.description || payload.description || '').trim();
     if (pollDesc) {

@@ -18,6 +18,7 @@ import (
 
 	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
 	"fadianbao/server/internal/wshub"
 
 	"github.com/gotd/ige"
@@ -420,10 +421,16 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				return nil, true, tgerr.New(400, "PHONE_CODE_INVALID")
 			}
 			g.idMap.RegisterUser(res.User)
-			if !res.IsNewUser && g.has2FAEnabled(r.ctx, res.User.UID) {
-				r.session.setPending2FAUID(res.User.UID)
-				log.Printf("[mtproto] auth.signIn(sms-auth) requires 2FA uid=%s remote=%s key=%d", res.User.UID, ip, r.session.AuthKeyID64)
-				return nil, true, tgerr.New(401, "SESSION_PASSWORD_NEEDED")
+			if !res.IsNewUser {
+				enabled2FA, err2FA := g.has2FAEnabled(r.ctx, res.User.UID)
+				if err2FA != nil {
+					return nil, true, tgerr.New(500, "INTERNAL")
+				}
+				if enabled2FA {
+					r.session.setPending2FAUID(res.User.UID)
+					log.Printf("[mtproto] auth.signIn(sms-auth) requires 2FA uid=%s remote=%s key=%d", res.User.UID, ip, r.session.AuthKeyID64)
+					return nil, true, tgerr.New(401, "SESSION_PASSWORD_NEEDED")
+				}
 			}
 			g.bindSessionUser(r.ctx, r.session, res.User.UID)
 			if err := g.recordMTProtoUserSession(r, res.User.UID); err != nil {
@@ -468,7 +475,11 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			g.recordSignInFailure(ip, login)
 			return nil, true, tgerr.New(400, "PHONE_CODE_INVALID")
 		}
-		if g.has2FAEnabled(r.ctx, u.UID) {
+		enabled2FA, err2FA := g.has2FAEnabled(r.ctx, u.UID)
+		if err2FA != nil {
+			return nil, true, tgerr.New(500, "INTERNAL")
+		}
+		if enabled2FA {
 			r.session.setPending2FAUID(u.UID)
 			log.Printf("[mtproto] auth.signIn requires 2FA uid=%s remote=%s key=%d", u.UID, ip, r.session.AuthKeyID64)
 			return nil, true, tgerr.New(401, "SESSION_PASSWORD_NEEDED")
@@ -664,19 +675,32 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			waiterPerm = r.session.AuthKeyID64
 		}
 		g.qrLoginMu.Lock()
-		var existing *qrLoginEntry
+		var acceptedEntry *qrLoginEntry
 		for k, entry := range g.qrLoginTokens {
-			if now.After(entry.ExpiresAt) {
+			if entry == nil || now.After(entry.ExpiresAt) {
 				delete(g.qrLoginTokens, k)
 				continue
 			}
-			if entry.WaiterSession == r.session || (waiterPerm != 0 && entry.WaiterPermAuthKeyID == waiterPerm) {
-				existing = entry
+			if entry.IsWebOrigin {
+				continue
+			}
+			if (entry.WaiterSession == r.session || (waiterPerm != 0 && entry.WaiterPermAuthKeyID == waiterPerm)) && entry.AcceptedUID != "" {
+				if acceptedEntry == nil || entry.ExpiresAt.After(acceptedEntry.ExpiresAt) {
+					acceptedEntry = entry
+				}
 			}
 		}
-		if existing != nil && existing.AcceptedUID != "" {
-			acceptedUID := existing.AcceptedUID
-			delete(g.qrLoginTokens, hex.EncodeToString(existing.Token))
+		if acceptedEntry != nil {
+			acceptedUID := acceptedEntry.AcceptedUID
+			// SRV-R31-09: Clear ALL sibling MTProto QR tokens belonging to this waiter session/perm key.
+			for k, entry := range g.qrLoginTokens {
+				if entry == nil || entry.IsWebOrigin {
+					continue
+				}
+				if entry.WaiterSession == r.session || (waiterPerm != 0 && entry.WaiterPermAuthKeyID == waiterPerm) {
+					delete(g.qrLoginTokens, k)
+				}
+			}
 			g.qrLoginMu.Unlock()
 			u, err := g.store.GetUserByUID(r.ctx, acceptedUID)
 			if err == nil && u != nil && u.IsFrozen() {
@@ -685,7 +709,11 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			if err != nil || u == nil || u.Status != "active" {
 				return nil, true, tgerr.New(401, "AUTH_TOKEN_EXPIRED")
 			}
-			if g.has2FAEnabled(r.ctx, u.UID) {
+			enabled2FA, err2FA := g.has2FAEnabled(r.ctx, u.UID)
+			if err2FA != nil {
+				return nil, true, tgerr.New(500, "INTERNAL")
+			}
+			if enabled2FA {
 				r.session.setPending2FAUID(u.UID)
 				return nil, true, tgerr.New(401, "SESSION_PASSWORD_NEEDED")
 			}
@@ -720,6 +748,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			Token:               tok,
 			WaiterSession:       r.session,
 			WaiterPermAuthKeyID: waiterPerm,
+			IsWebOrigin:         false,
 			ExpiresAt:           exp,
 		}
 		g.qrLoginMu.Unlock()
@@ -827,13 +856,18 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		g.qrLoginMu.Lock()
 		entry, ok := g.qrLoginTokens[tokKey]
-		if !ok || entry == nil || now.After(entry.ExpiresAt) || entry.AcceptedUID == "" {
+		if !ok || entry == nil || now.After(entry.ExpiresAt) {
 			g.qrLoginMu.Unlock()
 			return nil, true, tgerr.New(400, "AUTH_TOKEN_EXPIRED")
 		}
-		if entry.WaiterPermAuthKeyID != 0 && callerPerm != 0 && entry.WaiterPermAuthKeyID != callerPerm {
+		// SRV-R31-03: Reject Web-origin tokens and unbound/mismatched MTProto waiters WITHOUT deleting Web entries.
+		if entry.IsWebOrigin || entry.WaiterPermAuthKeyID == 0 || callerPerm == 0 || entry.WaiterPermAuthKeyID != callerPerm {
 			g.qrLoginMu.Unlock()
 			return nil, true, tgerr.New(400, "AUTH_TOKEN_INVALID")
+		}
+		if entry.AcceptedUID == "" {
+			g.qrLoginMu.Unlock()
+			return nil, true, tgerr.New(400, "AUTH_TOKEN_EXPIRED")
 		}
 		acceptedUID := entry.AcceptedUID
 		delete(g.qrLoginTokens, tokKey)
@@ -846,7 +880,11 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err != nil || u == nil || u.Status != "active" {
 			return nil, true, tgerr.New(401, "AUTH_TOKEN_EXPIRED")
 		}
-		if g.has2FAEnabled(r.ctx, u.UID) {
+		enabled2FA, err2FA := g.has2FAEnabled(r.ctx, u.UID)
+		if err2FA != nil {
+			return nil, true, tgerr.New(500, "INTERNAL")
+		}
+		if enabled2FA {
 			r.session.setPending2FAUID(u.UID)
 			return nil, true, tgerr.New(401, "SESSION_PASSWORD_NEEDED")
 		}
@@ -1569,12 +1607,18 @@ func (g *Gateway) handleBindTempAuthKey(r *reqCtx, req *tg.AuthBindTempAuthKeyRe
 	return &tg.BoolTrue{}, true, nil
 }
 
-func (g *Gateway) has2FAEnabled(ctx context.Context, uid string) bool {
+func (g *Gateway) has2FAEnabled(ctx context.Context, uid string) (bool, error) {
 	if g == nil || g.store == nil || strings.TrimSpace(uid) == "" {
-		return false
+		return false, nil
 	}
 	pw, err := g.store.GetUser2FAPassword(ctx, uid)
-	return err == nil && pw != nil && pw.Enabled && len(pw.Verifier) > 0
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return pw != nil && pw.Enabled && len(pw.Verifier) > 0, nil
 }
 
 func (g *Gateway) isUserOnline(uid string) bool {
@@ -1831,6 +1875,10 @@ func extractMediaFileIDFromURL(rawURL string) string {
 	}
 	p := parsed.Path
 	if strings.HasPrefix(p, "/api/v1/media/") {
+		if !strings.HasPrefix(parsed.EscapedPath(), "/api/v1/media/") ||
+			(parsed.RawPath != "" && !strings.HasPrefix(parsed.RawPath, "/api/v1/media/")) {
+			return ""
+		}
 		rest := strings.TrimPrefix(p, "/api/v1/media/")
 		if rest == "" || strings.HasPrefix(rest, "/") {
 			return ""
@@ -1879,8 +1927,11 @@ func (g *Gateway) RegisterWebQRLoginToken(rawTok []byte, ttl time.Duration) erro
 		return fmt.Errorf("too many active qr login tokens")
 	}
 	g.qrLoginTokens[tokKey] = &qrLoginEntry{
-		Token:     tokCopy,
-		ExpiresAt: now.Add(ttl),
+		Token:               tokCopy,
+		WaiterSession:       nil,
+		WaiterPermAuthKeyID: 0,
+		IsWebOrigin:         true,
+		ExpiresAt:           now.Add(ttl),
 	}
 	return nil
 }
@@ -1898,6 +1949,10 @@ func (g *Gateway) ConsumeWebQRLoginToken(rawTok []byte) (uid string, status stri
 	entry, ok := g.qrLoginTokens[tokKey]
 	if !ok || entry == nil || now.After(entry.ExpiresAt) {
 		delete(g.qrLoginTokens, tokKey)
+		return "", "expired"
+	}
+	// SRV-R31-03: Strictly reject MTProto-origin tokens WITHOUT deleting them!
+	if !entry.IsWebOrigin || entry.WaiterPermAuthKeyID != 0 || entry.WaiterSession != nil {
 		return "", "expired"
 	}
 	if entry.AcceptedUID == "" {

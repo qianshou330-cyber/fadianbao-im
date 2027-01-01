@@ -196,7 +196,7 @@ func (s *Server) requireGroupPinRights(w http.ResponseWriter, r *http.Request, g
 		writeErr(w, http.StatusNotFound, "群组不存在")
 		return false
 	}
-	if g.OwnerUID == claims.UID {
+	if g.IsActiveOwner(claims.UID) {
 		return true
 	}
 	isMgr := s.store.IsGroupAdminOrOwner(r.Context(), groupID, claims.UID)
@@ -535,7 +535,7 @@ func (s *Server) hasGroupAdminRight(ctx context.Context, claims *Claims, groupID
 	if s.store.IsGroupBanned(ctx, groupID, claims.UID) {
 		return false
 	}
-	if g.OwnerUID == claims.UID {
+	if g.IsActiveOwner(claims.UID) {
 		return true
 	}
 	if !s.store.IsGroupAdminOrOwner(ctx, groupID, claims.UID) {
@@ -581,7 +581,7 @@ func (s *Server) sanitizeGroupForViewer(ctx context.Context, claims *Claims, g *
 		cp.BannedUIDs = append([]string(nil), g.BannedUIDs...)
 	}
 	isSysAdmin := claims != nil && models.IsAdminRole(claims.Role)
-	isOwner := claims != nil && g.OwnerUID == claims.UID
+	isOwner := claims != nil && g.IsActiveOwner(claims.UID)
 	if isSysAdmin || isOwner {
 		return &cp
 	}

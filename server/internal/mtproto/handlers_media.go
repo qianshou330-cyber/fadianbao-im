@@ -3537,7 +3537,7 @@ func (g *Gateway) serveUploadGetFileForViewerWithTakeout(ctx context.Context, vi
 		return nil, true, tgerr.New(404, "FILE_ID_INVALID")
 	}
 	if takeoutID != 0 {
-		if tErr := g.checkTakeoutFileAllowed(ctx, viewer, takeoutID, mf.SizeBytes); tErr != nil {
+		if tErr := g.checkTakeoutFileAllowed(ctx, viewer, takeoutID, goFileID, mf.SizeBytes); tErr != nil {
 			return nil, true, tErr
 		}
 	}

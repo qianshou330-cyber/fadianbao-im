@@ -823,7 +823,7 @@ func (s *Server) handleOwnerDeleteGroup(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "群组不存在")
 		return
 	}
-	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+	if !g.IsActiveOwner(claims.UID) && !models.IsAdminRole(claims.Role) {
 		writeErr(w, http.StatusForbidden, "仅群主可解散该群组")
 		return
 	}
@@ -863,7 +863,7 @@ func (s *Server) handleDeleteParticipantHistory(w http.ResponseWriter, r *http.R
 		return
 	}
 	isSysAdmin := models.IsAdminRole(claims.Role)
-	isOwner := g.OwnerUID == claims.UID
+	isOwner := g.IsActiveOwner(claims.UID)
 	if !isOwner && !isSysAdmin {
 		if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) {
 			writeErr(w, http.StatusForbidden, "仅群管理员可清除成员发言")
@@ -875,7 +875,7 @@ func (s *Server) handleDeleteParticipantHistory(w http.ResponseWriter, r *http.R
 		}
 	}
 	if !isOwner && !isSysAdmin && targetUID != claims.UID {
-		if targetUID == g.OwnerUID {
+		if g.IsActiveOwner(targetUID) {
 			writeErr(w, http.StatusForbidden, "普通管理员无权清除群主发言")
 			return
 		}
@@ -1535,7 +1535,7 @@ func (s *Server) handleCreateChatlistInvite(w http.ResponseWriter, r *http.Reque
 		}
 		// P0-SRV-5: Align with MTProto exportChatlistInvite — private groups require owner/site-admin
 		// or group admin with explicit invite_users right.
-		if strings.TrimSpace(grp.PublicUsername) == "" && !isSiteAdmin && grp.OwnerUID != claims.UID {
+		if strings.TrimSpace(grp.PublicUsername) == "" && !isSiteAdmin && !grp.IsActiveOwner(claims.UID) {
 			isMgr := s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID)
 			if !isMgr {
 				writeErr(w, http.StatusForbidden, "仅群主或具有邀请权限的管理员可分享私密群组")

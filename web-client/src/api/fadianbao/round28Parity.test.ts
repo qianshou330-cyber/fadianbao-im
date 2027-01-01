@@ -89,12 +89,12 @@ describe('Round 28 Web A v4.6.20 Deep Audit & Parity Suite (WEB-01..WEB-17)', ()
     resetFlagsToDefaults();
   });
 
-  describe('Version 4.6.22 & 282 Builtin .tgs Asset Integrity', () => {
-    it('reports version 4.6.22 and keeps all 282 builtin .tgs files intact', () => {
-      expect(FDB_CLIENT_VERSION).toBe('4.6.22');
+  describe('Version 4.6.23 & 282 Builtin .tgs Asset Integrity', () => {
+    it('reports version 4.6.23 and keeps all 282 builtin .tgs files intact', () => {
+      expect(FDB_CLIENT_VERSION).toBe('4.6.23');
       const manifest = JSON.parse(readFileSync(VERSION_MANIFEST_PATH, 'utf8'));
-      expect(manifest.version).toBe('4.6.22');
-      expect(String(manifest.changelog)).toContain('v4.6.22');
+      expect(manifest.version).toBe('4.6.23');
+      expect(String(manifest.changelog)).toContain('v4.6.23');
       const tgsFiles = readdirSync(BUILTIN_STICKERS_DIR).filter((f) => f.endsWith('.tgs'));
       expect(tgsFiles).toHaveLength(282);
     });

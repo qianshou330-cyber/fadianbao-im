@@ -2,11 +2,13 @@
 import type {
   ApiCommentsInfo,
   ApiMessage,
+  ApiPrivacyKey,
   ApiTypingStatus,
   ApiUpdate,
   ApiUser,
   ApiUserStatus,
   OnApiUpdate,
+  PrivacyVisibility,
 } from '../types';
 import { MAIN_THREAD_ID } from '../types';
 import type {
@@ -20,7 +22,7 @@ import type {
   GoWSEvent,
 } from './types';
 
-import { IS_SCREEN_LOCKED_CACHE_KEY } from '../../config';
+import { IS_SCREEN_LOCKED_CACHE_KEY, SCHEDULED_WHEN_ONLINE } from '../../config';
 import { getActions, getGlobal } from '../../global';
 import { getCurrentTabId } from '../../util/establishMultitabRole';
 import { clearAllMediaCaches, seedMemoryBlob } from '../../util/mediaLoader';
@@ -427,6 +429,7 @@ class FdbClient {
   public rawMessagesByGoId = new Map<string, GoAuditMessage>();
   public typingTimers = new Map<string, number>();
   public aiStylesByChatId = new Map<string, any>();
+  public privacyCacheInvalidatedAt = 0;
 
   public clearPending2FA() {
     this.pending2FAToken = '';
@@ -4545,6 +4548,11 @@ class FdbClient {
             if (myEnabled !== undefined) cached.no_forwards_my_enabled = myEnabled;
             if (peerEnabled !== undefined) cached.no_forwards_peer_enabled = peerEnabled;
           }
+          const effectiveMy = myEnabled ?? Boolean(cached?.no_forwards_my_enabled);
+          const effectivePeer = peerEnabled ?? Boolean(cached?.no_forwards_peer_enabled);
+          const isProtected = Boolean(
+            effectiveMy || effectivePeer || fdbFeatureFlags.isAllowed('global_protect_content'),
+          );
           this.emit({
             '@type': 'updateUserFullInfo',
             id: tgId,
@@ -4552,6 +4560,11 @@ class FdbClient {
               ...(myEnabled !== undefined ? { noForwardsMyEnabled: myEnabled } : {}),
               ...(peerEnabled !== undefined ? { noForwardsPeerEnabled: peerEnabled } : {}),
             },
+          });
+          this.emit({
+            '@type': 'updateChat',
+            id: tgId,
+            chat: { isProtected },
           });
         }
         break;
@@ -5213,6 +5226,262 @@ class FdbClient {
             ...(newTgId > 0 ? { newIds: [newTgId] } : {}),
           });
         }
+        break;
+      }
+
+      case 'scheduled.created': {
+        const payload = evt.payload || {};
+        const channelId = String(payload.channel_id || evt.channel_id || '').trim();
+        const channelType = Number(payload.channel_type ?? evt.channel_type ?? (channelId.startsWith('g_') ? 2 : 1));
+        if (!channelId) break;
+        const normalizedEvt: GoWSEvent = {
+          ...evt,
+          channel_id: channelId,
+          channel_type: channelType,
+        };
+        const { tgChatId } = this.resolveTgChatIdFromEvent(normalizedEvt);
+        const rawSchedId = String(payload.scheduled_id || payload.id || '').trim();
+        const emitScheduledItem = (sm: any) => {
+          const itemId = String(sm?.id || sm?.scheduled_id || rawSchedId || '').trim();
+          if (!itemId) return;
+          let pay: Record<string, any> = {};
+          if (typeof sm?.payload_json === 'string' && sm.payload_json.trim()) {
+            try { pay = JSON.parse(sm.payload_json); } catch { /* ignore */ }
+          } else if (sm?.payload && typeof sm.payload === 'object') {
+            pay = sm.payload;
+          }
+          const isWhenOnline = Boolean(sm?.send_when_online || pay.schedule_when_online || pay.send_when_online);
+          const sendAtRaw = sm?.send_at;
+          const sendAtSec = typeof sendAtRaw === 'number' && Number.isFinite(sendAtRaw)
+            ? Math.floor(sendAtRaw)
+            : isoToUnixSec(typeof sendAtRaw === 'string' ? sendAtRaw : undefined, Math.floor(Date.now() / 1000));
+          const sendAtIso = typeof sendAtRaw === 'string' && sendAtRaw
+            ? sendAtRaw
+            : new Date(sendAtSec * 1000).toISOString();
+          const schedGoId = itemId.startsWith('sched_') ? itemId : `sched_${itemId}`;
+          const num = goMsgIdToTgNum(tgChatId, schedGoId, sm?.created_at || sendAtIso);
+          const syntheticAudit: GoAuditMessage = {
+            message_id: schedGoId,
+            channel_id: channelId,
+            channel_type: channelType,
+            from_uid: this.currentUser?.uid || evt.from_uid || '',
+            msg_type: Number(pay.type || 1),
+            payload_json: typeof sm?.payload_json === 'string' ? sm.payload_json : JSON.stringify(pay),
+            created_at: sm?.created_at || sendAtIso,
+          };
+          const mapped = mapGoAuditMessageToApiMessage(
+            syntheticAudit,
+            tgChatId,
+            this.currentUser?.uid,
+            channelType === 2 ? channelId : undefined,
+          );
+          let previewPoll: any;
+          if (Number(pay.type) === 5 && pay.poll && typeof pay.poll === 'object') {
+            const previewPollId = String(pay.poll.poll_id || schedGoId);
+            previewPoll = mapGoPollToApiPoll({
+              poll_id: previewPollId,
+              channel_id: channelId,
+              channel_type: channelType,
+              creator_uid: this.currentUser?.uid || '',
+              ...pay.poll,
+              created_at: sm?.created_at || sendAtIso,
+            }, this.currentUser?.uid);
+            this.emit({ '@type': 'updateMessagePoll', pollId: previewPollId, pollUpdate: previewPoll });
+          }
+          const repeatSec = Number(sm?.repeat_period_sec ?? pay.repeat_period_sec ?? 0);
+          const isSilentSched = Boolean(sm?.silent || pay.silent || pay.is_silent);
+          const apiMsg: ApiMessage = {
+            ...mapped,
+            id: num,
+            chatId: tgChatId,
+            date: isWhenOnline ? SCHEDULED_WHEN_ONLINE : sendAtSec,
+            isScheduled: true,
+            isOutgoing: true,
+            ...(Number.isFinite(repeatSec) && repeatSec >= 86400 ? { scheduleRepeatPeriod: Math.round(repeatSec) } : {}),
+            ...(isSilentSched ? { isSilent: true } : {}),
+            senderId: this.currentUser ? goUserIdToTgId(this.currentUser.uid) : mapped.senderId,
+          };
+          this.emit({
+            '@type': 'newScheduledMessage',
+            chatId: tgChatId,
+            id: apiMsg.id,
+            message: apiMsg,
+            ...(previewPoll ? { poll: { mediaType: 'poll' as const, ...previewPoll } } : {}),
+          });
+        };
+
+        if (payload.payload_json || payload.payload) {
+          emitScheduledItem(payload);
+        } else if (rawSchedId) {
+          void this.apiFetch<{ scheduled?: any[] }>(
+            `/api/v1/scheduled?channel_id=${encodeURIComponent(channelId)}&channel_type=${channelType}`,
+          ).then((res) => {
+            const list = Array.isArray(res?.scheduled) ? res.scheduled : [];
+            const matched = list.find((sm) => String(sm?.id || '') === rawSchedId);
+            if (matched) {
+              emitScheduledItem(matched);
+            } else if (payload.send_at) {
+              emitScheduledItem(payload);
+            }
+          }).catch(() => undefined);
+        }
+        break;
+      }
+
+      case 'peer.translations_updated': {
+        const payload = evt.payload || {};
+        const channelId = String(payload.channel_id || evt.channel_id || '').trim();
+        const channelType = Number(payload.channel_type ?? evt.channel_type ?? (channelId.startsWith('g_') ? 2 : 1));
+        if (!channelId) break;
+        const normalizedEvt: GoWSEvent = {
+          ...evt,
+          channel_id: channelId,
+          channel_type: channelType,
+        };
+        const { tgChatId } = this.resolveTgChatIdFromEvent(normalizedEvt);
+        const isTranslationDisabled = Boolean(payload.disabled) ? (true as const) : undefined;
+        const hasAutoTranslation = Boolean(payload.auto_translate) ? (true as const) : undefined;
+        this.emit({
+          '@type': 'updateChatFullInfo',
+          id: tgChatId,
+          fullInfo: { isTranslationDisabled },
+        });
+        if (channelType === 1) {
+          this.emit({
+            '@type': 'updateUserFullInfo',
+            id: tgChatId,
+            fullInfo: { isTranslationDisabled },
+          });
+        }
+        if (payload.auto_translate !== undefined) {
+          this.emit({
+            '@type': 'updateChat',
+            id: tgChatId,
+            chat: { hasAutoTranslation },
+          });
+        }
+        break;
+      }
+
+      case 'folders.updated': {
+        if (!fdbFeatureFlags.isAllowed('allow_chat_folders')) break;
+        try {
+          const actions = getActions();
+          if (typeof actions?.loadChatFolders === 'function') {
+            actions.loadChatFolders();
+          }
+        } catch {
+          // Ignore when global action store is unavailable (e.g. headless unit test)
+        }
+        break;
+      }
+
+      case 'saved_dialog.pinned': {
+        const payload = evt.payload || {};
+        const rawKey = String(payload.peer_key || payload.peerKey || '').trim();
+        if (!rawKey) break;
+        let tgId = '';
+        if (rawKey.startsWith('g:') || rawKey.startsWith('c:')) {
+          tgId = goGroupIdToTgId(rawKey.slice(2));
+        } else if (rawKey.startsWith('u:')) {
+          tgId = goUserIdToTgId(rawKey.slice(2));
+        } else if (rawKey.startsWith('g_')) {
+          tgId = goGroupIdToTgId(rawKey);
+        } else {
+          tgId = goUserIdToTgId(rawKey);
+        }
+        if (tgId) {
+          this.emit({
+            '@type': 'updateSavedDialogPinned',
+            id: tgId,
+            isPinned: Boolean(payload.pinned ?? payload.is_pinned),
+          });
+        }
+        break;
+      }
+
+      case 'profile.updated': {
+        const payload = evt.payload || {};
+        const uid = String(payload.uid || evt.from_uid || this.currentUser?.uid || '').trim();
+        if (!uid) break;
+        const isSelf = Boolean(this.currentUser?.uid && this.currentUser.uid === uid);
+        const existing = (isSelf ? this.currentUser : this.usersByUid.get(uid)) as GoUser | undefined;
+        const merged: GoUser = {
+          ...(existing || {
+            uid,
+            username: String(payload.username || uid),
+            nickname: String(payload.nickname || payload.username || uid),
+            role: 'member',
+          }),
+          uid,
+          ...(payload.nickname !== undefined ? { nickname: String(payload.nickname) } : {}),
+          ...(payload.username !== undefined ? { username: String(payload.username) } : {}),
+          ...(payload.bio !== undefined ? { bio: String(payload.bio) } : {}),
+          ...(payload.birthday !== undefined ? { birthday: String(payload.birthday) } : {}),
+          ...(payload.avatar_url !== undefined ? { avatar_url: String(payload.avatar_url) } : {}),
+        };
+        this.usersByUid.set(uid, merged);
+        if (isSelf) {
+          this.currentUser = merged;
+        }
+        const mapped = mapGoUserToApiUser(merged, this.currentUser?.uid);
+        this.emit({
+          '@type': 'updateUser',
+          id: mapped.user.id,
+          user: mapped.user,
+          fullInfo: mapped.fullInfo,
+        });
+        this.emit({
+          '@type': 'updateUserFullInfo',
+          id: mapped.user.id,
+          fullInfo: mapped.fullInfo,
+        });
+        if (isSelf) {
+          this.emit({
+            '@type': 'updateCurrentUser',
+            currentUser: mapped.user,
+            currentUserFullInfo: mapped.fullInfo,
+          });
+        }
+        break;
+      }
+
+      case 'privacy.updated': {
+        this.privacyCacheInvalidatedAt = Date.now();
+        const payload = evt.payload || {};
+        const rawKey = String(payload.key || '').trim();
+        const apiKey = (rawKey === 'addedByPhone' ? 'addByPhone' : rawKey) as ApiPrivacyKey;
+        const VALID_PRIVACY_KEYS = new Set<string>([
+          'phoneNumber', 'addByPhone', 'lastSeen', 'profilePhoto', 'voiceMessages',
+          'forwards', 'chatInvite', 'phoneCall', 'phoneP2P', 'bio', 'birthday',
+          'gifts', 'noPaidMessages', 'savedMusic',
+        ]);
+        if (!apiKey || !VALID_PRIVACY_KEYS.has(apiKey)) break;
+        const rule = payload.rule || {};
+        const visibility: PrivacyVisibility = rule.visibility === 'nobody'
+          ? 'nobody'
+          : rule.visibility === 'contacts'
+            ? 'contacts'
+            : 'everybody';
+        this.emit({
+          '@type': 'updatePrivacy',
+          key: apiKey,
+          rules: {
+            visibility,
+            allowUserIds: Array.isArray(rule.allow_user_ids)
+              ? rule.allow_user_ids.map((u: string) => goUserIdToTgId(u))
+              : [],
+            allowChatIds: Array.isArray(rule.allow_chat_ids)
+              ? rule.allow_chat_ids.map((g: string) => goGroupIdToTgId(g))
+              : [],
+            blockUserIds: Array.isArray(rule.block_user_ids)
+              ? rule.block_user_ids.map((u: string) => goUserIdToTgId(u))
+              : [],
+            blockChatIds: Array.isArray(rule.block_chat_ids)
+              ? rule.block_chat_ids.map((g: string) => goGroupIdToTgId(g))
+              : [],
+          },
+        });
         break;
       }
 

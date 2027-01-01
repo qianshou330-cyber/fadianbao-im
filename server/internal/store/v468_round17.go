@@ -117,7 +117,7 @@ func (m *MemoryStore) IsMediaFileProtectedForUser(_ context.Context, uid, fileID
 				_, isMember = mems[uid]
 			}
 			if isMember {
-				if grp != nil && grp.PreHistoryHidden && grp.OwnerUID != uid && msg.FromUID != uid {
+				if grp != nil && grp.PreHistoryHidden && !grp.IsActiveOwner(uid) && msg.FromUID != uid {
 					if roles := m.groupMemberRoles[msg.ChannelID]; roles == nil || (roles[uid] != "admin" && roles[uid] != "owner") {
 						if jm := m.groupMemberJoinedAt[msg.ChannelID]; jm != nil {
 							if joinedAt, ok := jm[uid]; ok && !joinedAt.IsZero() && msg.CreatedAt.Before(joinedAt) {
@@ -193,6 +193,100 @@ func (m *MemoryStore) IsMediaFileProtectedForUser(_ context.Context, uid, fileID
 					hasUnprotectedRef = true
 				}
 			}
+		}
+	}
+	// SRV-R31-08 DLP parity: check group welcome messages & poll option media references.
+	for gid, seqMap := range m.groupWelcomeMessages {
+		if len(seqMap) == 0 {
+			continue
+		}
+		if banned := m.groupBannedUIDs[gid]; banned != nil {
+			if _, isBanned := banned[uid]; isBanned {
+				continue
+			}
+		}
+		grp := m.groups[gid]
+		isMember := false
+		if mems := m.groupMemberSet[gid]; mems != nil {
+			_, isMember = mems[uid]
+		}
+		if !isMember && (grp == nil || strings.TrimSpace(grp.PublicUsername) == "") {
+			continue
+		}
+		matched := false
+		for _, wm := range seqMap {
+			if welcomePayloadReferencesFileID(wm.PayloadJSON, fileID) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			if grp != nil && grp.ProtectContent {
+				hasProtectedRef = true
+			} else {
+				hasUnprotectedRef = true
+			}
+		}
+	}
+	for _, p := range m.polls {
+		if p == nil || !pollReferencesMediaFile(p, fileID) {
+			continue
+		}
+		if p.ChannelType == models.ChannelTypeGroup {
+			if banned := m.groupBannedUIDs[p.ChannelID]; banned != nil {
+				if _, isBanned := banned[uid]; isBanned {
+					continue
+				}
+			}
+			grp := m.groups[p.ChannelID]
+			isMember := false
+			if mems := m.groupMemberSet[p.ChannelID]; mems != nil {
+				_, isMember = mems[uid]
+			}
+			if isMember {
+				if grp != nil && grp.PreHistoryHidden && !grp.IsActiveOwner(uid) && p.CreatorUID != uid {
+					if roles := m.groupMemberRoles[p.ChannelID]; roles == nil || (roles[uid] != "admin" && roles[uid] != "owner") {
+						if jm := m.groupMemberJoinedAt[p.ChannelID]; jm != nil {
+							if joinedAt, ok := jm[uid]; ok && !joinedAt.IsZero() && p.CreatedAt.Before(joinedAt) {
+								continue
+							}
+						}
+					}
+				}
+				if grp != nil && grp.ProtectContent {
+					hasProtectedRef = true
+				} else {
+					hasUnprotectedRef = true
+				}
+				continue
+			}
+			if grp != nil && strings.TrimSpace(grp.PublicUsername) != "" && !grp.PreHistoryHidden {
+				if grp.ProtectContent {
+					hasProtectedRef = true
+				} else {
+					hasUnprotectedRef = true
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(p.ChannelID, "p:") {
+			parts := strings.Split(p.ChannelID, ":")
+			if len(parts) != 3 || (parts[1] != uid && parts[2] != uid) {
+				continue
+			}
+			other := parts[1]
+			if other == uid {
+				other = parts[2]
+			}
+			k1 := fmt.Sprintf("%s:%d:%s", uid, models.ChannelTypePerson, other)
+			k2 := fmt.Sprintf("%s:%d:%s", other, models.ChannelTypePerson, uid)
+			if m.channelPrefs[k1].ProtectContent || m.channelPrefs[k2].ProtectContent {
+				hasProtectedRef = true
+			} else {
+				hasUnprotectedRef = true
+			}
+		} else if p.CreatorUID == uid || p.ChannelID == uid {
+			hasUnprotectedRef = true
 		}
 	}
 
@@ -273,6 +367,45 @@ func (m *MemoryStore) IsMediaFileProtectedAny(_ context.Context, fileID string) 
 			extractMediaFileIDFromStoreURL(st.MediaURL) == fileID ||
 			extractMediaFileIDFromStoreURL(st.ThumbURL) == fileID {
 			return true, nil
+		}
+	}
+
+	// Protected group welcome messages referencing fileID.
+	for gid, seqMap := range m.groupWelcomeMessages {
+		if len(seqMap) == 0 {
+			continue
+		}
+		grp := m.groups[gid]
+		if grp == nil || !grp.ProtectContent {
+			continue
+		}
+		for _, wm := range seqMap {
+			if welcomePayloadReferencesFileID(wm.PayloadJSON, fileID) {
+				return true, nil
+			}
+		}
+	}
+
+	// Protected group or protected 1v1 DM poll options referencing fileID.
+	for _, p := range m.polls {
+		if p == nil || !pollReferencesMediaFile(p, fileID) {
+			continue
+		}
+		if p.ChannelType == models.ChannelTypeGroup {
+			if grp := m.groups[p.ChannelID]; grp != nil && grp.ProtectContent {
+				return true, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(p.ChannelID, "p:") {
+			parts := strings.Split(p.ChannelID, ":")
+			if len(parts) == 3 && parts[1] != "" && parts[2] != "" {
+				k1 := fmt.Sprintf("%s:%d:%s", parts[1], models.ChannelTypePerson, parts[2])
+				k2 := fmt.Sprintf("%s:%d:%s", parts[2], models.ChannelTypePerson, parts[1])
+				if m.channelPrefs[k1].ProtectContent || m.channelPrefs[k2].ProtectContent {
+					return true, nil
+				}
+			}
 		}
 	}
 	return false, nil
@@ -455,7 +588,7 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 					WHERE gm.group_id = m.channel_id AND gm.user_uid = $4
 					  AND (
 						NOT COALESCE(g.pre_history_hidden, FALSE)
-						OR g.owner_uid = $4
+						OR (g.owner_uid = $4 AND COALESCE(g.pending_creator_uid, '') = '')
 						OR gm.role IN ('owner', 'admin')
 						OR m.from_uid = $4
 						OR m.created_at >= gm.joined_at
@@ -637,6 +770,188 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 			}
 		}
 	}
+	if !hasUnprotectedRef {
+		wmRows, wmErr := s.pool.Query(ctx, `
+			SELECT wm.payload_json, COALESCE(g.protect_content, FALSE)
+			FROM group_welcome_messages wm
+			JOIN groups g ON g.group_id = wm.group_id
+			WHERE wm.payload_json LIKE $1 ESCAPE '\'
+			  AND NOT EXISTS (
+				SELECT 1 FROM jsonb_array_elements_text(COALESCE(NULLIF(g.banned_uids_json, ''), '[]')::jsonb) AS b(uid)
+				WHERE b.uid = $2
+			  )
+			  AND (
+				EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = wm.group_id AND gm.user_uid = $2)
+				OR COALESCE(g.public_username, '') <> ''
+			  )
+			LIMIT 50
+		`, like, uid)
+		if wmErr != nil {
+			return false, wmErr
+		}
+		for wmRows.Next() {
+			var payloadJSON string
+			var grpProt bool
+			if scanErr := wmRows.Scan(&payloadJSON, &grpProt); scanErr != nil {
+				wmRows.Close()
+				return false, scanErr
+			}
+			if !welcomePayloadReferencesFileID(payloadJSON, fileID) {
+				continue
+			}
+			if grpProt {
+				hasProtectedRef = true
+			} else {
+				hasUnprotectedRef = true
+			}
+		}
+		if rErr := wmRows.Err(); rErr != nil {
+			wmRows.Close()
+			return false, rErr
+		}
+		wmRows.Close()
+	}
+	if !hasUnprotectedRef {
+		pollRows, pErr := s.pool.Query(ctx, `
+			SELECT p.channel_id, p.channel_type, p.creator_uid, p.option_meta_json, COALESCE(g.protect_content, FALSE)
+			FROM polls p
+			LEFT JOIN groups g ON p.channel_type = 2 AND g.group_id = p.channel_id
+			WHERE p.option_meta_json LIKE $1 ESCAPE '\'
+			  AND (
+				(p.channel_type = 1 AND (p.channel_id LIKE $2 ESCAPE '\' OR p.channel_id LIKE $3 ESCAPE '\' OR p.creator_uid = $4 OR p.channel_id = $4))
+				OR (p.channel_type = 2 AND g.group_id IS NOT NULL AND (
+					EXISTS (
+						SELECT 1 FROM group_members gm
+						WHERE gm.group_id = p.channel_id AND gm.user_uid = $4
+						  AND NOT EXISTS (
+							SELECT 1 FROM jsonb_array_elements_text(COALESCE(NULLIF(g.banned_uids_json, ''), '[]')::jsonb) AS b(uid)
+							WHERE b.uid = $4
+						  )
+						  AND (
+							NOT COALESCE(g.pre_history_hidden, FALSE)
+							OR (g.owner_uid = $4 AND COALESCE(g.pending_creator_uid, '') = '')
+							OR gm.role IN ('owner', 'admin')
+							OR p.creator_uid = $4
+							OR p.created_at >= gm.joined_at
+						  )
+					)
+					OR (
+						COALESCE(g.public_username, '') <> ''
+						AND NOT COALESCE(g.pre_history_hidden, FALSE)
+						AND NOT EXISTS (
+							SELECT 1 FROM jsonb_array_elements_text(COALESCE(NULLIF(g.banned_uids_json, ''), '[]')::jsonb) AS b(uid)
+							WHERE b.uid = $4
+						)
+					)
+				))
+			  )
+			LIMIT 50
+		`, like, dmPrefix, dmSuffix, uid)
+		if pErr != nil {
+			return false, pErr
+		}
+		type pollRefRow struct {
+			chID       string
+			chType     uint8
+			creatorUID string
+			grpProtect bool
+		}
+		pollRefs := make([]pollRefRow, 0)
+		pollDMPeers := make(map[string]struct{})
+		for pollRows.Next() {
+			var chID, creatorUID, optMetaJSON string
+			var chType uint8
+			var grpProt bool
+			if scanErr := pollRows.Scan(&chID, &chType, &creatorUID, &optMetaJSON, &grpProt); scanErr != nil {
+				pollRows.Close()
+				return false, scanErr
+			}
+			if !pollOptionMetaReferencesFileID(optMetaJSON, fileID) {
+				continue
+			}
+			pollRefs = append(pollRefs, pollRefRow{chID: chID, chType: chType, creatorUID: creatorUID, grpProtect: grpProt})
+			if chType == models.ChannelTypePerson && strings.HasPrefix(chID, "p:") {
+				parts := strings.Split(chID, ":")
+				if len(parts) == 3 && (parts[1] == uid || parts[2] == uid) {
+					other := parts[1]
+					if other == uid {
+						other = parts[2]
+					}
+					if other != "" && !dmProtected[other] {
+						pollDMPeers[other] = struct{}{}
+					}
+				}
+			}
+		}
+		if rErr := pollRows.Err(); rErr != nil {
+			pollRows.Close()
+			return false, rErr
+		}
+		pollRows.Close()
+		if len(pollDMPeers) > 0 {
+			peers := make([]string, 0, len(pollDMPeers))
+			for p := range pollDMPeers {
+				peers = append(peers, p)
+			}
+			ppRows, ppErr := s.pool.Query(ctx, `
+				SELECT user_uid, channel_id, COALESCE(protect_content, FALSE)
+				FROM user_channel_prefs
+				WHERE channel_type = $1
+				  AND ((user_uid = $2 AND channel_id = ANY($3)) OR (channel_id = $2 AND user_uid = ANY($3)))
+			`, models.ChannelTypePerson, uid, peers)
+			if ppErr != nil {
+				return false, ppErr
+			}
+			for ppRows.Next() {
+				var uUID, cID string
+				var prot bool
+				if scanErr := ppRows.Scan(&uUID, &cID, &prot); scanErr != nil {
+					ppRows.Close()
+					return false, scanErr
+				}
+				if prot {
+					other := cID
+					if other == uid {
+						other = uUID
+					}
+					dmProtected[other] = true
+				}
+			}
+			if rErr := ppRows.Err(); rErr != nil {
+				ppRows.Close()
+				return false, rErr
+			}
+			ppRows.Close()
+		}
+		for _, pr := range pollRefs {
+			if pr.chType == models.ChannelTypeGroup {
+				if pr.grpProtect {
+					hasProtectedRef = true
+				} else {
+					hasUnprotectedRef = true
+				}
+				continue
+			}
+			if strings.HasPrefix(pr.chID, "p:") {
+				parts := strings.Split(pr.chID, ":")
+				if len(parts) == 3 && (parts[1] == uid || parts[2] == uid) {
+					other := parts[1]
+					if other == uid {
+						other = parts[2]
+					}
+					if dmProtected[other] {
+						hasProtectedRef = true
+					} else {
+						hasUnprotectedRef = true
+					}
+					continue
+				}
+			}
+			if pr.creatorUID == uid || pr.chID == uid {
+				hasUnprotectedRef = true
+			}
+		}
+	}
 	if !hasProtectedRef || hasUnprotectedRef {
 		return false, nil
 	}
@@ -805,6 +1120,97 @@ func (s *PostgresStore) IsMediaFileProtectedAny(ctx context.Context, fileID stri
 		return false, rErr
 	}
 	sRows.Close()
+
+	// Inspect protected group welcome messages referencing fileID.
+	wmRows, wmErr := s.pool.Query(ctx, `
+		SELECT wm.payload_json
+		FROM group_welcome_messages wm
+		JOIN groups g ON g.group_id = wm.group_id
+		WHERE COALESCE(g.protect_content, FALSE) = TRUE
+		  AND wm.payload_json LIKE $1 ESCAPE '\'
+		LIMIT 50
+	`, like)
+	if wmErr != nil {
+		return false, wmErr
+	}
+	for wmRows.Next() {
+		var payloadJSON string
+		if scanErr := wmRows.Scan(&payloadJSON); scanErr != nil {
+			wmRows.Close()
+			return false, scanErr
+		}
+		if welcomePayloadReferencesFileID(payloadJSON, fileID) {
+			wmRows.Close()
+			return true, nil
+		}
+	}
+	if rErr := wmRows.Err(); rErr != nil {
+		wmRows.Close()
+		return false, rErr
+	}
+	wmRows.Close()
+
+	// Inspect protected group or 1v1 DM poll options (polls.option_meta_json) referencing fileID.
+	pollRows, pErr := s.pool.Query(ctx, `
+		SELECT p.channel_id, p.channel_type, p.option_meta_json, COALESCE(g.protect_content, FALSE)
+		FROM polls p
+		LEFT JOIN groups g ON p.channel_type = 2 AND g.group_id = p.channel_id
+		WHERE p.option_meta_json LIKE $1 ESCAPE '\'
+		LIMIT 50
+	`, like)
+	if pErr != nil {
+		return false, pErr
+	}
+	pollDMPairs := make([]dmPair, 0)
+	for pollRows.Next() {
+		var chID, optMetaJSON string
+		var chType uint8
+		var grpProtect bool
+		if scanErr := pollRows.Scan(&chID, &chType, &optMetaJSON, &grpProtect); scanErr != nil {
+			pollRows.Close()
+			return false, scanErr
+		}
+		if !pollOptionMetaReferencesFileID(optMetaJSON, fileID) {
+			continue
+		}
+		if chType == models.ChannelTypeGroup {
+			if grpProtect {
+				pollRows.Close()
+				return true, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(chID, "p:") {
+			parts := strings.Split(chID, ":")
+			if len(parts) == 3 && parts[1] != "" && parts[2] != "" {
+				pollDMPairs = append(pollDMPairs, dmPair{u1: parts[1], u2: parts[2]})
+			}
+		}
+	}
+	if rErr := pollRows.Err(); rErr != nil {
+		pollRows.Close()
+		return false, rErr
+	}
+	pollRows.Close()
+
+	for _, pair := range pollDMPairs {
+		var prot bool
+		dmErr := s.pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM user_channel_prefs
+				WHERE channel_type = $1
+				  AND COALESCE(protect_content, FALSE) = TRUE
+				  AND ((user_uid = $2 AND channel_id = $3) OR (user_uid = $3 AND channel_id = $2))
+			)
+		`, models.ChannelTypePerson, pair.u1, pair.u2).Scan(&prot)
+		if dmErr != nil {
+			return false, dmErr
+		}
+		if prot {
+			return true, nil
+		}
+	}
 	return false, nil
 }
 

@@ -221,7 +221,7 @@ export interface FeatureFlags {
   allow_custom_proxy: boolean;
   allow_cloud_drafts: boolean;
   allow_channel_comments: boolean;
-  // v4.6.22 (Round 30; 70 boolean + 2 policies = 72 keys)
+  // v4.6.23 (Round 31; 70 boolean + 2 policies = 72 keys)
   allow_welcome_messages: boolean;
   allow_member_tags: boolean;
   allow_poll_extensions: boolean;
@@ -1024,6 +1024,81 @@ function formatHttpError(status: number, data: Record<string, unknown>, fallback
   return `${fallbackPrefix}（HTTP ${status}）`;
 }
 
+export class AdminTwoFactorRequiredError extends Error {
+  readonly code = 'SESSION_PASSWORD_NEEDED';
+
+  constructor(
+    public readonly apiBase: string,
+    public readonly pendingToken: string,
+    public readonly hint: string,
+  ) {
+    super('该管理员账号已启用二步验证，请输入云密码');
+    this.name = 'AdminTwoFactorRequiredError';
+    Object.setPrototypeOf(this, AdminTwoFactorRequiredError.prototype);
+  }
+}
+
+export class AdminApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly code: string,
+  ) {
+    super(message);
+    this.name = 'AdminApiError';
+    Object.setPrototypeOf(this, AdminApiError.prototype);
+  }
+}
+
+function formatTwoFactorError(status: number, data: Record<string, unknown>): { message: string; code: string } {
+  const rawCode =
+    (typeof data.code === 'string' && data.code.trim()) ||
+    (typeof data.error === 'string' && data.error.trim()) ||
+    '';
+  const upperCode = rawCode.toUpperCase();
+  const serverMsg = typeof data.message === 'string' ? data.message.trim() : '';
+
+  if (upperCode === 'PASSWORD_HASH_INVALID') {
+    return {
+      code: 'PASSWORD_HASH_INVALID',
+      message: serverMsg || '二步验证密码不正确，请重新输入',
+    };
+  }
+  if (upperCode === 'AUTH_TOKEN_EXPIRED' || (status === 401 && !upperCode)) {
+    return {
+      code: 'AUTH_TOKEN_EXPIRED',
+      message: serverMsg || '二步验证会话已过期或已失效，请重新输入账号密码登录',
+    };
+  }
+  if (status === 429 || upperCode === 'FLOOD_WAIT_300' || upperCode.startsWith('FLOOD_WAIT')) {
+    const match = upperCode.match(/^FLOOD_WAIT_(\d+)$/);
+    let fallbackMsg = '二步验证尝试过于频繁，请 5 分钟后再试';
+    if (match) {
+      const sec = Number(match[1]);
+      if (Number.isFinite(sec) && sec > 0) {
+        fallbackMsg =
+          sec >= 60
+            ? `二步验证尝试过于频繁，请 ${Math.ceil(sec / 60)} 分钟后再试`
+            : `二步验证尝试过于频繁，请 ${sec} 秒后再试`;
+      }
+    }
+    return {
+      code: upperCode || 'FLOOD_WAIT_300',
+      message: serverMsg || fallbackMsg,
+    };
+  }
+  if (status === 500) {
+    return {
+      code: upperCode || 'INTERNAL',
+      message: serverMsg || '服务端校验二步验证状态失败，请稍后重试',
+    };
+  }
+  return {
+    code: upperCode || `HTTP_${status}`,
+    message: serverMsg || formatHttpError(status, data, '二步验证失败'),
+  };
+}
+
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (!text) return false;
   try {
@@ -1189,6 +1264,23 @@ export class AdminApiClient {
     }
   }
 
+  private static finalizeLoginSession(cleanBase: string, data: Record<string, unknown>): StoredAdminSession {
+    const user = data.user as AdminUser | undefined;
+    const token = typeof data.token === 'string' ? data.token : '';
+    if (!user || !token) {
+      throw new Error('登录响应格式异常，请确认服务端地址是否正确');
+    }
+    if (user.role !== 'super_admin' && user.role !== 'admin') {
+      throw new AdminApiError('该账号为普通成员，无权登录独立管理员后台', 403, 'ADMIN_ROLE_REQUIRED');
+    }
+    try {
+      localStorage.setItem('fdb_admin_last_api', cleanBase);
+    } catch {
+      // Ignore storage quota / private mode errors
+    }
+    return { apiBase: cleanBase, token, user };
+  }
+
   static async login(apiBase: string, username: string, password: string): Promise<StoredAdminSession> {
     const cleanBase = apiBase.replace(/\/+$/, '');
     const controller = new AbortController();
@@ -1216,17 +1308,66 @@ export class AdminApiClient {
     }
     const text = await res.text();
     const data = safeParseJsonObject(text);
+    if (
+      res.status === 401 &&
+      (data.code === 'SESSION_PASSWORD_NEEDED' ||
+        data.error === 'SESSION_PASSWORD_NEEDED' ||
+        data.two_fa_required === true)
+    ) {
+      throw new AdminTwoFactorRequiredError(
+        cleanBase,
+        String(data.pending_token || ''),
+        String(data.hint || ''),
+      );
+    }
     if (!res.ok) throw new Error(formatHttpError(res.status, data, '登录失败'));
-    const user = data.user as AdminUser | undefined;
-    const token = typeof data.token === 'string' ? data.token : '';
-    if (!user || !token) {
-      throw new Error('登录响应格式异常，请确认服务端地址是否正确');
+    return AdminApiClient.finalizeLoginSession(cleanBase, data);
+  }
+
+  static async verify2FA(
+    apiBase: string,
+    pendingToken: string,
+    password: string,
+  ): Promise<StoredAdminSession> {
+    const cleanBase = apiBase.replace(/\/+$/, '');
+    if (!pendingToken.trim()) {
+      throw new AdminApiError(
+        '二步验证会话已过期或已失效，请重新输入账号密码登录',
+        401,
+        'AUTH_TOKEN_EXPIRED',
+      );
     }
-    if (user.role !== 'super_admin' && user.role !== 'admin') {
-      throw new Error('该账号为普通成员，无权登录独立管理员后台');
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await fetch(`${cleanBase}/api/v1/auth/2fa/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          pending_token: pendingToken,
+          password,
+        }),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('二步验证请求超时（15s），请确认节点地址可达');
+      }
+      throw err instanceof Error ? err : new Error('无法连接到管理服务端');
+    } finally {
+      window.clearTimeout(timer);
     }
-    localStorage.setItem('fdb_admin_last_api', cleanBase);
-    return { apiBase: cleanBase, token, user };
+    const text = await res.text();
+    const data = safeParseJsonObject(text);
+    if (!res.ok) {
+      const mapped = formatTwoFactorError(res.status, data);
+      throw new AdminApiError(mapped.message, res.status, mapped.code);
+    }
+    if (data._non_json) {
+      throw new Error('服务端返回了非 JSON 响应，请检查反向代理或节点状态');
+    }
+    return AdminApiClient.finalizeLoginSession(cleanBase, data);
   }
 
   getDashboard() {

@@ -43,12 +43,18 @@ function formatFriendlyError(err: any): string {
   if (err?.code === 'PASSWORD_HASH_INVALID') {
     return '二步验证密码错误，请重新输入';
   }
+  if (err?.code === 'AUTH_TOKEN_EXPIRED') {
+    return '二步验证已超时，请重新登录';
+  }
   const raw = String(err?.message || '').trim();
   if (raw.includes('ACCOUNT_FROZEN')) {
     return '账号已冻结，请联系客服解冻';
   }
   if (raw.includes('PASSWORD_HASH_INVALID')) {
     return '二步验证密码错误，请重新输入';
+  }
+  if (raw.includes('AUTH_TOKEN_EXPIRED')) {
+    return '二步验证已超时，请重新登录';
   }
   if (isLikelyNetworkError(err)) {
     return '网络连接异常，请检查网络状态后重试';
@@ -439,41 +445,6 @@ const Auth = ({ authState, authHint }: StateProps) => {
     }
   };
 
-  const handleTwoFaSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (isSubmitting) return;
-    if (!twoFaPassword) {
-      setErrorMsg('请输入二步验证密码');
-      return;
-    }
-    setErrorMsg('');
-    setIsNetError(false);
-    setIsSubmitting(true);
-    try {
-      await fdbClient.verifyTwoFactorLogin(twoFaPassword, undefined, getServerBaseUrl());
-      setTwoFaRequired(false);
-      setTwoFaPassword('');
-    } catch (err: any) {
-      setIsNetError(isLikelyNetworkError(err));
-      setErrorMsg(formatFriendlyError(err));
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const handleCancelTwoFa = () => {
-    fdbClient.clearPending2FA();
-    setTwoFaRequired(false);
-    setTwoFaHint('');
-    setTwoFaPassword('');
-    setErrorMsg('');
-    setIsNetError(false);
-    fdbClient.emit({
-      '@type': 'updateAuthorizationState',
-      authorizationState: 'authorizationStateWaitPhoneNumber',
-    });
-  };
-
   const loadQrLoginToken = async () => {
     setQrStatus('loading');
     setQrError('');
@@ -498,6 +469,59 @@ const Auth = ({ authState, authHint }: StateProps) => {
       }
       setQrStatus('error');
       setQrError(formatFriendlyError(err) || '获取登录二维码失败，请重试');
+    }
+  };
+
+  const handleTwoFaSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting) return;
+    if (!twoFaPassword) {
+      setErrorMsg('请输入二步验证密码');
+      return;
+    }
+    setErrorMsg('');
+    setIsNetError(false);
+    setIsSubmitting(true);
+    try {
+      await fdbClient.verifyTwoFactorLogin(twoFaPassword, undefined, getServerBaseUrl());
+      setTwoFaRequired(false);
+      setTwoFaPassword('');
+    } catch (err: any) {
+      const errCode = String(err?.code || '').toUpperCase();
+      const rawMsg = String(err?.message || '');
+      if (errCode === 'AUTH_TOKEN_EXPIRED' || rawMsg.includes('AUTH_TOKEN_EXPIRED')) {
+        fdbClient.clearPending2FA();
+        setTwoFaRequired(false);
+        setTwoFaHint('');
+        setTwoFaPassword('');
+        fdbClient.emit({
+          '@type': 'updateAuthorizationState',
+          authorizationState: 'authorizationStateWaitPhoneNumber',
+        });
+        if (authMode === 'qr') {
+          void loadQrLoginToken();
+        }
+      }
+      setIsNetError(isLikelyNetworkError(err));
+      setErrorMsg(formatFriendlyError(err));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleCancelTwoFa = () => {
+    fdbClient.clearPending2FA();
+    setTwoFaRequired(false);
+    setTwoFaHint('');
+    setTwoFaPassword('');
+    setErrorMsg('');
+    setIsNetError(false);
+    fdbClient.emit({
+      '@type': 'updateAuthorizationState',
+      authorizationState: 'authorizationStateWaitPhoneNumber',
+    });
+    if (authMode === 'qr') {
+      void loadQrLoginToken();
     }
   };
 

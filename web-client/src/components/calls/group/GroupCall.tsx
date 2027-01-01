@@ -281,13 +281,15 @@ const GroupCall = ({
     if (!text) return;
     setIsSendingComment(true);
     try {
-      await dispatchFdbMethod('sendGroupCallMessage', [{
+      const res = await dispatchFdbMethod('sendGroupCallMessage', [{
         call: { id: groupCallId },
         message: { text },
       }]);
-      if (rawText === commentDraft) {
+      if (res !== false && rawText === commentDraft) {
         setCommentDraft('');
       }
+    } catch (err: any) {
+      fdbClient.showToast(String(err?.data?.message || err?.message || '发送评论失败'));
     } finally {
       setIsSendingComment(false);
     }
@@ -298,13 +300,17 @@ const GroupCall = ({
     void handleSendCommentText(commentDraft);
   });
 
-  const handleDeleteComment = useLastCallback((commentId: string, commentFromUid?: string) => {
+  const handleDeleteComment = useLastCallback(async (commentId: string, commentFromUid?: string) => {
     const isOwnComment = Boolean(fdbClient.currentUser?.uid) && commentFromUid === fdbClient.currentUser?.uid;
     if (!isAdmin && !isOwnComment) return;
-    void dispatchFdbMethod('deleteGroupCallMessages', [{
-      call: { id: groupCallId },
-      messageIds: [commentId],
-    }]);
+    try {
+      await dispatchFdbMethod('deleteGroupCallMessages', [{
+        call: { id: groupCallId },
+        messageIds: [commentId],
+      }]);
+    } catch (err: any) {
+      fdbClient.showToast(String(err?.data?.message || err?.message || '删除评论失败'));
+    }
   });
 
   const canPinVideo = videoParticipants.length > 1 && !isMobile;

@@ -26,8 +26,10 @@ import { resolveMediaUrl } from './endpointRouter';
 import { fdbFeatureFlags } from './featureFlags';
 import { groupCallMesh } from './groupCallMesh';
 import {
+  deleteGoFolderIdMapping,
   goGroupIdToTgId,
   goUserIdToTgId,
+  resolveGoFolderId,
   resolveGoPeer,
   tgIdToGoGroupId,
   tgIdToGoUserId,
@@ -180,12 +182,15 @@ const AVAILABLE_REACTION_EMOJIS = [
 // Short coalesced cache so 14 parallel fetchPrivacySettings calls hit the backend once
 let privacyCachePromise: Promise<Record<string, any>> | undefined;
 let privacyCacheExpiry = 0;
+let privacyCacheFetchedAt = 0;
 
 async function fetchAllPrivacyRulesCoalesced(forceRefresh = false): Promise<Record<string, any>> {
   const now = Date.now();
-  if (!forceRefresh && privacyCachePromise && now < privacyCacheExpiry) {
+  const invalidatedAt = fdbClient.privacyCacheInvalidatedAt || 0;
+  if (!forceRefresh && privacyCachePromise && now < privacyCacheExpiry && invalidatedAt <= privacyCacheFetchedAt) {
     return privacyCachePromise;
   }
+  privacyCacheFetchedAt = now;
   privacyCacheExpiry = now + 2000;
   privacyCachePromise = fdbClient.apiFetch<{ rules?: Record<string, any> }>('/api/v1/account/privacy')
     .then((res) => res?.rules || {})
@@ -196,6 +201,20 @@ async function fetchAllPrivacyRulesCoalesced(forceRefresh = false): Promise<Reco
 function invalidatePrivacyCache() {
   privacyCachePromise = undefined;
   privacyCacheExpiry = 0;
+  privacyCacheFetchedAt = 0;
+}
+
+function emitTwoFaFailure(err: any) {
+  const errCode = String(err?.code || err?.data?.code || err?.message || '').toUpperCase();
+  const serverMsg = String(err?.data?.message || err?.data?.error || err?.message || '').trim();
+  const isWrongPw = errCode.includes('PASSWORD_HASH_INVALID');
+  fdbClient.emit({
+    '@type': 'updateTwoFaError',
+    messageKey: { key: isWrongPw ? 'ErrorIncorrectPassword' : 'ErrorUnexpected' },
+  });
+  if (!isWrongPw && serverMsg) {
+    fdbClient.showToast(serverMsg);
+  }
 }
 
 function mapGoPrivacyRuleToApi(raw: any): ApiPrivacySettings {
@@ -784,10 +803,15 @@ export async function dispatchFdbV34Method(
         const d = String(b.day).padStart(2, '0');
         bStr = `${y}-${m}-${d}`;
       }
-      await fdbClient.apiFetch('/api/v1/account/birthday', {
-        method: 'PUT',
-        body: JSON.stringify({ birthday: bStr }),
-      }).catch(() => undefined);
+      try {
+        await fdbClient.apiFetch('/api/v1/account/birthday', {
+          method: 'PUT',
+          body: JSON.stringify({ birthday: bStr }),
+        });
+      } catch (err: any) {
+        fdbClient.showToast(String(err?.data?.message || err?.message || '更新生日失败'));
+        return { handled: true, value: false };
+      }
       if (fdbClient.currentUser) {
         fdbClient.currentUser.birthday = bStr;
         const mapped = mapGoUserToApiUser(fdbClient.currentUser, meUid);
@@ -826,11 +850,7 @@ export async function dispatchFdbV34Method(
         });
         return { handled: true, value: true };
       } catch (err: any) {
-        const errCode = String(err?.code || err?.data?.code || err?.message || '').toUpperCase();
-        fdbClient.emit({
-          '@type': 'updateTwoFaError',
-          messageKey: { key: errCode.includes('PASSWORD_HASH_INVALID') ? 'ErrorIncorrectPassword' : 'ErrorUnexpected' },
-        });
+        emitTwoFaFailure(err);
         return { handled: true, value: false };
       }
     }
@@ -851,11 +871,7 @@ export async function dispatchFdbV34Method(
         });
         return { handled: true, value: true };
       } catch (err: any) {
-        const errCode = String(err?.code || err?.data?.code || err?.message || '').toUpperCase();
-        fdbClient.emit({
-          '@type': 'updateTwoFaError',
-          messageKey: { key: errCode.includes('PASSWORD_HASH_INVALID') ? 'ErrorIncorrectPassword' : 'ErrorUnexpected' },
-        });
+        emitTwoFaFailure(err);
         return { handled: true, value: false };
       }
     }
@@ -872,11 +888,7 @@ export async function dispatchFdbV34Method(
         });
         return { handled: true, value: true };
       } catch (err: any) {
-        const errCode = String(err?.code || err?.data?.code || err?.message || '').toUpperCase();
-        fdbClient.emit({
-          '@type': 'updateTwoFaError',
-          messageKey: { key: errCode.includes('PASSWORD_HASH_INVALID') ? 'ErrorIncorrectPassword' : 'ErrorUnexpected' },
-        });
+        emitTwoFaFailure(err);
         return { handled: true, value: false };
       }
     }
@@ -1372,6 +1384,12 @@ export async function dispatchFdbV34Method(
       const count = Array.isArray(rawReactions) && serverCount !== undefined && rawReactions.length === reactions.length
         ? serverCount
         : reactions.length;
+      if (users.length > 0) {
+        fdbClient.emit({
+          '@type': 'updateEntities',
+          users: Object.fromEntries(users.map((u) => [u.id, u])),
+        });
+      }
       return { handled: true, value: { reactions, count, users, chats: [] } };
     }
 
@@ -1641,7 +1659,9 @@ export async function dispatchFdbV34Method(
       const chat: ApiChat | undefined = p?.chat;
       if (!chat?.id) return { handled: true, value: false };
       const shouldBePinned = Boolean(p?.shouldBePinned ?? p?.isPinned);
-      const peerKey = tgIdToGoGroupId(chat.id) || tgIdToGoUserId(chat.id) || chat.id;
+      const gid = tgIdToGoGroupId(chat.id);
+      const uid = gid ? undefined : tgIdToGoUserId(chat.id);
+      const peerKey = gid ? `g:${gid}` : (uid ? `u:${uid}` : chat.id);
       await fdbClient.apiFetch(`/api/v1/saved/dialogs/${encodeURIComponent(peerKey)}/pin`, {
         method: 'POST',
         body: JSON.stringify({ pinned: shouldBePinned }),
@@ -1801,7 +1821,9 @@ export async function dispatchFdbV34Method(
       if (!fdbFeatureFlags.isAllowed('allow_shared_folders')) {
         return { handled: true, value: { invites: [] } };
       }
-      const folderId = p?.folderId !== undefined && p?.folderId !== null ? String(p.folderId).trim() : '';
+      const rawFolderId = p?.folderId !== undefined && p?.folderId !== null ? String(p.folderId).trim() : '';
+      const resolvedGoFolderId = resolveGoFolderId(p?.folderId);
+      const folderId = resolvedGoFolderId || rawFolderId;
       const path = folderId
         ? `/api/v1/chatlists/invites?folder_id=${encodeURIComponent(folderId)}`
         : '/api/v1/chatlists/invites';
@@ -1827,10 +1849,12 @@ export async function dispatchFdbV34Method(
       const groupIds = peers.map((c) => tgIdToGoGroupId(c.id)).filter(Boolean) as string[];
       if (!groupIds.length) return { handled: true, value: undefined };
       const title = String(p?.title || '共享文件夹');
+      const resolvedGoFolderId = resolveGoFolderId(p?.folderId);
+      const folderIdPayload = resolvedGoFolderId || String(p?.folderId || '').trim();
       const res = await fdbClient.apiFetch<{ invite?: any }>('/api/v1/chatlists/invites', {
         method: 'POST',
         body: JSON.stringify({
-          folder_id: String(p?.folderId || ''),
+          folder_id: folderIdPayload,
           title,
           group_ids: groupIds,
         }),
@@ -1902,6 +1926,8 @@ export async function dispatchFdbV34Method(
         return { handled: true, value: false };
       }
       const folderId = Number(p?.folderId || 0);
+      const resolvedGoFolderId = resolveGoFolderId(p?.folderId ?? folderId);
+      const folderIdPayload = resolvedGoFolderId ?? folderId;
       const peers: ApiChat[] = Array.isArray(p?.peers) ? p.peers : [];
       const leavePeers = peers
         .map((c) => tgIdToGoGroupId(c?.id) || tgIdToGoUserId(c?.id))
@@ -1909,12 +1935,13 @@ export async function dispatchFdbV34Method(
       await fdbClient.apiFetch('/api/v1/chatlists/leave', {
         method: 'POST',
         body: JSON.stringify({
-          folder_id: folderId,
+          folder_id: folderIdPayload,
           leave_peers: leavePeers.length > 0,
           group_ids: leavePeers,
         }),
       }).catch(() => undefined);
       if (folderId > 0) {
+        deleteGoFolderIdMapping(folderId);
         fdbClient.emit({ '@type': 'updateChatFolder', id: folderId, folder: undefined });
       }
       for (const peerChat of peers) {
@@ -3069,21 +3096,28 @@ export async function dispatchFdbV34Method(
       const entities = typeof p?.message === 'object'
         ? apiEntitiesToServerEntities(p.message?.entities)
         : apiEntitiesToServerEntities(p?.entities);
-      const res = await fdbClient.apiFetch<{ comment?: any }>(
-        `/api/v1/group-calls/${encodeURIComponent(callId)}/comments`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            text,
-            message: text,
-            ...(entities.length > 0 ? { entities } : {}),
-          }),
-        },
-      );
-      if (res?.comment) {
-        fdbClient.pushGroupCallComment({ ...res.comment, call_id: res.comment.call_id || callId });
+      try {
+        const res = await fdbClient.apiFetch<{ comment?: any }>(
+          `/api/v1/group-calls/${encodeURIComponent(callId)}/comments`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              text,
+              message: text,
+              ...(entities.length > 0 ? { entities } : {}),
+            }),
+          },
+        );
+        if (res?.comment) {
+          fdbClient.pushGroupCallComment({ ...res.comment, call_id: res.comment.call_id || callId });
+        }
+        return { handled: true, value: res?.comment || true };
+      } catch (err: any) {
+        const errMsg = String(err?.data?.message || err?.message || '发送通话评论失败');
+        fdbClient.showToast(errMsg);
+        fdbClient.emit({ '@type': 'error', error: { message: errMsg, isSlowMode: false } });
+        return { handled: true, value: false };
       }
-      return { handled: true, value: res?.comment || true };
     }
 
     case 'deleteGroupCallMessages': {
@@ -3094,14 +3128,21 @@ export async function dispatchFdbV34Method(
       if (!callId || rawIds.length === 0) {
         return { handled: true, value: false };
       }
-      for (const id of rawIds) {
-        await fdbClient.apiFetch(
-          `/api/v1/group-calls/${encodeURIComponent(callId)}/comments/${encodeURIComponent(String(id))}`,
-          { method: 'DELETE' },
-        );
+      try {
+        for (const id of rawIds) {
+          await fdbClient.apiFetch(
+            `/api/v1/group-calls/${encodeURIComponent(callId)}/comments/${encodeURIComponent(String(id))}`,
+            { method: 'DELETE' },
+          );
+        }
+        fdbClient.removeGroupCallComments(callId, rawIds);
+        return { handled: true, value: true };
+      } catch (err: any) {
+        const errMsg = String(err?.data?.message || err?.message || '删除通话评论失败');
+        fdbClient.showToast(errMsg);
+        fdbClient.emit({ '@type': 'error', error: { message: errMsg, isSlowMode: false } });
+        return { handled: true, value: false };
       }
-      fdbClient.removeGroupCallComments(callId, rawIds);
-      return { handled: true, value: true };
     }
 
     // ==================== 11C. GAP-09 Suggest Birthday ====================
@@ -3114,18 +3155,25 @@ export async function dispatchFdbV34Method(
       if (!targetUid || day < 1 || day > 31 || month < 1 || month > 12) {
         return { handled: true, value: false };
       }
-      await fdbClient.apiFetch(
-        `/api/v1/users/${encodeURIComponent(targetUid)}/suggest-birthday`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            day,
-            month,
-            ...(Number.isFinite(year) && year > 0 ? { year } : {}),
-          }),
-        },
-      );
-      return { handled: true, value: true };
+      try {
+        await fdbClient.apiFetch(
+          `/api/v1/users/${encodeURIComponent(targetUid)}/suggest-birthday`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              day,
+              month,
+              ...(Number.isFinite(year) && year > 0 ? { year } : {}),
+            }),
+          },
+        );
+        return { handled: true, value: true };
+      } catch (err: any) {
+        const errMsg = String(err?.data?.message || err?.message || '发送生日建议失败');
+        fdbClient.showToast(errMsg);
+        fdbClient.emit({ '@type': 'error', error: { message: errMsg, isSlowMode: false } });
+        return { handled: true, value: false };
+      }
     }
 
     // ==================== 11D. GAP-17 Private OpenAI-Compatible AI ====================
@@ -3280,16 +3328,23 @@ export async function dispatchFdbV34Method(
       if (!fdbFeatureFlags.isAiComposeEnabled()) {
         return { handled: true, value: undefined };
       }
-      const res = await fdbClient.apiFetch<{ tone?: any }>('/api/v1/ai/tones', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: String(p?.title || '').trim(),
-          prompt: String(p?.prompt || '').trim(),
-          emoji_id: Number(p?.emojiId || 0) || 0,
-          display_author: Boolean(p?.shouldDisplayAuthor),
-        }),
-      });
-      return { handled: true, value: mapServerAiToneToApi(res?.tone || res) };
+      try {
+        const res = await fdbClient.apiFetch<{ tone?: any }>('/api/v1/ai/tones', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: String(p?.title || '').trim(),
+            prompt: String(p?.prompt || '').trim(),
+            emoji_id: Number(p?.emojiId || 0) || 0,
+            display_author: Boolean(p?.shouldDisplayAuthor),
+          }),
+        });
+        return { handled: true, value: mapServerAiToneToApi(res?.tone || res) };
+      } catch (err: any) {
+        const errMsg = String(err?.data?.message || err?.message || '创建写作风格失败');
+        fdbClient.showToast(errMsg);
+        fdbClient.emit({ '@type': 'error', error: { message: errMsg, isSlowMode: false } });
+        return { handled: true, value: undefined };
+      }
     }
 
     case 'updateAiTone': {
@@ -3298,16 +3353,23 @@ export async function dispatchFdbV34Method(
       }
       const toneId = resolveAiToneIdentifier(p?.tone ?? p?.id);
       if (!toneId) return { handled: true, value: undefined };
-      const res = await fdbClient.apiFetch<{ tone?: any }>(`/api/v1/ai/tones/${encodeURIComponent(toneId)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          ...(p?.title !== undefined ? { title: String(p.title).trim() } : {}),
-          ...(p?.prompt !== undefined ? { prompt: String(p.prompt).trim() } : {}),
-          ...(p?.emojiId !== undefined ? { emoji_id: Number(p.emojiId || 0) || 0 } : {}),
-          ...(p?.shouldDisplayAuthor !== undefined ? { display_author: Boolean(p.shouldDisplayAuthor) } : {}),
-        }),
-      });
-      return { handled: true, value: mapServerAiToneToApi(res?.tone || res) };
+      try {
+        const res = await fdbClient.apiFetch<{ tone?: any }>(`/api/v1/ai/tones/${encodeURIComponent(toneId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            ...(p?.title !== undefined ? { title: String(p.title).trim() } : {}),
+            ...(p?.prompt !== undefined ? { prompt: String(p.prompt).trim() } : {}),
+            ...(p?.emojiId !== undefined ? { emoji_id: Number(p.emojiId || 0) || 0 } : {}),
+            ...(p?.shouldDisplayAuthor !== undefined ? { display_author: Boolean(p.shouldDisplayAuthor) } : {}),
+          }),
+        });
+        return { handled: true, value: mapServerAiToneToApi(res?.tone || res) };
+      } catch (err: any) {
+        const errMsg = String(err?.data?.message || err?.message || '更新写作风格失败');
+        fdbClient.showToast(errMsg);
+        fdbClient.emit({ '@type': 'error', error: { message: errMsg, isSlowMode: false } });
+        return { handled: true, value: undefined };
+      }
     }
 
     case 'deleteAiTone': {
@@ -3316,10 +3378,17 @@ export async function dispatchFdbV34Method(
       }
       const toneId = resolveAiToneIdentifier(p?.tone ?? p?.id);
       if (!toneId) return { handled: true, value: false };
-      await fdbClient.apiFetch(`/api/v1/ai/tones/${encodeURIComponent(toneId)}`, {
-        method: 'DELETE',
-      });
-      return { handled: true, value: true };
+      try {
+        await fdbClient.apiFetch(`/api/v1/ai/tones/${encodeURIComponent(toneId)}`, {
+          method: 'DELETE',
+        });
+        return { handled: true, value: true };
+      } catch (err: any) {
+        const errMsg = String(err?.data?.message || err?.message || '删除写作风格失败');
+        fdbClient.showToast(errMsg);
+        fdbClient.emit({ '@type': 'error', error: { message: errMsg, isSlowMode: false } });
+        return { handled: true, value: false };
+      }
     }
 
     case 'fetchAiTone': {
@@ -3395,21 +3464,29 @@ export async function dispatchFdbV34Method(
       const peerObj = p?.peer || p?.chat;
       const peer = peerObj?.id ? resolveGoPeer(peerObj.id) : undefined;
       if (!peer) return { handled: true, value: false };
-      await fdbClient.apiFetch('/api/v1/ai/chat-style', {
-        method: 'POST',
-        body: JSON.stringify({
-          channel_id: peer.channelId,
-          channel_type: peer.channelType,
-          style: p?.style
-            ? {
-              tone: serializeInputAiToneForChatStyle(p.style.tone),
-              translate_to_lang: p.style.translateToLang || '',
-              emojify: Boolean(p.style.isEmojify),
-              proofread: Boolean(p.style.shouldProofread),
-            }
-            : null,
-        }),
-      }).catch(() => undefined);
+      try {
+        await fdbClient.apiFetch('/api/v1/ai/chat-style', {
+          method: 'POST',
+          body: JSON.stringify({
+            channel_id: peer.channelId,
+            channel_type: peer.channelType,
+            style: p?.style
+              ? {
+                tone: serializeInputAiToneForChatStyle(p.style.tone),
+                translate_to_lang: p.style.translateToLang || '',
+                emojify: Boolean(p.style.isEmojify),
+                proofread: Boolean(p.style.shouldProofread),
+              }
+              : null,
+          }),
+        });
+      } catch (err: any) {
+        const errMsg = String(err?.data?.message || err?.message || '').trim();
+        if (errMsg) {
+          fdbClient.showToast(errMsg);
+        }
+        return { handled: true, value: false };
+      }
       if (p?.style) {
         fdbClient.aiStylesByChatId.set(peerObj.id, p.style);
       } else {

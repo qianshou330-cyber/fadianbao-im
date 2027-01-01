@@ -45,7 +45,7 @@ function enableAiTools() {
   });
 }
 
-describe('Round 30 Web A & Admin Console Deep Bug & Official Parity Suite (v4.6.22)', () => {
+describe('Round 30 Web A & Admin Console Deep Bug & Official Parity Suite (v4.6.23)', () => {
   let emittedUpdates: ApiUpdate[] = [];
 
   beforeEach(() => {
@@ -914,7 +914,7 @@ describe('Round 30 Web A & Admin Console Deep Bug & Official Parity Suite (v4.6.
       expect(emittedUpdates.some((u) => u['@type'] === 'deleteSavedHistory' && u.chatId === bobTgId)).toBe(true);
 
       expect((await dispatchFdbV34Method('toggleSavedDialogPinned', [{ chat: { id: bobTgId }, shouldBePinned: true }])).value).toBe(true);
-      expect(apiSpy).toHaveBeenCalledWith('/api/v1/saved/dialogs/u_r30_bob/pin', {
+      expect(apiSpy).toHaveBeenCalledWith('/api/v1/saved/dialogs/u%3Au_r30_bob/pin', {
         method: 'POST',
         body: JSON.stringify({ pinned: true }),
       });
@@ -970,8 +970,8 @@ describe('Round 30 Web A & Admin Console Deep Bug & Official Parity Suite (v4.6.
     });
   });
 
-  describe('ADM-P1-1 & Version 4.6.22 Integrity', () => {
-    it('ensures PoliciesAndOpsPages.tsx policy save never spreads ...settings.features and version is 4.6.22', () => {
+  describe('ADM-P1-1 & Version 4.6.23 Integrity', () => {
+    it('ensures PoliciesAndOpsPages.tsx policy save never spreads ...settings.features and version is 4.6.23', () => {
       const policiesSrc = readFileSync(ADMIN_POLICIES_PATH, 'utf8');
       const policyBlockMatch = policiesSrc.match(/if \(section === 'policy'\) \{[\s\S]*?\} else if \(section === 'retention'\)/);
       expect(policyBlockMatch).not.toBeNull();
@@ -980,11 +980,11 @@ describe('Round 30 Web A & Admin Console Deep Bug & Official Parity Suite (v4.6.
       expect(policyBlockMatch![0]).toContain('allow_message_recall: true');
 
       const adminApiSrc = readFileSync(ADMIN_API_PATH, 'utf8');
-      expect(adminApiSrc).toContain('4.6.22');
+      expect(adminApiSrc).toContain('4.6.23');
 
-      expect(FDB_CLIENT_VERSION).toBe('4.6.22');
+      expect(FDB_CLIENT_VERSION).toBe('4.6.23');
       const manifest = JSON.parse(readFileSync(VERSION_MANIFEST_PATH, 'utf8'));
-      expect(manifest.version).toBe('4.6.22');
+      expect(manifest.version).toBe('4.6.23');
     });
   });
 });

@@ -23,12 +23,65 @@ type pollOptionMetaEntry struct {
 	EntitiesJSON string     `json:"entities_json,omitempty"`
 }
 
+// parsePollOptionMetaStrict decodes polls.option_meta_json using strictly exact lowercase ASCII
+// keys ("added_by", "added_at", "media_json", "link_url", "entities_json") matching
+// store.pollOptionMetaReferencesFileID 1:1. This eliminates Go encoding/json case-insensitive
+// and Unicode SimpleFold struct-tag canonicalization (e.g. "Media_Json" / "media_j\u017fon" -> "media_json").
+func parsePollOptionMetaStrict(rawJSON string) map[string]pollOptionMetaEntry {
+	out := map[string]pollOptionMetaEntry{}
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" || trimmed == "{}" {
+		return out
+	}
+	var rawMap map[string]map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &rawMap); err != nil || len(rawMap) == 0 {
+		return out
+	}
+	for idxKey, entryMap := range rawMap {
+		if entryMap == nil {
+			continue
+		}
+		var entry pollOptionMetaEntry
+		hasAny := false
+		if v, ok := entryMap["added_by"].(string); ok && v != "" {
+			entry.AddedBy = v
+			hasAny = true
+		}
+		if v, ok := entryMap["added_at"].(string); ok && strings.TrimSpace(v) != "" {
+			ts := strings.TrimSpace(v)
+			if parsedTime, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+				entry.AddedAt = &parsedTime
+				hasAny = true
+			} else if parsedTime, err := time.Parse(time.RFC3339, ts); err == nil {
+				entry.AddedAt = &parsedTime
+				hasAny = true
+			}
+		}
+		if v, ok := entryMap["media_json"].(string); ok && v != "" {
+			entry.MediaJSON = v
+			hasAny = true
+		}
+		if v, ok := entryMap["link_url"].(string); ok && v != "" {
+			entry.LinkURL = v
+			hasAny = true
+		}
+		if v, ok := entryMap["entities_json"].(string); ok && v != "" {
+			entry.EntitiesJSON = v
+			hasAny = true
+		}
+		if hasAny {
+			out[idxKey] = entry
+		}
+	}
+	return out
+}
+
 func applyPollOptionMeta(p *models.Poll) {
 	if p == nil || strings.TrimSpace(p.OptionMetaJSON) == "" || p.OptionMetaJSON == "{}" {
 		return
 	}
-	var meta map[string]pollOptionMetaEntry
-	if err := json.Unmarshal([]byte(p.OptionMetaJSON), &meta); err != nil || len(meta) == 0 {
+	meta := parsePollOptionMetaStrict(p.OptionMetaJSON)
+	if len(meta) == 0 {
 		return
 	}
 	for i := range p.Options {
@@ -55,13 +108,7 @@ func applyPollOptionMeta(p *models.Poll) {
 }
 
 func mergePollOptionMeta(existingJSON string, optionIndex int, opt models.PollOption) string {
-	meta := map[string]pollOptionMetaEntry{}
-	if trimmed := strings.TrimSpace(existingJSON); trimmed != "" && trimmed != "{}" {
-		_ = json.Unmarshal([]byte(trimmed), &meta)
-	}
-	if meta == nil {
-		meta = map[string]pollOptionMetaEntry{}
-	}
+	meta := parsePollOptionMetaStrict(existingJSON)
 	if opt.AddedBy != "" || opt.AddedAt != nil || opt.MediaJSON != "" || opt.LinkURL != "" || opt.EntitiesJSON != "" {
 		meta[strconv.Itoa(optionIndex)] = pollOptionMetaEntry{
 			AddedBy:      opt.AddedBy,
@@ -79,13 +126,7 @@ func mergePollOptionMeta(existingJSON string, optionIndex int, opt models.PollOp
 }
 
 func deletePollOptionMeta(existingJSON string, optionIndex int) string {
-	meta := map[string]pollOptionMetaEntry{}
-	if trimmed := strings.TrimSpace(existingJSON); trimmed != "" && trimmed != "{}" {
-		_ = json.Unmarshal([]byte(trimmed), &meta)
-	}
-	if meta == nil {
-		meta = map[string]pollOptionMetaEntry{}
-	}
+	meta := parsePollOptionMetaStrict(existingJSON)
 	delete(meta, strconv.Itoa(optionIndex))
 	b, err := json.Marshal(meta)
 	if err != nil {
@@ -186,7 +227,7 @@ func (m *MemoryStore) SetGroupMemberRank(_ context.Context, groupID, uid, rank s
 	if !ok {
 		return ErrNotFound
 	}
-	if _, member := m.groupMemberSet[groupID][uid]; !member && g.OwnerUID != uid {
+	if _, member := m.groupMemberSet[groupID][uid]; !member && !g.IsActiveOwner(uid) {
 		return ErrNotFound
 	}
 	if g.MemberTitles == nil {

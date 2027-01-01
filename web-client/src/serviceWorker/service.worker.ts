@@ -4,7 +4,7 @@ import {
 import { pause } from '../util/schedulers';
 import { clearAssetCache, respondWithCache, respondWithCacheNetworkFirst } from './assetCache';
 import { handleDownloadMessage, respondForDownload } from './download';
-import { respondForProgressive } from './progressive';
+import { handleProgressiveMessage, respondForProgressive } from './progressive';
 import {
   handleClientMessage as handleNotificationMessage,
   handleNotificationClick,
@@ -132,4 +132,5 @@ self.addEventListener('message', (event) => {
   handleNotificationMessage(event);
   handleShareMessage(event);
   handleDownloadMessage(event);
+  handleProgressiveMessage(event);
 });

@@ -175,7 +175,7 @@ func (g *Gateway) isGroupManager(ctx context.Context, grp *models.Group, me *mod
 	if g.store != nil && g.store.IsGroupBanned(ctx, grp.GroupID, me.UID) {
 		return false
 	}
-	if grp.OwnerUID == me.UID {
+	if grp.IsActiveOwner(me.UID) {
 		return true
 	}
 	if g.store == nil {
@@ -197,7 +197,7 @@ func (g *Gateway) hasGroupAdminRight(ctx context.Context, grp *models.Group, me 
 	if g.store != nil && g.store.IsGroupBanned(ctx, grp.GroupID, me.UID) {
 		return false
 	}
-	if grp.OwnerUID == me.UID {
+	if grp.IsActiveOwner(me.UID) {
 		return true
 	}
 	if g.store == nil {
@@ -492,7 +492,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		isMgr := g.isGroupManager(r.ctx, grp, me)
 		allowViewMembers := isMgr || (!grp.ParticipantsHidden && g.isFeatureAllowed(r.ctx, me, "allow_view_group_members"))
-		isTargetMgr := targetRP.TargetID == grp.OwnerUID || g.store.IsGroupAdminOrOwner(r.ctx, gid, targetRP.TargetID)
+		isTargetMgr := grp.IsActiveOwner(targetRP.TargetID) || g.store.IsGroupAdminOrOwner(r.ctx, gid, targetRP.TargetID)
 		if !allowViewMembers && targetRP.TargetID != me.UID && !isTargetMgr {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
@@ -985,10 +985,10 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || targetRP.ChannelType != models.ChannelTypePerson {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
 		}
-		if targetRP.TargetID == grp.OwnerUID {
+		if grp.IsActiveOwner(targetRP.TargetID) {
 			return nil, true, tgerr.New(403, "USER_CREATOR")
 		}
-		if grp.OwnerUID != me.UID && !models.IsAdminRole(me.Role) {
+		if !grp.IsActiveOwner(me.UID) && !models.IsAdminRole(me.Role) {
 			if targetInfo, _ := g.store.GetGroupMemberInfo(r.ctx, gid, targetRP.TargetID); targetInfo != nil && (targetInfo.Role == "admin" || targetInfo.Role == "owner") {
 				return nil, true, tgerr.New(403, "USER_ADMIN_INVALID")
 			}
@@ -1071,7 +1071,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		isTopAuth := grp.OwnerUID == me.UID || models.IsAdminRole(me.Role)
+		isTopAuth := grp.IsActiveOwner(me.UID) || models.IsAdminRole(me.Role)
 		if !isTopAuth && !g.hasGroupAdminRight(r.ctx, grp, me, "add_admins") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
@@ -1079,7 +1079,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if uErr != nil || targetUID == "" {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
 		}
-		if targetUID == grp.OwnerUID && !isTopAuth {
+		if grp.IsActiveOwner(targetUID) && !isTopAuth {
 			return nil, true, tgerr.New(403, "USER_CREATOR")
 		}
 		ar := req.AdminRights
@@ -1087,7 +1087,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			ar.BanUsers || ar.InviteUsers || ar.PinMessages || ar.AddAdmins || ar.ManageCall ||
 			ar.Anonymous || ar.Other || ar.ManageTopics || ar.ManageRanks || ar.ManageWelcomeMessages
 		role := "member"
-		if targetUID == grp.OwnerUID {
+		if grp.IsActiveOwner(targetUID) {
 			role = "owner"
 		} else if hasAny {
 			role = "admin"
@@ -1341,7 +1341,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if grp.OwnerUID != me.UID && !models.IsAdminRole(me.Role) {
+		if !grp.IsActiveOwner(me.UID) && !models.IsAdminRole(me.Role) {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		memberUIDs := g.groupMemberUIDs(r.ctx, gid, grp.MemberUIDs)
@@ -2429,7 +2429,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.canAccessChannel(r.ctx, me.UID, grp.GroupID, models.ChannelTypeGroup) {
 			return nil, true, tgerr.New(400, "CHANNEL_ID_INVALID")
 		}
-		if grp.OwnerUID != me.UID {
+		if !grp.IsActiveOwner(me.UID) {
 			return &tg.UserEmpty{}, true, nil
 		}
 		succUID, _ := g.store.PredictGroupSuccessor(r.ctx, grp.GroupID, me.UID)

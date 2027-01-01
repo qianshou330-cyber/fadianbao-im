@@ -2,6 +2,11 @@
 // Automatically disabled and wiped whenever Admin Console enables `global_protect_content` (anti-leak mode) or on logout.
 
 import type { ApiChat, ApiMessage } from '../types';
+import {
+  MEDIA_CACHE_NAME,
+  MEDIA_CACHE_NAME_AVATARS,
+  MEDIA_PROGRESSIVE_CACHE_NAME,
+} from '../../config';
 
 const DB_NAME = 'fdb_instant_cache_v1';
 const DB_VERSION = 1;
@@ -40,10 +45,79 @@ function openDB(): Promise<IDBDatabase | undefined> {
   return dbPromise;
 }
 
+export function notifyServiceWorkerMediaCache(enabled: boolean): void {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !navigator.serviceWorker) {
+    return;
+  }
+  const msg = { type: 'setMediaCacheEnabled', enabled: Boolean(enabled) };
+  try {
+    if (navigator.serviceWorker.controller) {
+      navigator.serviceWorker.controller.postMessage(msg);
+      return;
+    }
+    const readyPromise = navigator.serviceWorker.ready;
+    if (readyPromise && typeof readyPromise.then === 'function') {
+      void readyPromise.then((reg) => {
+        try {
+          reg?.active?.postMessage(msg);
+        } catch {
+          // ignore SW messaging errors
+        }
+      }).catch(() => undefined);
+    }
+  } catch {
+    // ignore SW messaging errors
+  }
+}
+
+export const FDB_SW_POLICY_CACHE = 'fdb-sw-policy';
+export const FDB_SW_POLICY_URL = '/__fdb_media_cache_disabled';
+
+export async function persistMediaCacheDisabledPolicy(disabled: boolean): Promise<void> {
+  if (typeof caches === 'undefined' || typeof caches.open !== 'function') return;
+  try {
+    const cache = await caches.open(FDB_SW_POLICY_CACHE);
+    if (!cache) return;
+    if (disabled) {
+      await cache.put(
+        FDB_SW_POLICY_URL,
+        new Response('1', { headers: { 'Content-Type': 'text/plain' } }),
+      );
+    } else {
+      await cache.delete(FDB_SW_POLICY_URL);
+    }
+  } catch {
+    // ignore CacheStorage policy errors
+  }
+}
+
+export async function clearMediaCacheStorage(): Promise<void> {
+  if (typeof caches === 'undefined' || typeof caches.keys !== 'function') return;
+  try {
+    const names = await caches.keys();
+    const targets = names.filter((name) => (
+      name === MEDIA_CACHE_NAME
+      || name.startsWith(`${MEDIA_CACHE_NAME}_`)
+      || name.startsWith(`${MEDIA_CACHE_NAME}-`)
+      || name === MEDIA_CACHE_NAME_AVATARS
+      || name.startsWith(`${MEDIA_CACHE_NAME_AVATARS}_`)
+      || name === MEDIA_PROGRESSIVE_CACHE_NAME
+      || name.startsWith(`${MEDIA_PROGRESSIVE_CACHE_NAME}_`)
+      || name.startsWith('tt-media')
+    ));
+    await Promise.all(targets.map((name) => caches.delete(name).catch(() => false)));
+  } catch {
+    // ignore CacheStorage errors
+  }
+}
+
 export function setLocalCacheEnabled(enabled: boolean) {
   cacheEnabled = enabled;
+  void persistMediaCacheDisabledPolicy(!enabled);
+  notifyServiceWorkerMediaCache(enabled);
   if (!enabled) {
     void clearAllLocalCache();
+    void clearMediaCacheStorage();
   }
 }
 

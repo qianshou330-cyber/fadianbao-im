@@ -15,8 +15,8 @@ import (
 )
 
 func TestRound29_Migration028And70FeatureFlagsAndLegacyMerge(t *testing.T) {
-	if models.ServerVersion != "4.6.22" || models.ServerVersionCode != 482 {
-		t.Fatalf("expected 4.6.22 / 482, got %s / %d", models.ServerVersion, models.ServerVersionCode)
+	if models.ServerVersion != "4.6.23" || models.ServerVersionCode != 483 {
+		t.Fatalf("expected 4.6.23 / 483, got %s / %d", models.ServerVersion, models.ServerVersionCode)
 	}
 
 	sql := migrations.V4621Round29BlogParityAndAISQL

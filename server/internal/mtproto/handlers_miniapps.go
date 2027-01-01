@@ -673,6 +673,16 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		return &tg.BotsPopularAppBots{Users: users}, true, nil
 
+	case tg.BotsGetPreviewMediasRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.BotsGetPreviewMediasRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		return &tg.BotPreviewMediaVector{}, true, nil
+
 	case tg.BotsInvokeWebViewCustomMethodRequestTypeID:
 		me, err := g.requireAuth(r)
 		if err != nil {

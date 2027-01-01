@@ -178,6 +178,7 @@ export interface GoDialogSummary {
   last_read_inbox_msg_at?: string;
   last_read_inbox_tg_msg_id?: number;
   sort_ts?: number;
+  ai_style?: Record<string, any>;
 }
 
 export interface GoUploadedMedia {
@@ -261,6 +262,8 @@ export interface GoUserSession {
   revoked_at?: string;
   unconfirmed?: boolean;
   confirmed_at?: string;
+  calls_enabled?: boolean;
+  secret_chats_enabled?: boolean;
 }
 
 export interface GoPinnedMessage {
@@ -288,6 +291,8 @@ export interface GoPollOption {
   date?: number;
   link_url?: string;
   media_json?: string;
+  entities_json?: string;
+  entities?: any[];
   is_chosen?: boolean;
   meta?: Record<string, any>;
 }

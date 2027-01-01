@@ -2,8 +2,10 @@ package models
 
 import (
 	"encoding/json"
+	"net/url"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -882,9 +884,10 @@ type DialogSummary struct {
 	UnreadReactionsCount int           `json:"unread_reactions_count,omitempty"`
 	MarkedUnread         bool          `json:"marked_unread"`
 	ProtectContent       bool          `json:"protect_content"`
-	DraftText            string        `json:"draft_text,omitempty"`
-	DraftReplyTo         string        `json:"draft_reply_to,omitempty"`
-	DraftUpdatedAt       *time.Time    `json:"draft_updated_at,omitempty"`
+	DraftText            string         `json:"draft_text,omitempty"`
+	DraftReplyTo         string         `json:"draft_reply_to,omitempty"`
+	DraftUpdatedAt       *time.Time     `json:"draft_updated_at,omitempty"`
+	AIStyle              map[string]any `json:"ai_style,omitempty"`
 }
 
 type ChannelReadState struct {
@@ -1636,3 +1639,159 @@ type PushDeviceToken struct {
 	SystemVersion string    `json:"system_version"`
 	UpdatedAt     time.Time `json:"updated_at"`
 }
+
+// IsPureASCII reports whether every byte in s is an ASCII code point (< 0x80).
+func IsPureASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// FoldJSONKeyASCII folds a JSON object key using Unicode SimpleFold equivalence classes
+// so it matches Go's encoding/json struct-tag folding (equalFoldRight / strings.EqualFold) 1:1
+// across all 1,114,112 Unicode code points (including U+017F 'ſ' -> 's' and U+212A 'K' -> 'k').
+func FoldJSONKeyASCII(k string) string {
+	if k == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(k))
+	for _, r := range k {
+		if r >= 'A' && r <= 'Z' {
+			b.WriteByte(byte(r + ('a' - 'A')))
+			continue
+		}
+		if r < 0x80 {
+			b.WriteByte(byte(r))
+			continue
+		}
+		asciiLower := rune(0)
+		minRune := r
+		for cur := unicode.SimpleFold(r); cur != r; cur = unicode.SimpleFold(cur) {
+			if cur < minRune {
+				minRune = cur
+			}
+			if cur >= 'a' && cur <= 'z' {
+				asciiLower = cur
+			} else if cur >= 'A' && cur <= 'Z' && asciiLower == 0 {
+				asciiLower = cur + ('a' - 'A')
+			}
+		}
+		if asciiLower != 0 {
+			b.WriteRune(asciiLower)
+		} else if lower := unicode.ToLower(minRune); lower >= 0x80 {
+			b.WriteRune(lower)
+		} else {
+			b.WriteRune(minRune)
+		}
+	}
+	return b.String()
+}
+
+func hexDigitValModels(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func lenientPercentDecodeModels(s string) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := hexDigitValModels(s[i+1]); ok1 {
+				if lo, ok2 := hexDigitValModels(s[i+2]); ok2 {
+					b.WriteByte((hi << 4) | lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// DetectLocalMediaURLMarkers detects /api/v1/media/ and /oss-media/ markers across raw,
+// path-only unescaped (1st & 2nd pass, immune to ?x=%ZZ / #%ZZ query/fragment poisoning),
+// leniently percent-decoded (catching encoded markers inside poisoned queries/paths),
+// full unescaped, and url.Parse Path/RawPath/EscapedPath forms.
+func DetectLocalMediaURLMarkers(raw string) (hasMediaMarker, hasOSSMarker, malformedPathEscape bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false, false, false
+	}
+	check := func(cand string) {
+		if cand == "" {
+			return
+		}
+		low := strings.ToLower(cand)
+		if strings.Contains(low, "/api/v1/media/") {
+			hasMediaMarker = true
+		}
+		if strings.Contains(low, "/oss-media/") {
+			hasOSSMarker = true
+		}
+	}
+
+	rawLower := strings.ToLower(s)
+	check(rawLower)
+
+	pathOnly := s
+	if cut := strings.IndexAny(pathOnly, "?#"); cut >= 0 {
+		pathOnly = pathOnly[:cut]
+	}
+	if p1, err1 := url.PathUnescape(pathOnly); err1 != nil {
+		malformedPathEscape = true
+	} else {
+		check(p1)
+		if p2, err2 := url.PathUnescape(p1); err2 == nil {
+			check(p2)
+		}
+	}
+
+	if fullUnesc, err := url.PathUnescape(s); err == nil {
+		check(fullUnesc)
+		if fullUnesc2, err2 := url.PathUnescape(fullUnesc); err2 == nil {
+			check(fullUnesc2)
+		}
+	}
+
+	if strings.ContainsRune(s, '%') {
+		l1 := lenientPercentDecodeModels(s)
+		check(l1)
+		if strings.ContainsRune(l1, '%') {
+			check(lenientPercentDecodeModels(l1))
+		}
+	}
+
+	if parsed, err := url.Parse(s); err == nil && parsed != nil {
+		check(parsed.Path)
+		check(parsed.RawPath)
+		check(parsed.EscapedPath())
+	}
+
+	if malformedPathEscape {
+		if strings.Contains(rawLower, "/api/v1/") || strings.Contains(rawLower, "%") {
+			hasMediaMarker = true
+		}
+		if strings.Contains(rawLower, "oss") {
+			hasOSSMarker = true
+		}
+	}
+	return hasMediaMarker, hasOSSMarker, malformedPathEscape
+}
+

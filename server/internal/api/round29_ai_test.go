@@ -28,8 +28,8 @@ func TestRound29_PrivateAI_Masking_SSRF_Quota_Fallback_And_Tones(t *testing.T) {
 	}
 	var pub map[string]any
 	_ = json.Unmarshal(pubRec.Body.Bytes(), &pub)
-	if pub["version"] != "4.6.22" {
-		t.Fatalf("expected version 4.6.22, got %v", pub["version"])
+	if pub["version"] != "4.6.23" {
+		t.Fatalf("expected version 4.6.23, got %v", pub["version"])
 	}
 	if pub["ai_compose_enabled"] != false {
 		t.Fatalf("expected default ai_compose_enabled=false, got %v", pub["ai_compose_enabled"])
@@ -2324,6 +2324,9 @@ func TestRound29_R8_RESTPollHijackValidationParityAndFailClosed(t *testing.T) {
 	if nlMsgs, _ := st.ListChannelMessages(ctx, nlGrp.GroupID, models.ChannelTypeGroup, 10); len(nlMsgs) != 0 {
 		t.Fatalf("expected 0 messages persisted in NoLinks group after rejected polls, got %d", len(nlMsgs))
 	}
+	// Seed Bob's legitimate uploaded media files (required by SRV-R31-02 poll option media ACL guard).
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{FileID: "file_ok", UploaderUID: "u_r6_bob", Kind: "image", FileName: "file_ok.jpg", MimeType: "image/jpeg", SizeBytes: 64})
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{FileID: "f_1", UploaderUID: "u_r6_bob", Kind: "image", FileName: "f_1.jpg", MimeType: "image/jpeg", SizeBytes: 64})
 	// Clean poll with relative /api/v1/media/ path succeeds in NoLinks group!
 	cleanNLRec := doReq(t, h, http.MethodPost, "/api/v1/polls", bobTok, map[string]any{
 		"channel_id": nlGrp.GroupID, "channel_type": models.ChannelTypeGroup,
@@ -2471,6 +2474,9 @@ func TestRound29_R9_MediaPathSmugglingAndNestedEntitiesValidation(t *testing.T) 
 		}
 	}
 
+	// Seed Bob's legitimate uploaded media files (required by SRV-R31-02 poll option media ACL guard).
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{FileID: "file_1", UploaderUID: "u_r6_bob", Kind: "image", FileName: "file_1.jpg", MimeType: "image/jpeg", SizeBytes: 64, StorageKey: "file_1.jpg"})
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{FileID: "thumb_1", UploaderUID: "u_r6_bob", Kind: "image", FileName: "thumb_1.jpg", MimeType: "image/jpeg", SizeBytes: 64, StorageKey: "thumb_1.jpg"})
 	// Legitimate signed media URL and /oss-media/ thumb succeed in NoLinks group across handleCreatePoll and handleAddPollAnswer!
 	cleanCreateRec := doReq(t, h, http.MethodPost, "/api/v1/polls", bobTok, map[string]any{
 		"channel_id": nlGrp.GroupID, "channel_type": models.ChannelTypeGroup,

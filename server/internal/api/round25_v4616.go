@@ -105,7 +105,7 @@ func (s *Server) isMessageHiddenForViewer(ctx context.Context, claims *Claims, m
 	}
 	if msg.ChannelType == models.ChannelTypeGroup && !isSysAdmin && msg.FromUID != claims.UID {
 		grp, err := s.store.GetGroup(ctx, msg.ChannelID)
-		if err == nil && grp != nil && grp.PreHistoryHidden && grp.OwnerUID != claims.UID {
+		if err == nil && grp != nil && grp.PreHistoryHidden && !grp.IsActiveOwner(claims.UID) {
 			mi, mErr := s.store.GetGroupMemberInfo(ctx, msg.ChannelID, claims.UID)
 			if mErr != nil || mi == nil {
 				// Non-member MUST NOT view or forward pre_history_hidden group messages!

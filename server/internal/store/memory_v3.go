@@ -1017,6 +1017,39 @@ func (m *MemoryStore) DeleteUnreferencedMediaFiles(_ context.Context, fileIDs []
 		if !stillUsed && strings.Contains(m.settings.LoginLogoTgsURL, fid) {
 			stillUsed = true
 		}
+		if !stillUsed {
+			for _, seqMap := range m.groupWelcomeMessages {
+				for _, wm := range seqMap {
+					if strings.Contains(wm.PayloadJSON, fid) {
+						stillUsed = true
+						break
+					}
+				}
+				if stillUsed {
+					break
+				}
+			}
+		}
+		if !stillUsed {
+			for _, p := range m.polls {
+				if p == nil {
+					continue
+				}
+				if strings.Contains(p.OptionMetaJSON, fid) {
+					stillUsed = true
+					break
+				}
+				for _, opt := range p.Options {
+					if strings.Contains(opt.MediaJSON, fid) {
+						stillUsed = true
+						break
+					}
+				}
+				if stillUsed {
+					break
+				}
+			}
+		}
 		if stillUsed {
 			continue
 		}

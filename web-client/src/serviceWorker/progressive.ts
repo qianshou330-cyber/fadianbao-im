@@ -29,7 +29,99 @@ const MAX_END_TO_CACHE = 2 * MB - 1; // We only cache the first 2 MB of each fil
 const PART_TIMEOUT = 60000;
 const CLIENT_CHECK_INTERVAL = 3000;
 
+export const FDB_SW_POLICY_CACHE = 'fdb-sw-policy';
+export const FDB_SW_POLICY_URL = '/__fdb_media_cache_disabled';
+
 const requestStates = new Map<string, RequestStates>();
+let swMediaCacheDisabled: boolean | undefined;
+let swPolicyEpoch = 0;
+
+function getSwCacheStorage(): CacheStorage | undefined {
+  if (typeof self !== 'undefined' && self.caches) return self.caches;
+  if (typeof caches !== 'undefined') return caches;
+  return undefined;
+}
+
+export function isProgressiveMediaCacheDisabled(): boolean {
+  return Boolean(swMediaCacheDisabled);
+}
+
+export function resetProgressiveMediaCachePolicyForTest(): void {
+  swMediaCacheDisabled = undefined;
+  swPolicyEpoch += 1;
+}
+
+async function persistSwMediaCacheDisabled(disabled: boolean): Promise<void> {
+  const cacheStorage = getSwCacheStorage();
+  if (!cacheStorage || typeof cacheStorage.open !== 'function') return;
+  try {
+    const cache = await cacheStorage.open(FDB_SW_POLICY_CACHE);
+    if (!cache) return;
+    if (disabled) {
+      await cache.put(
+        FDB_SW_POLICY_URL,
+        new Response('1', { headers: { 'Content-Type': 'text/plain' } }),
+      );
+    } else {
+      await cache.delete(FDB_SW_POLICY_URL);
+    }
+  } catch {
+    // ignore CacheStorage policy errors
+  }
+}
+
+export async function loadProgressiveMediaCacheDisabled(): Promise<boolean> {
+  if (swMediaCacheDisabled !== undefined) {
+    return swMediaCacheDisabled;
+  }
+  const epochAtStart = swPolicyEpoch;
+  const cacheStorage = getSwCacheStorage();
+  if (!cacheStorage || typeof cacheStorage.open !== 'function') {
+    return false;
+  }
+  try {
+    const cache = await cacheStorage.open(FDB_SW_POLICY_CACHE);
+    const matched = cache ? await cache.match(FDB_SW_POLICY_URL) : undefined;
+    const disabled = Boolean(matched);
+    if (swPolicyEpoch === epochAtStart && swMediaCacheDisabled === undefined) {
+      swMediaCacheDisabled = disabled;
+    }
+    return swMediaCacheDisabled ?? disabled;
+  } catch {
+    // Fail closed if policy bucket cannot be read
+    return true;
+  }
+}
+
+export async function clearProgressiveMediaCaches(): Promise<void> {
+  const cacheStorage = getSwCacheStorage();
+  if (!cacheStorage || typeof cacheStorage.keys !== 'function') return;
+  try {
+    const names = await cacheStorage.keys();
+    const targets = names.filter((name) => (
+      name === MEDIA_PROGRESSIVE_CACHE_NAME
+      || name.startsWith(`${MEDIA_PROGRESSIVE_CACHE_NAME}_`)
+      || name.startsWith('tt-media')
+    ));
+    await Promise.all(targets.map((name) => cacheStorage.delete(name).catch(() => false)));
+  } catch {
+    // ignore CacheStorage errors
+  }
+}
+
+export function handleProgressiveMessage(event: ExtendableMessageEvent) {
+  if (event.data?.type !== 'setMediaCacheEnabled') return;
+  const enabled = Boolean(event.data.enabled);
+  swPolicyEpoch += 1;
+  swMediaCacheDisabled = !enabled;
+  const tasks: Promise<unknown>[] = [persistSwMediaCacheDisabled(!enabled)];
+  if (!enabled) {
+    tasks.push(clearProgressiveMediaCaches());
+  }
+  if (typeof event.waitUntil === 'function') {
+    event.waitUntil(Promise.all(tasks));
+  }
+}
 
 export async function respondForProgressive(e: FetchEvent) {
   const { url } = e.request;
@@ -67,11 +159,16 @@ export async function respondForProgressive(e: FetchEvent) {
     }
   }
 
-  const hasPasscode = await loadPasscodeMeta().then(Boolean).catch(() => true);
+  const [hasPasscode, isMediaCacheDisabled] = await Promise.all([
+    loadPasscodeMeta().then(Boolean).catch(() => true),
+    loadProgressiveMediaCacheDisabled(),
+  ]);
   parsedUrl.searchParams.set('start', String(start));
   parsedUrl.searchParams.set('end', String(end));
   const cacheKey = parsedUrl.href;
-  const [cachedArrayBuffer, cachedHeaders] = !MEDIA_PROGRESSIVE_CACHE_DISABLED && !hasPasscode
+  const [cachedArrayBuffer, cachedHeaders] = !MEDIA_PROGRESSIVE_CACHE_DISABLED
+    && !isMediaCacheDisabled
+    && !hasPasscode
     ? await fetchFromCache(accountSlot, cacheKey) : [];
 
   if (DEBUG) {
@@ -148,12 +245,14 @@ export async function respondForProgressive(e: FetchEvent) {
 
   if (
     !MEDIA_PROGRESSIVE_CACHE_DISABLED
+    && !isMediaCacheDisabled
+    && !swMediaCacheDisabled
     && !hasPasscode
     && partSize <= MEDIA_CACHE_MAX_BYTES
     && end < MAX_END_TO_CACHE
   ) {
     await requestPasscodeStateLock(async () => {
-      if (await loadPasscodeMeta()) return;
+      if (await loadProgressiveMediaCacheDisabled() || await loadPasscodeMeta()) return;
       await saveToCache(accountSlot, cacheKey, arrayBufferPart, headers);
     });
   }

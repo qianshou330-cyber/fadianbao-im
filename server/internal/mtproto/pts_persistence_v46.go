@@ -722,7 +722,7 @@ func (g *Gateway) isAuditHiddenForViewer(
 		return true
 	}
 	if audit.ChannelType == models.ChannelTypeGroup && audit.FromUID != viewerUID {
-		if grp, gErr := g.store.GetGroup(ctx, audit.ChannelID); gErr == nil && grp != nil && grp.PreHistoryHidden && grp.OwnerUID != viewerUID {
+		if grp, gErr := g.store.GetGroup(ctx, audit.ChannelID); gErr == nil && grp != nil && grp.PreHistoryHidden && !grp.IsActiveOwner(viewerUID) {
 			isSysAdmin := false
 			if u, uErr := g.store.GetUserByUID(ctx, viewerUID); uErr == nil && u != nil && models.IsAdminRole(u.Role) {
 				isSysAdmin = true

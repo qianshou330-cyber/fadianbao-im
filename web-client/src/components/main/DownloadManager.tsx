@@ -131,7 +131,7 @@ const DownloadManager = ({
           url.searchParams.delete('token');
           const isSwDownloadRoute = url.origin === window.location.origin && url.pathname.includes('/download/');
           if (isSwDownloadRoute) {
-            url.searchParams.set('filename', encodeURIComponent(filename));
+            url.searchParams.set('filename', filename);
             const signedUrl = await mediaLoader.signDownloadUrl(url.toString());
             const downloadWindow = signedUrl ? window.open(signedUrl) : undefined;
 

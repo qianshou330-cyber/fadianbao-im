@@ -139,7 +139,7 @@ func (m *MemoryStore) FindFirstMessageAfterDateForViewer(_ context.Context, view
 			hasClear = true
 		}
 		if channelType == models.ChannelTypeGroup && !viewerIsAdmin {
-			if grp := m.groups[channelID]; grp != nil && grp.PreHistoryHidden && grp.OwnerUID != viewerUID {
+			if grp := m.groups[channelID]; grp != nil && grp.PreHistoryHidden && !grp.IsActiveOwner(viewerUID) {
 				if roles := m.groupMemberRoles[channelID]; roles[viewerUID] != "admin" {
 					if jm := m.groupMemberJoinedAt[channelID]; jm != nil {
 						if jt, ok := jm[viewerUID]; ok && !jt.IsZero() {

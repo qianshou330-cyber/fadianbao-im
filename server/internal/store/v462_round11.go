@@ -97,7 +97,7 @@ func sqlPreHistoryVisibleCond(viewerParam string) string {
 			WHERE g.group_id = m.channel_id
 			  AND (
 				NOT COALESCE(g.pre_history_hidden, FALSE)
-				OR g.owner_uid = %s
+				OR (g.owner_uid = %s AND COALESCE(g.pending_creator_uid, '') = '')
 				OR EXISTS (
 					SELECT 1 FROM group_members gm
 					WHERE gm.group_id = g.group_id
@@ -133,7 +133,7 @@ func (m *MemoryStore) isHiddenForViewerLocked(viewerUID, channelID string, msg *
 		}
 	}
 	if msg.ChannelType == models.ChannelTypeGroup && !viewerIsAdmin && msg.FromUID != viewerUID {
-		if g := m.groups[msg.ChannelID]; g != nil && g.PreHistoryHidden && g.OwnerUID != viewerUID {
+		if g := m.groups[msg.ChannelID]; g != nil && g.PreHistoryHidden && !g.IsActiveOwner(viewerUID) {
 			isMember := false
 			if mems := m.groupMemberSet[msg.ChannelID]; mems != nil {
 				_, isMember = mems[viewerUID]

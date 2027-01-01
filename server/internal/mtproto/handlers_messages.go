@@ -2582,7 +2582,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		visibleUIDs := make([]string, 0, len(memberUIDs))
 		for _, mUID := range memberUIDs {
 			if !allowViewMembers && mUID != me.UID {
-				if mUID != grp.OwnerUID && !g.store.IsGroupAdminOrOwner(r.ctx, grp.GroupID, mUID) {
+				if !grp.IsActiveOwner(mUID) && !g.store.IsGroupAdminOrOwner(r.ctx, grp.GroupID, mUID) {
 					continue
 				}
 			}
@@ -2662,7 +2662,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			}
 		case *tg.ChannelParticipantsAdmins:
 			for _, mUID := range visibleUIDs {
-				isAdm := mUID == grp.OwnerUID || g.store.IsGroupAdminOrOwner(r.ctx, grp.GroupID, mUID)
+				isAdm := grp.IsActiveOwner(mUID) || g.store.IsGroupAdminOrOwner(r.ctx, grp.GroupID, mUID)
 				if !isAdm {
 					if info, _ := g.store.GetGroupMemberInfo(r.ctx, grp.GroupID, mUID); info != nil && (info.Role == "owner" || info.Role == "admin") {
 						isAdm = true
@@ -5325,7 +5325,7 @@ func (g *Gateway) checkCanSendBase(ctx context.Context, me *models.User, rp *res
 		if !g.store.IsGroupMember(ctx, rp.TargetID, me.UID) {
 			return tgerr.New(403, "CHANNEL_PRIVATE")
 		}
-		isMgr := grp.OwnerUID == me.UID || adminBypass || g.store.IsGroupAdminOrOwner(ctx, rp.TargetID, me.UID)
+		isMgr := grp.IsActiveOwner(me.UID) || adminBypass || g.store.IsGroupAdminOrOwner(ctx, rp.TargetID, me.UID)
 		if grp.Kind == models.GroupKindChannel {
 			if !isMgr || !g.hasGroupAdminRight(ctx, grp, me, "post_messages") {
 				return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
@@ -5385,7 +5385,7 @@ func (g *Gateway) checkAndConsumeSlowMode(ctx context.Context, me *models.User, 
 	}
 	settings, _ := g.store.GetSettings(ctx)
 	adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
-	if grp.OwnerUID == me.UID || adminBypass || g.store.IsGroupAdminOrOwner(ctx, rp.TargetID, me.UID) {
+	if grp.IsActiveOwner(me.UID) || adminBypass || g.store.IsGroupAdminOrOwner(ctx, rp.TargetID, me.UID) {
 		return nil
 	}
 	if g.apiSrv != nil {
@@ -5465,7 +5465,7 @@ func (g *Gateway) checkGroupEditAllowed(ctx context.Context, me *models.User, gr
 	if !models.IsAdminRole(me.Role) && (!g.store.IsGroupMember(ctx, groupID, me.UID) || g.store.IsGroupBanned(ctx, groupID, me.UID)) {
 		return tgerr.New(403, "CHANNEL_PRIVATE")
 	}
-	if grp.OwnerUID == me.UID || adminBypass || g.store.IsGroupAdminOrOwner(ctx, groupID, me.UID) {
+	if grp.IsActiveOwner(me.UID) || adminBypass || g.store.IsGroupAdminOrOwner(ctx, groupID, me.UID) {
 		return nil
 	}
 	if grp.IsMutedAll {
@@ -5550,7 +5550,7 @@ func (g *Gateway) checkGroupGranularMediaAllowed(ctx context.Context, me *models
 	if err != nil || grp == nil {
 		return nil
 	}
-	if grp.OwnerUID == me.UID || adminBypass || g.store.IsGroupAdminOrOwner(ctx, rp.TargetID, me.UID) {
+	if grp.IsActiveOwner(me.UID) || adminBypass || g.store.IsGroupAdminOrOwner(ctx, rp.TargetID, me.UID) {
 		return nil
 	}
 	checkBR := func(br tg.ChatBannedRights) error {
@@ -7419,7 +7419,9 @@ func extractOSSStorageKeyFromURLMT(rawURL string) string {
 		return ""
 	}
 	p := parsed.Path
-	if !strings.HasPrefix(p, "/oss-media/") {
+	if !strings.HasPrefix(p, "/oss-media/") ||
+		!strings.HasPrefix(parsed.EscapedPath(), "/oss-media/") ||
+		(parsed.RawPath != "" && !strings.HasPrefix(parsed.RawPath, "/oss-media/")) {
 		return ""
 	}
 	rest := strings.TrimPrefix(p, "/oss-media/")
@@ -12740,10 +12742,48 @@ func (g *Gateway) resolveAndAuthorizeScheduledPollEx(
 	if targetChannelType == models.ChannelTypePerson && targetCanonChID != "" && !strings.HasPrefix(targetCanonChID, "p:") {
 		targetCanonChID = auditChannelKey(me.UID, targetCanonChID, models.ChannelTypePerson)
 	}
-	topPollID := strings.TrimSpace(firstNonEmptyString(payload["poll_id"]))
+	topPollID := ""
+	var pm map[string]any
+	seenPoll := false
+	seenPollID := false
+	for k, v := range payload {
+		folded := models.FoldJSONKeyASCII(k)
+		if folded == "poll_id" {
+			if seenPollID || k != "poll_id" {
+				return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+			}
+			seenPollID = true
+			if s := strings.TrimSpace(firstNonEmptyString(v)); s != "" {
+				topPollID = s
+			}
+		} else if folded == "poll" {
+			if seenPoll || k != "poll" {
+				return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+			}
+			seenPoll = true
+			if v != nil {
+				m, ok := v.(map[string]any)
+				if !ok {
+					return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+				}
+				pm = m
+			}
+		}
+	}
 	nestedPollID := ""
-	if pm, ok := payload["poll"].(map[string]any); ok && pm != nil {
-		nestedPollID = strings.TrimSpace(firstNonEmptyString(pm["poll_id"]))
+	if pm != nil {
+		seenNestedPollID := false
+		for k, v := range pm {
+			if models.FoldJSONKeyASCII(k) == "poll_id" {
+				if seenNestedPollID || k != "poll_id" {
+					return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+				}
+				seenNestedPollID = true
+				if s := strings.TrimSpace(firstNonEmptyString(v)); s != "" {
+					nestedPollID = s
+				}
+			}
+		}
 	}
 	if topPollID != "" && nestedPollID != "" && topPollID != nestedPollID {
 		return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
@@ -12831,8 +12871,19 @@ func (g *Gateway) resolveAndAuthorizeScheduledPollEx(
 			}
 		}
 		srcPoll = p
-	} else if pm, ok := payload["poll"].(map[string]any); ok && pm != nil {
-		rawOptMeta := strings.TrimSpace(firstNonEmptyString(pm["option_meta_json"]))
+	} else if pm != nil {
+		hasRawOptMeta := false
+		for k, v := range pm {
+			if models.FoldJSONKeyASCII(k) == "option_meta_json" && v != nil {
+				sv, ok := v.(string)
+				if !ok {
+					return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
+				}
+				if trimmed := strings.TrimSpace(sv); trimmed != "" && trimmed != "{}" {
+					hasRawOptMeta = true
+				}
+			}
+		}
 		parsed, errCode, err := api.ValidateAndNormalizeInlinePoll(pm, api.MaxPollOptions)
 		if err != nil {
 			if errCode == "MESSAGE_TOO_LONG" {
@@ -12840,8 +12891,11 @@ func (g *Gateway) resolveAndAuthorizeScheduledPollEx(
 			}
 			return nil, tgerr.New(400, "MESSAGE_POLL_INVALID")
 		}
-		if rawOptMeta != "" && rawOptMeta != "{}" && !allowPollExt {
+		if hasRawOptMeta && !allowPollExt {
 			return nil, tgerr.New(403, "POLL_EXTENSIONS_DISABLED_BY_ADMIN")
+		}
+		if err := g.authorizeScheduledInlinePollMedia(ctx, me, parsed); err != nil {
+			return nil, err
 		}
 		srcPoll = parsed
 	}
@@ -12852,6 +12906,322 @@ func (g *Gateway) resolveAndAuthorizeScheduledPollEx(
 		return nil, tgerr.New(403, "POLL_EXTENSIONS_DISABLED_BY_ADMIN")
 	}
 	return srcPoll, nil
+}
+
+func isStrictLowercasePollMediaKeyMT(folded string) bool {
+	switch folded {
+	case "media_json", "option_meta_json", "entities_json", "entities",
+		"media", "items", "attachments", "options", "poll", "poll_id", "link_preview",
+		"file_id", "media_file_id", "video_file_id", "thumb_file_id", "sticker_id", "gif_id",
+		"url", "media_url", "thumb_url", "preview_url", "display_url", "poster_url",
+		"avatar_url", "avatar_video_url", "image_file_id", "image_url":
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *Gateway) authorizeScheduledInlinePollMedia(ctx context.Context, me *models.User, p *models.Poll) error {
+	if g == nil || g.store == nil || p == nil {
+		return nil
+	}
+	const maxScheduledPollMediaNestDepth = 6
+	inspectMediaURL := func(raw string, out map[string]struct{}) error {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return nil
+		}
+		fid := ""
+		if strings.Contains(s, "/") {
+			fid = extractMediaFileIDFromURL(s)
+		}
+		ossKey := extractOSSStorageKeyFromURLMT(s)
+		hasMediaMarker, hasOSSMarker, malformedPath := models.DetectLocalMediaURLMarkers(s)
+		hasMediaMarker = hasMediaMarker || fid != ""
+		hasOSSMarker = hasOSSMarker || ossKey != ""
+
+		// Fail-closed admission guard mirroring REST authorizeMediaRefForScheduled:
+		// reject dual-marker URLs, malformed/prefixed/encoded/bogus-variant /api/v1/media/ URLs
+		// (immune to ?x=%ZZ / #%ZZ query/fragment poisoning), and malformed or unresolved /oss-media/ URLs.
+		if hasMediaMarker && hasOSSMarker {
+			return tgerr.New(403, "CHAT_FORBIDDEN")
+		}
+		if hasMediaMarker {
+			if fid == "" || malformedPath {
+				return tgerr.New(403, "CHAT_FORBIDDEN")
+			}
+			out[fid] = struct{}{}
+			return nil
+		}
+		if hasOSSMarker {
+			if ossKey == "" || malformedPath {
+				return tgerr.New(403, "CHAT_FORBIDDEN")
+			}
+			mf, err := g.store.GetMediaFileByStorageKey(ctx, ossKey)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return tgerr.New(500, "INTERNAL")
+			}
+			if mf != nil {
+				out[mf.FileID] = struct{}{}
+				return nil
+			}
+			if me == nil || !models.IsAdminRole(me.Role) {
+				return tgerr.New(403, "CHAT_FORBIDDEN")
+			}
+			return nil
+		}
+		if !strings.Contains(s, "/") && !strings.ContainsAny(s, " \t\r\n?#\\:") && len(s) >= 6 {
+			if mf, err := g.store.GetMediaFile(ctx, s); err == nil && mf != nil {
+				out[mf.FileID] = struct{}{}
+			}
+		}
+		return nil
+	}
+
+	hasNonCanonicalKey := false
+	var collectFromVal func(v any, depth int, out map[string]struct{}) error
+	collectFromVal = func(v any, depth int, out map[string]struct{}) error {
+		if v == nil {
+			return nil
+		}
+		if depth > maxScheduledPollMediaNestDepth {
+			return tgerr.New(400, "MEDIA_INVALID")
+		}
+		switch typed := v.(type) {
+		case map[string]any:
+			seenFolded := make(map[string]bool, len(typed))
+			for k, val := range typed {
+				folded := models.FoldJSONKeyASCII(k)
+				if seenFolded[folded] {
+					hasNonCanonicalKey = true
+				}
+				seenFolded[folded] = true
+				if isStrictLowercasePollMediaKeyMT(folded) && k != folded {
+					hasNonCanonicalKey = true
+				} else if folded == "link_url" && !models.IsPureASCII(k) {
+					hasNonCanonicalKey = true
+				}
+				if val == nil {
+					continue
+				}
+				switch folded {
+				case "file_id", "media_file_id", "video_file_id", "thumb_file_id":
+					if s, ok := val.(string); ok {
+						if fid := strings.TrimSpace(s); fid != "" {
+							hasMediaMarker, hasOSSMarker, malformedPath := models.DetectLocalMediaURLMarkers(fid)
+							urlFID := ""
+							if strings.Contains(fid, "/") {
+								urlFID = extractMediaFileIDFromURL(fid)
+							}
+							if hasMediaMarker || hasOSSMarker || malformedPath || urlFID != "" || extractOSSStorageKeyFromURLMT(fid) != "" {
+								if err := inspectMediaURL(fid, out); err != nil {
+									return err
+								}
+							} else {
+								out[fid] = struct{}{}
+							}
+						}
+					}
+				case "sticker_id", "gif_id":
+					if s, ok := val.(string); ok {
+						if tok := strings.TrimSpace(s); tok != "" {
+							if err := inspectMediaURL(tok, out); err != nil {
+								return err
+							}
+							if !strings.Contains(tok, "/") && !strings.ContainsAny(tok, " \t\r\n?#\\:") {
+								if mf, err := g.store.GetMediaFile(ctx, tok); err == nil && mf != nil {
+									out[mf.FileID] = struct{}{}
+								}
+							}
+						}
+					}
+				case "url", "media_url", "thumb_url", "preview_url", "display_url", "poster_url", "avatar_url", "avatar_video_url":
+					if s, ok := val.(string); ok {
+						if err := inspectMediaURL(s, out); err != nil {
+							return err
+						}
+					}
+				case "media_json":
+					rawMJ, ok := val.(string)
+					if !ok {
+						return tgerr.New(400, "MEDIA_INVALID")
+					}
+					if strings.TrimSpace(rawMJ) != "" {
+						var sub any
+						if err := json.Unmarshal([]byte(rawMJ), &sub); err != nil || sub == nil {
+							return tgerr.New(400, "MEDIA_INVALID")
+						}
+						if err := collectFromVal(sub, depth+1, out); err != nil {
+							return err
+						}
+					}
+				case "option_meta_json":
+					rawOM, ok := val.(string)
+					if !ok {
+						return tgerr.New(400, "MEDIA_INVALID")
+					}
+					if trimmed := strings.TrimSpace(rawOM); trimmed != "" && trimmed != "{}" {
+						var subMeta map[string]map[string]any
+						if err := json.Unmarshal([]byte(trimmed), &subMeta); err != nil || subMeta == nil {
+							return tgerr.New(400, "MEDIA_INVALID")
+						}
+						for _, subEntry := range subMeta {
+							if subEntry == nil {
+								return tgerr.New(400, "MEDIA_INVALID")
+							}
+							if err := collectFromVal(subEntry, depth+1, out); err != nil {
+								return err
+							}
+						}
+					}
+				case "options":
+					rawOpts, ok := val.([]any)
+					if !ok {
+						return tgerr.New(400, "MEDIA_INVALID")
+					}
+					if err := collectFromVal(rawOpts, depth+1, out); err != nil {
+						return err
+					}
+				case "poll":
+					pollMap, ok := val.(map[string]any)
+					if !ok {
+						return tgerr.New(400, "MEDIA_INVALID")
+					}
+					if err := collectFromVal(pollMap, depth+1, out); err != nil {
+						return err
+					}
+				case "items", "media", "attachments":
+					if err := collectFromVal(val, depth+1, out); err != nil {
+						return err
+					}
+				case "link_preview":
+					if lpMap, ok := val.(map[string]any); ok && lpMap != nil {
+						seenLP := make(map[string]bool, len(lpMap))
+						for lk, lv := range lpMap {
+							lpFolded := models.FoldJSONKeyASCII(lk)
+							if seenLP[lpFolded] {
+								hasNonCanonicalKey = true
+							}
+							seenLP[lpFolded] = true
+							if (lpFolded == "image_file_id" || lpFolded == "image_url") && lk != lpFolded {
+								hasNonCanonicalKey = true
+							}
+							if s, okS := lv.(string); okS && strings.TrimSpace(s) != "" {
+								trimmed := strings.TrimSpace(s)
+								if lpFolded == "image_file_id" {
+									hasMediaMarker, hasOSSMarker, malformedPath := models.DetectLocalMediaURLMarkers(trimmed)
+									urlFID := ""
+									if strings.Contains(trimmed, "/") {
+										urlFID = extractMediaFileIDFromURL(trimmed)
+									}
+									if hasMediaMarker || hasOSSMarker || malformedPath || urlFID != "" || extractOSSStorageKeyFromURLMT(trimmed) != "" {
+										if err := inspectMediaURL(trimmed, out); err != nil {
+											return err
+										}
+									} else {
+										out[trimmed] = struct{}{}
+									}
+								} else if lpFolded == "image_url" {
+									if err := inspectMediaURL(trimmed, out); err != nil {
+										return err
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		case []any:
+			for _, elem := range typed {
+				if err := collectFromVal(elem, depth+1, out); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	fileIDs := make(map[string]struct{})
+	if trimmed := strings.TrimSpace(p.OptionMetaJSON); trimmed != "" && trimmed != "{}" {
+		var meta map[string]map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &meta); err != nil || meta == nil {
+			return tgerr.New(400, "MEDIA_INVALID")
+		}
+		for _, entry := range meta {
+			if entry == nil {
+				return tgerr.New(400, "MEDIA_INVALID")
+			}
+			if err := collectFromVal(entry, 0, fileIDs); err != nil {
+				return err
+			}
+		}
+	}
+	for _, opt := range p.Options {
+		if trimmed := strings.TrimSpace(opt.MediaJSON); trimmed != "" {
+			var sub any
+			if err := json.Unmarshal([]byte(trimmed), &sub); err != nil || sub == nil {
+				return tgerr.New(400, "MEDIA_INVALID")
+			}
+			if err := collectFromVal(sub, 0, fileIDs); err != nil {
+				return err
+			}
+		}
+	}
+	if len(fileIDs) == 0 {
+		if hasNonCanonicalKey {
+			return tgerr.New(400, "MEDIA_INVALID")
+		}
+		return nil
+	}
+	if me == nil || me.UID == "" {
+		return tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+	}
+	isAdmin := models.IsAdminRole(me.Role)
+	settings, sErr := g.store.GetSettings(ctx)
+	if sErr != nil {
+		return tgerr.New(500, "INTERNAL")
+	}
+	adminBypass := isAdmin && settings.AdminBypassFlags
+	for fid := range fileIDs {
+		mf, mErr := g.store.GetMediaFile(ctx, fid)
+		if mErr != nil || mf == nil {
+			if mErr != nil && !errors.Is(mErr, store.ErrNotFound) {
+				return tgerr.New(500, "INTERNAL")
+			}
+			if !isAdmin {
+				return tgerr.New(403, "CHAT_FORBIDDEN")
+			}
+			continue
+		}
+		if ttlErr := g.checkTTLMediaReuseBlocked(ctx, fid); ttlErr != nil {
+			return ttlErr
+		}
+		isUploader := mf.UploaderUID != "" && mf.UploaderUID == me.UID
+		if !isUploader && !isAdmin {
+			canAccess, cErr := g.store.CanUserAccessMediaFile(ctx, me.UID, fid)
+			if cErr != nil {
+				return tgerr.New(500, "INTERNAL")
+			}
+			if !canAccess {
+				return tgerr.New(403, "CHAT_FORBIDDEN")
+			}
+		}
+		if !adminBypass {
+			if settings.Features.GlobalProtectContent && !isUploader {
+				return tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+			}
+			protected, pErr := g.store.IsMediaFileProtectedForUser(ctx, me.UID, fid)
+			if pErr != nil {
+				return tgerr.New(500, "INTERNAL")
+			}
+			if protected {
+				return tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+			}
+		}
+	}
+	if hasNonCanonicalKey {
+		return tgerr.New(400, "MEDIA_INVALID")
+	}
+	return nil
 }
 
 func (g *Gateway) clonePollForNewMessage(

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -56,26 +57,86 @@ func escapeLikePattern(s string) string {
 	return r.Replace(s)
 }
 
-// extractMediaFileIDFromStoreURL extracts the exact <file_id> segment from a local /api/v1/media/<id> URL
-// (stripping query/fragment first so /api/v1/media/<id> embedded in ?query or #fragment of a non-media URL
-// can never grant media access, then stripping trailing variant paths like /m, /x, /poster, /orig, /raw).
-// Non-/api/v1/media/ strings (including bare tokens or external URLs) return "" to prevent URL-field spoofing.
+func isValidMediaVariantSegmentStore(seg string) bool {
+	switch strings.ToLower(strings.TrimSpace(seg)) {
+	case "", "orig", "m", "x", "s", "l", "thumb", "poster", "preview", "raw", "faststart":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasUnsafeURLCharsOrTraversalStore(raw string, parsed *url.URL) bool {
+	if raw == "" || parsed == nil {
+		return true
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < 0x20 || c == 0x7f || c == '\\' {
+			return true
+		}
+	}
+	if parsed.Opaque != "" {
+		return true
+	}
+	if parsed.Scheme != "" {
+		if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+			return true
+		}
+		if parsed.Host == "" {
+			return true
+		}
+	} else if parsed.Host != "" {
+		// Reject protocol-relative //host/... URLs.
+		return true
+	}
+	escPath := strings.ToLower(parsed.EscapedPath())
+	if strings.Contains(escPath, "%2e") || strings.Contains(escPath, "%2f") || strings.Contains(escPath, "%5c") {
+		return true
+	}
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// extractMediaFileIDFromStoreURL strictly extracts the <file_id> segment from a path-anchored
+// /api/v1/media/<id>[/<validVariant>] URL using url.Parse, matching api.parseStrictMediaURLAPI
+// and mtproto.extractMediaFileIDFromURL 1:1 (eliminating /prefix/api/v1/media/, bogus variant,
+// traversal, backslash, and control-char parser differentials).
 func extractMediaFileIDFromStoreURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	if q := strings.IndexAny(s, "?#"); q >= 0 {
-		s = s[:q]
+	parsed, err := url.Parse(s)
+	if err != nil || hasUnsafeURLCharsOrTraversalStore(s, parsed) {
+		return ""
 	}
-	if idx := strings.Index(s, "/api/v1/media/"); idx >= 0 {
-		rest := s[idx+len("/api/v1/media/"):]
-		if sep := strings.IndexByte(rest, '/'); sep >= 0 {
-			rest = rest[:sep]
-		}
-		return strings.TrimSpace(rest)
+	p := parsed.Path
+	if !strings.HasPrefix(p, "/api/v1/media/") ||
+		!strings.HasPrefix(parsed.EscapedPath(), "/api/v1/media/") ||
+		(parsed.RawPath != "" && !strings.HasPrefix(parsed.RawPath, "/api/v1/media/")) {
+		return ""
 	}
-	return ""
+	rest := strings.TrimPrefix(p, "/api/v1/media/")
+	if rest == "" || strings.HasPrefix(rest, "/") {
+		return ""
+	}
+	segs := strings.Split(rest, "/")
+	if len(segs) > 2 {
+		return ""
+	}
+	fid := strings.TrimSpace(segs[0])
+	if fid == "" || fid == "." || fid == ".." || strings.ContainsAny(fid, " \t\r\n?#\\") {
+		return ""
+	}
+	if len(segs) == 2 && !isValidMediaVariantSegmentStore(segs[1]) {
+		return ""
+	}
+	return fid
 }
 
 // stickerPackItemsReferenceFileID verifies that a sticker pack's JSON items strictly reference fileID
@@ -105,8 +166,103 @@ func mediaMapReferencesFileID(obj map[string]any, fileID string) bool {
 			return true
 		}
 	}
-	for _, k := range []string{"url", "media_url", "thumb_url", "preview_url", "poster_url", "avatar_url", "avatar_video_url"} {
+	for _, k := range []string{"url", "media_url", "thumb_url", "preview_url", "display_url", "poster_url", "avatar_url", "avatar_video_url"} {
 		if v, ok := obj[k].(string); ok && extractMediaFileIDFromStoreURL(v) == fileID {
+			return true
+		}
+	}
+	return false
+}
+
+const maxStoreMediaNestDepth = 6
+
+func nestedMediaValueReferencesFileID(v any, fileID string, depth int) bool {
+	if v == nil || fileID == "" || depth > maxStoreMediaNestDepth {
+		return false
+	}
+	switch typed := v.(type) {
+	case map[string]any:
+		if mediaMapReferencesFileID(typed, fileID) {
+			return true
+		}
+		for _, subKey := range []string{"items", "media", "attachments"} {
+			if subVal, ok := typed[subKey]; ok && nestedMediaValueReferencesFileID(subVal, fileID, depth+1) {
+				return true
+			}
+		}
+		if rawMJ, ok := typed["media_json"].(string); ok && strings.TrimSpace(rawMJ) != "" {
+			if pollOptionMediaValueReferencesFileIDDepth(rawMJ, fileID, depth+1) {
+				return true
+			}
+		}
+	case []any:
+		for _, elem := range typed {
+			if nestedMediaValueReferencesFileID(elem, fileID, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// welcomePayloadReferencesFileID strictly inspects structured media keys inside a welcome message payload_json
+// (never matching plain text/caption substrings).
+func welcomePayloadReferencesFileID(payloadJSON, fileID string) bool {
+	if fileID == "" || !strings.Contains(payloadJSON, fileID) {
+		return false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil || payload == nil {
+		return false
+	}
+	return nestedMediaValueReferencesFileID(payload, fileID, 0)
+}
+
+// pollOptionMediaValueReferencesFileID strictly inspects structured media keys inside a single poll option media_json.
+func pollOptionMediaValueReferencesFileID(rawMediaJSON, fileID string) bool {
+	return pollOptionMediaValueReferencesFileIDDepth(rawMediaJSON, fileID, 0)
+}
+
+func pollOptionMediaValueReferencesFileIDDepth(rawMediaJSON, fileID string, depth int) bool {
+	if fileID == "" || depth > maxStoreMediaNestDepth || !strings.Contains(rawMediaJSON, fileID) {
+		return false
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(rawMediaJSON), &parsed); err != nil || parsed == nil {
+		return false
+	}
+	return nestedMediaValueReferencesFileID(parsed, fileID, depth)
+}
+
+// pollOptionMetaReferencesFileID strictly inspects structured media keys inside polls.option_meta_json.
+func pollOptionMetaReferencesFileID(optionMetaJSON, fileID string) bool {
+	if fileID == "" || !strings.Contains(optionMetaJSON, fileID) {
+		return false
+	}
+	var meta map[string]map[string]any
+	if err := json.Unmarshal([]byte(optionMetaJSON), &meta); err != nil || len(meta) == 0 {
+		return false
+	}
+	for _, entry := range meta {
+		if entry == nil {
+			continue
+		}
+		if nestedMediaValueReferencesFileID(entry, fileID, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func pollReferencesMediaFile(p *models.Poll, fileID string) bool {
+	if p == nil || fileID == "" {
+		return false
+	}
+	if pollOptionMetaReferencesFileID(p.OptionMetaJSON, fileID) {
+		return true
+	}
+	for _, opt := range p.Options {
+		if pollOptionMediaValueReferencesFileID(opt.MediaJSON, fileID) {
 			return true
 		}
 	}
@@ -135,12 +291,15 @@ func auditMessageReferencesMediaFile(msg *models.AuditMessage, fileID string) bo
 		return true
 	}
 	for _, arrKey := range []string{"items", "media", "attachments"} {
-		rawArr, ok := payload[arrKey].([]any)
-		if !ok {
-			continue
-		}
-		for _, elem := range rawArr {
-			if m, ok := elem.(map[string]any); ok && mediaMapReferencesFileID(m, fileID) {
+		switch typed := payload[arrKey].(type) {
+		case []any:
+			for _, elem := range typed {
+				if m, ok := elem.(map[string]any); ok && mediaMapReferencesFileID(m, fileID) {
+					return true
+				}
+			}
+		case map[string]any:
+			if mediaMapReferencesFileID(typed, fileID) {
 				return true
 			}
 		}
@@ -196,7 +355,7 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 				_, isMember = mems[uid]
 			}
 			if isMember {
-				if grp != nil && grp.PreHistoryHidden && grp.OwnerUID != uid && msg.FromUID != uid {
+				if grp != nil && grp.PreHistoryHidden && !grp.IsActiveOwner(uid) && msg.FromUID != uid {
 					if roles := m.groupMemberRoles[msg.ChannelID]; roles == nil || (roles[uid] != "admin" && roles[uid] != "owner") {
 						if jm := m.groupMemberJoinedAt[msg.ChannelID]; jm != nil {
 							if joinedAt, ok := jm[uid]; ok && !joinedAt.IsZero() && msg.CreatedAt.Before(joinedAt) {
@@ -307,6 +466,72 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 			if extractMediaFileIDFromStoreURL(u) == fileID {
 				return true, nil
 			}
+		}
+	}
+	// SRV-R31-08: Check group welcome message structured media references (member or public group, never banned).
+	for gid, seqMap := range m.groupWelcomeMessages {
+		if len(seqMap) == 0 {
+			continue
+		}
+		if banned := m.groupBannedUIDs[gid]; banned != nil {
+			if _, isBanned := banned[uid]; isBanned {
+				continue
+			}
+		}
+		grp := m.groups[gid]
+		isMember := false
+		if mems := m.groupMemberSet[gid]; mems != nil {
+			_, isMember = mems[uid]
+		}
+		if !isMember && (grp == nil || strings.TrimSpace(grp.PublicUsername) == "") {
+			continue
+		}
+		for _, wm := range seqMap {
+			if welcomePayloadReferencesFileID(wm.PayloadJSON, fileID) {
+				return true, nil
+			}
+		}
+	}
+	// SRV-R31-08: Check poll option structured media references (OptionMetaJSON + Options[i].MediaJSON).
+	for _, p := range m.polls {
+		if p == nil || !pollReferencesMediaFile(p, fileID) {
+			continue
+		}
+		if p.ChannelType == models.ChannelTypeGroup {
+			if banned := m.groupBannedUIDs[p.ChannelID]; banned != nil {
+				if _, isBanned := banned[uid]; isBanned {
+					continue
+				}
+			}
+			grp := m.groups[p.ChannelID]
+			isMember := false
+			if mems := m.groupMemberSet[p.ChannelID]; mems != nil {
+				_, isMember = mems[uid]
+			}
+			if isMember {
+				if grp != nil && grp.PreHistoryHidden && !grp.IsActiveOwner(uid) && p.CreatorUID != uid {
+					if roles := m.groupMemberRoles[p.ChannelID]; roles == nil || (roles[uid] != "admin" && roles[uid] != "owner") {
+						if jm := m.groupMemberJoinedAt[p.ChannelID]; jm != nil {
+							if joinedAt, ok := jm[uid]; ok && !joinedAt.IsZero() && p.CreatedAt.Before(joinedAt) {
+								continue
+							}
+						}
+					}
+				}
+				return true, nil
+			}
+			if grp != nil && strings.TrimSpace(grp.PublicUsername) != "" && !grp.PreHistoryHidden {
+				return true, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(p.ChannelID, "p:") {
+			parts := strings.Split(p.ChannelID, ":")
+			if len(parts) == 3 && (parts[1] == uid || parts[2] == uid) {
+				return true, nil
+			}
+		} else if p.CreatorUID == uid || p.ChannelID == uid {
+			return true, nil
 		}
 	}
 	return false, nil
@@ -660,7 +885,7 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 					WHERE gm.group_id = m.channel_id AND gm.user_uid = $5
 					  AND (
 						NOT COALESCE(g.pre_history_hidden, FALSE)
-						OR g.owner_uid = $5
+						OR (g.owner_uid = $5 AND COALESCE(g.pending_creator_uid, '') = '')
 						OR gm.role IN ('owner', 'admin')
 						OR m.from_uid = $5
 						OR m.created_at >= gm.joined_at
@@ -748,6 +973,101 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 			return true, nil
 		}
 	}
+
+	// SRV-R31-08: Check group_welcome_messages.payload_json for active members or non-banned public viewers.
+	wmRows, wmErr := s.pool.Query(ctx, `
+		SELECT wm.payload_json
+		FROM group_welcome_messages wm
+		JOIN groups g ON g.group_id = wm.group_id
+		WHERE wm.payload_json LIKE $1 ESCAPE '\'
+		  AND NOT EXISTS (
+			SELECT 1 FROM jsonb_array_elements_text(COALESCE(NULLIF(g.banned_uids_json, ''), '[]')::jsonb) AS b(uid)
+			WHERE b.uid = $2
+		  )
+		  AND (
+			EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = wm.group_id AND gm.user_uid = $2)
+			OR COALESCE(g.public_username, '') <> ''
+		  )
+		LIMIT 50
+	`, like, uid)
+	if wmErr != nil {
+		return false, wmErr
+	}
+	for wmRows.Next() {
+		var payloadJSON string
+		if sErr := wmRows.Scan(&payloadJSON); sErr != nil {
+			wmRows.Close()
+			return false, sErr
+		}
+		if welcomePayloadReferencesFileID(payloadJSON, fileID) {
+			wmRows.Close()
+			return true, nil
+		}
+	}
+	if rErr := wmRows.Err(); rErr != nil {
+		wmRows.Close()
+		return false, rErr
+	}
+	wmRows.Close()
+
+	// SRV-R31-08: Check polls.option_meta_json (PostgreSQL stores poll option media in polls.option_meta_json,
+	// NOT poll_options which only has poll_id, option_index, option_text).
+	pollRows, pErr := s.pool.Query(ctx, `
+		SELECT p.option_meta_json
+		FROM polls p
+		WHERE p.option_meta_json LIKE $1 ESCAPE '\'
+		  AND (
+			(p.channel_type = 1 AND (p.channel_id LIKE $2 ESCAPE '\' OR p.channel_id LIKE $3 ESCAPE '\' OR p.creator_uid = $4 OR p.channel_id = $4))
+			OR (p.channel_type = 2 AND (
+				EXISTS (
+					SELECT 1 FROM group_members gm
+					JOIN groups g ON g.group_id = gm.group_id
+					WHERE gm.group_id = p.channel_id AND gm.user_uid = $4
+					  AND NOT EXISTS (
+						SELECT 1 FROM jsonb_array_elements_text(COALESCE(NULLIF(g.banned_uids_json, ''), '[]')::jsonb) AS b(uid)
+						WHERE b.uid = $4
+					  )
+					  AND (
+						NOT COALESCE(g.pre_history_hidden, FALSE)
+						OR (g.owner_uid = $4 AND COALESCE(g.pending_creator_uid, '') = '')
+						OR gm.role IN ('owner', 'admin')
+						OR p.creator_uid = $4
+						OR p.created_at >= gm.joined_at
+					  )
+				)
+				OR EXISTS (
+					SELECT 1 FROM groups g
+					WHERE g.group_id = p.channel_id
+					  AND COALESCE(g.public_username, '') <> ''
+					  AND NOT COALESCE(g.pre_history_hidden, FALSE)
+					  AND NOT EXISTS (
+						SELECT 1 FROM jsonb_array_elements_text(COALESCE(NULLIF(g.banned_uids_json, ''), '[]')::jsonb) AS b(uid)
+						WHERE b.uid = $4
+					  )
+				)
+			))
+		  )
+		LIMIT 50
+	`, like, dmPrefix, dmSuffix, uid)
+	if pErr != nil {
+		return false, pErr
+	}
+	for pollRows.Next() {
+		var optMetaJSON string
+		if sErr := pollRows.Scan(&optMetaJSON); sErr != nil {
+			pollRows.Close()
+			return false, sErr
+		}
+		if pollOptionMetaReferencesFileID(optMetaJSON, fileID) {
+			pollRows.Close()
+			return true, nil
+		}
+	}
+	if rErr := pollRows.Err(); rErr != nil {
+		pollRows.Close()
+		return false, rErr
+	}
+	pollRows.Close()
 	return false, nil
 }
 

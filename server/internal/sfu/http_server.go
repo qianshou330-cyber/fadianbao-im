@@ -16,21 +16,25 @@ const maxControlBodyBytes = 1 << 20 // 1 MiB cap for loopback signaling payloads
 // HTTPServerConfig configures the loopback HTTP control plane server.
 type HTTPServerConfig struct {
 	// SharedSecret protects all /internal/* endpoints via constant-time X-SFU-Secret verification.
-	SharedSecret string
+	// When empty, /internal/* fails closed (HTTP 401) unless AllowEmptySecretForTest is explicitly set.
+	SharedSecret            string
+	AllowEmptySecretForTest bool
 }
 
 // HTTPServer exposes the loopback JSON control API for fadianbao-server to orchestrate rooms and peers.
 type HTTPServer struct {
-	engine       *Engine
-	sharedSecret string
-	router       chi.Router
+	engine                  *Engine
+	sharedSecret            string
+	allowEmptySecretForTest bool
+	router                  chi.Router
 }
 
 // NewHTTPServer builds the loopback HTTP router wrapping an SFU Engine.
 func NewHTTPServer(engine *Engine, cfg HTTPServerConfig) *HTTPServer {
 	s := &HTTPServer{
-		engine:       engine,
-		sharedSecret: cfg.SharedSecret,
+		engine:                  engine,
+		sharedSecret:            cfg.SharedSecret,
+		allowEmptySecretForTest: cfg.AllowEmptySecretForTest,
 	}
 
 	r := chi.NewRouter()
@@ -66,14 +70,21 @@ func (s *HTTPServer) Handler() http.Handler {
 }
 
 func (s *HTTPServer) secretMiddleware(next http.Handler) http.Handler {
-	expected := []byte(s.sharedSecret)
+	expected := []byte(strings.TrimSpace(s.sharedSecret))
+	allowEmpty := s.allowEmptySecretForTest
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(expected) > 0 {
-			got := []byte(r.Header.Get(HeaderSFUSecret))
-			if len(got) == 0 || subtle.ConstantTimeCompare(got, expected) != 1 {
-				writeSFUError(w, wrapSFUError(ErrUnauthorized, "invalid or missing %s", HeaderSFUSecret))
+		if len(expected) == 0 {
+			if !allowEmpty {
+				writeSFUError(w, wrapSFUError(ErrUnauthorized, "missing %s configuration", HeaderSFUSecret))
 				return
 			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		got := []byte(r.Header.Get(HeaderSFUSecret))
+		if len(got) == 0 || subtle.ConstantTimeCompare(got, expected) != 1 {
+			writeSFUError(w, wrapSFUError(ErrUnauthorized, "invalid or missing %s", HeaderSFUSecret))
+			return
 		}
 		next.ServeHTTP(w, r)
 	})

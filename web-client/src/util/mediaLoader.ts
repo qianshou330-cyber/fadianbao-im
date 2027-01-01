@@ -11,6 +11,7 @@ import {
   DEBUG, MEDIA_CACHE_DISABLED, MEDIA_CACHE_MAX_BYTES, MEDIA_CACHE_NAME,
   MEDIA_CACHE_NAME_AVATARS,
 } from '../config';
+import { isLocalCacheEnabled } from '../api/fadianbao/localCache';
 import {
   directStreamUrlRegistry,
   mediaUrlRegistry,
@@ -382,7 +383,7 @@ async function fetchFromCacheOrRemote(
 ): Promise<string> {
   ensureCurrentMemoryCacheGeneration(generation);
 
-  if (!MEDIA_CACHE_DISABLED) {
+  if (!MEDIA_CACHE_DISABLED && isLocalCacheEnabled()) {
     const cacheName = url.startsWith('avatar') ? MEDIA_CACHE_NAME_AVATARS : MEDIA_CACHE_NAME;
     const cached = await cacheApi.fetch(cacheName, url, asCacheApiType[mediaFormat]!);
 
@@ -434,6 +435,7 @@ async function fetchFromCacheOrRemote(
 
   if (
     !MEDIA_CACHE_DISABLED
+    && isLocalCacheEnabled()
     && remote.dataBlob instanceof Blob
     && remote.dataBlob.size > 0
     && remote.dataBlob.size <= MEDIA_CACHE_MAX_BYTES

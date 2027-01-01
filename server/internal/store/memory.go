@@ -1552,7 +1552,7 @@ func (m *MemoryStore) IsGroupMember(_ context.Context, groupID, uid string) bool
 		return ok
 	}
 	if g, ok := m.groups[groupID]; ok && g != nil {
-		if g.OwnerUID == uid {
+		if g.IsActiveOwner(uid) {
 			return true
 		}
 		for _, member := range g.MemberUIDs {

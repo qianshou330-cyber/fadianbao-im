@@ -247,25 +247,28 @@ func (s *Server) authorizeMediaRefForScheduled(
 ) (*models.MediaFile, int, string) {
 	fidExplicit := strings.TrimSpace(explicitFileID)
 	uTrim := strings.TrimSpace(rawURL)
-	uLower := strings.ToLower(uTrim)
-	hasMediaMarker := strings.Contains(uLower, "/api/v1/media/")
-	hasOSSMarker := strings.Contains(uLower, "/oss-media/")
+	hasMediaMarker, hasOSSMarker, malformedPath := models.DetectLocalMediaURLMarkers(uTrim)
 	fidFromURL, _ := extractSignedPathMediaFileID(uTrim)
+	if fidFromURL == "" {
+		fidFromURL = extractMediaFileIDFromURLAPI(uTrim)
+	}
 	ossKey := extractOSSStorageKeyFromCleanURLAPI(uTrim)
+	hasMediaMarker = hasMediaMarker || fidFromURL != ""
+	hasOSSMarker = hasOSSMarker || ossKey != ""
 
 	// Fail-closed admission guard: reject dual-marker URLs (/oss-media/... + /api/v1/media/...),
-	// unanchored/malformed /api/v1/media/ URLs (e.g. in ?query/#fragment/prefix/traversal),
-	// and malformed/traversal /oss-media/ URLs before ACL or downstream hydration/signing.
+	// unanchored/malformed/percent-encoded /api/v1/media/ URLs (e.g. in ?query/#fragment/prefix/traversal
+	// or with ?x=%ZZ query poisoning), and malformed/traversal /oss-media/ URLs before ACL or signing.
 	if hasMediaMarker && hasOSSMarker {
 		return nil, http.StatusForbidden, "无权访问或引用该媒体文件"
 	}
-	if hasMediaMarker && fidFromURL == "" {
+	if hasMediaMarker && (fidFromURL == "" || malformedPath) {
 		return nil, http.StatusForbidden, "无权访问或引用该媒体文件"
 	}
-	if hasOSSMarker && ossKey == "" {
+	if hasOSSMarker && (ossKey == "" || malformedPath) {
 		return nil, http.StatusForbidden, "无权访问或引用该媒体文件"
 	}
-	hasLocalPath := hasMediaMarker || ossKey != ""
+	hasLocalPath := hasMediaMarker || hasOSSMarker
 
 	if fidExplicit != "" && fidFromURL != "" && fidExplicit != fidFromURL {
 		return nil, http.StatusForbidden, "媒体文件标识与链接不一致"
@@ -346,24 +349,34 @@ func (s *Server) authorizeMediaRefForScheduled(
 }
 
 // authorizePayloadMediaRefs validates all caller-supplied local media references inside a REST message payload
-// (including nested album items/attachments) before persisting or signing.
-// Covers every key inspected by store.mediaMapReferencesFileID (13 keys total).
+// (including nested album items/attachments, case-folded keys, and inline polls) before persisting or signing.
+// Covers a strict superset of every key inspected by store.mediaMapReferencesFileID (14 keys + containers).
 func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, payload map[string]any) (int, string) {
 	return s.authorizePayloadMediaRefsForScheduled(ctx, claims, payload, "")
 }
 
-func (s *Server) authorizePayloadMediaRefsForScheduled(ctx context.Context, claims *Claims, payload map[string]any, allowedScheduledID string) (int, string) {
-	if payload == nil {
+func (s *Server) authorizePayloadMapDirect(
+	ctx context.Context,
+	claims *Claims,
+	m map[string]any,
+	allowedScheduledID string,
+	payloadHasTTL bool,
+) (int, string) {
+	if m == nil {
 		return 0, ""
 	}
-	payloadHasTTL := intFromAny(payload["ttl_seconds"]) > 0 || intFromAny(payload["media_ttl"]) > 0
 	checkOptionalMediaTokenOrURL := func(raw string) (int, string) {
 		v := strings.TrimSpace(raw)
 		if v == "" {
 			return 0, ""
 		}
-		vLower := strings.ToLower(v)
-		if strings.Contains(vLower, "/api/v1/media/") || strings.Contains(vLower, "/oss-media/") || extractOSSStorageKeyFromURL(v) != "" {
+		hasMediaMarker, hasOSSMarker, _ := models.DetectLocalMediaURLMarkers(v)
+		signedFID, _ := extractSignedPathMediaFileID(v)
+		if hasMediaMarker || hasOSSMarker ||
+			signedFID != "" ||
+			extractMediaFileIDFromURLAPI(v) != "" ||
+			extractOSSStorageKeyFromCleanURLAPI(v) != "" ||
+			extractOSSStorageKeyFromURL(v) != "" {
 			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, "", v, allowedScheduledID, payloadHasTTL); code != 0 {
 				return code, msg
 			}
@@ -380,111 +393,486 @@ func (s *Server) authorizePayloadMediaRefsForScheduled(ctx context.Context, clai
 		}
 		return 0, ""
 	}
-	checkMap := func(m map[string]any) (int, string) {
-		if m == nil {
-			return 0, ""
-		}
-		fid, _ := m["file_id"].(string)
-		mediaFID, _ := m["media_file_id"].(string)
-		videoFID, _ := m["video_file_id"].(string)
-		thumbFID, _ := m["thumb_file_id"].(string)
-		stickerID, _ := m["sticker_id"].(string)
-		gifID, _ := m["gif_id"].(string)
 
-		rawURL, _ := m["url"].(string)
-		mediaURL, _ := m["media_url"].(string)
-		thumbURL, _ := m["thumb_url"].(string)
-		previewURL, _ := m["preview_url"].(string)
-		displayURL, _ := m["display_url"].(string)
-		posterURL, _ := m["poster_url"].(string)
-		avatarURL, _ := m["avatar_url"].(string)
-		avatarVideoURL, _ := m["avatar_video_url"].(string)
+	var fileIDs, mediaFIDs, videoFIDs, thumbFIDs, optTokens []string
+	var rawURLs, mediaURLs, thumbURLs, otherURLs []string
+	var linkPreviews []map[string]any
 
-		if strings.TrimSpace(fid) != "" || strings.TrimSpace(rawURL) != "" {
-			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, fid, rawURL, allowedScheduledID, payloadHasTTL); code != 0 {
-				return code, msg
-			}
-			if code, msg := checkOptionalMediaTokenOrURL(rawURL); code != 0 {
-				return code, msg
-			}
+	for k, val := range m {
+		if val == nil {
+			continue
 		}
-		if strings.TrimSpace(mediaFID) != "" || strings.TrimSpace(mediaURL) != "" {
-			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, mediaFID, mediaURL, allowedScheduledID, payloadHasTTL); code != 0 {
-				return code, msg
+		folded := models.FoldJSONKeyASCII(k)
+		if folded == "link_preview" {
+			if lpMap, ok := val.(map[string]any); ok && lpMap != nil {
+				linkPreviews = append(linkPreviews, lpMap)
 			}
-			if code, msg := checkOptionalMediaTokenOrURL(mediaURL); code != 0 {
-				return code, msg
-			}
+			continue
 		}
-		if strings.TrimSpace(videoFID) != "" {
-			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, videoFID, "", allowedScheduledID, payloadHasTTL); code != 0 {
-				return code, msg
-			}
+		strVal, ok := val.(string)
+		if !ok {
+			continue
 		}
-		if strings.TrimSpace(thumbFID) != "" || strings.TrimSpace(thumbURL) != "" {
-			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, thumbFID, thumbURL, allowedScheduledID, payloadHasTTL); code != 0 {
-				return code, msg
-			}
-			if code, msg := checkOptionalMediaTokenOrURL(thumbURL); code != 0 {
-				return code, msg
-			}
+		trimmed := strings.TrimSpace(strVal)
+		if trimmed == "" {
+			continue
 		}
-		for _, tok := range []string{stickerID, gifID} {
-			if code, msg := checkOptionalMediaTokenOrURL(tok); code != 0 {
-				return code, msg
-			}
+		switch folded {
+		case "file_id":
+			fileIDs = append(fileIDs, trimmed)
+		case "media_file_id":
+			mediaFIDs = append(mediaFIDs, trimmed)
+		case "video_file_id":
+			videoFIDs = append(videoFIDs, trimmed)
+		case "thumb_file_id":
+			thumbFIDs = append(thumbFIDs, trimmed)
+		case "sticker_id", "gif_id":
+			optTokens = append(optTokens, trimmed)
+		case "url":
+			rawURLs = append(rawURLs, trimmed)
+		case "media_url":
+			mediaURLs = append(mediaURLs, trimmed)
+		case "thumb_url":
+			thumbURLs = append(thumbURLs, trimmed)
+		case "preview_url", "display_url", "poster_url", "avatar_url", "avatar_video_url":
+			otherURLs = append(otherURLs, trimmed)
 		}
-		for _, u := range []string{previewURL, displayURL, posterURL, avatarURL, avatarVideoURL} {
-			if strings.TrimSpace(u) != "" {
-				if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, "", u, allowedScheduledID, payloadHasTTL); code != 0 {
-					return code, msg
-				}
-				if code, msg := checkOptionalMediaTokenOrURL(u); code != 0 {
-					return code, msg
-				}
-			}
-		}
-		return 0, ""
 	}
-	if code, msg := checkMap(payload); code != 0 {
-		return code, msg
-	}
-	for _, arrKey := range []string{"items", "media", "attachments"} {
-		switch typed := payload[arrKey].(type) {
-		case []any:
-			for _, elem := range typed {
-				if itemMap, ok := elem.(map[string]any); ok {
-					if code, msg := checkMap(itemMap); code != 0 {
+
+	checkPaired := func(fids, urls []string) (int, string) {
+		if len(fids) > 0 && len(urls) > 0 {
+			for _, fid := range fids {
+				for _, u := range urls {
+					if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, fid, u, allowedScheduledID, payloadHasTTL); code != 0 {
+						return code, msg
+					}
+					if code, msg := checkOptionalMediaTokenOrURL(u); code != 0 {
 						return code, msg
 					}
 				}
 			}
-		case map[string]any:
-			if code, msg := checkMap(typed); code != 0 {
+			return 0, ""
+		}
+		for _, fid := range fids {
+			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, fid, "", allowedScheduledID, payloadHasTTL); code != 0 {
+				return code, msg
+			}
+		}
+		for _, u := range urls {
+			if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, "", u, allowedScheduledID, payloadHasTTL); code != 0 {
+				return code, msg
+			}
+			if code, msg := checkOptionalMediaTokenOrURL(u); code != 0 {
+				return code, msg
+			}
+		}
+		return 0, ""
+	}
+
+	if code, msg := checkPaired(fileIDs, rawURLs); code != 0 {
+		return code, msg
+	}
+	if code, msg := checkPaired(mediaFIDs, mediaURLs); code != 0 {
+		return code, msg
+	}
+	for _, fid := range videoFIDs {
+		if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, fid, "", allowedScheduledID, payloadHasTTL); code != 0 {
+			return code, msg
+		}
+	}
+	if code, msg := checkPaired(thumbFIDs, thumbURLs); code != 0 {
+		return code, msg
+	}
+	for _, tok := range optTokens {
+		if code, msg := checkOptionalMediaTokenOrURL(tok); code != 0 {
+			return code, msg
+		}
+	}
+	for _, u := range otherURLs {
+		if _, code, msg := s.authorizeMediaRefForScheduled(ctx, claims, "", u, allowedScheduledID, payloadHasTTL); code != 0 {
+			return code, msg
+		}
+		if code, msg := checkOptionalMediaTokenOrURL(u); code != 0 {
+			return code, msg
+		}
+	}
+	for _, lpMap := range linkPreviews {
+		var lpFIDs, lpImgs []string
+		for lk, lv := range lpMap {
+			sv, ok := lv.(string)
+			if !ok {
+				continue
+			}
+			trimmed := strings.TrimSpace(sv)
+			if trimmed == "" {
+				continue
+			}
+			switch models.FoldJSONKeyASCII(lk) {
+			case "image_file_id":
+				lpFIDs = append(lpFIDs, trimmed)
+			case "image_url":
+				lpImgs = append(lpImgs, trimmed)
+			}
+		}
+		validateLP := func(rawFID, rawImg string) (int, string) {
+			urlFID, _ := extractSignedPathMediaFileID(rawImg)
+			if urlFID == "" {
+				urlFID = extractMediaFileIDFromURLAPI(rawImg)
+			}
+			hasMediaMarker, hasOSSMarker, malformedPath := models.DetectLocalMediaURLMarkers(rawImg)
+			hasLocalImg := hasMediaMarker || hasOSSMarker ||
+				extractOSSStorageKeyFromCleanURLAPI(rawImg) != "" ||
+				extractOSSStorageKeyFromURL(rawImg) != ""
+			if rawFID != "" || urlFID != "" || hasLocalImg {
+				if malformedPath || (hasMediaMarker && hasOSSMarker) {
+					return http.StatusForbidden, "无权引用该链接预览缩略图"
+				}
+				if rawFID != "" && urlFID != "" && rawFID != urlFID {
+					return http.StatusForbidden, "无权引用该链接预览缩略图"
+				}
+				candFID := urlFID
+				if candFID == "" {
+					candFID = rawFID
+				}
+				if !strings.HasPrefix(candFID, "wpt_") || s.store == nil {
+					return http.StatusForbidden, "无权引用该链接预览缩略图"
+				}
+				mf, err := s.store.GetMediaFile(ctx, candFID)
+				if err != nil || mf == nil || !strings.EqualFold(mf.Kind, "webpage_thumb") || !strings.HasPrefix(mf.FileID, "wpt_") {
+					return http.StatusForbidden, "无权引用该链接预览缩略图"
+				}
+			}
+			return 0, ""
+		}
+		if len(lpFIDs) > 0 && len(lpImgs) > 0 {
+			for _, rf := range lpFIDs {
+				for _, ri := range lpImgs {
+					if code, msg := validateLP(rf, ri); code != 0 {
+						return code, msg
+					}
+				}
+			}
+		} else {
+			for _, rf := range lpFIDs {
+				if code, msg := validateLP(rf, ""); code != 0 {
+					return code, msg
+				}
+			}
+			for _, ri := range lpImgs {
+				if code, msg := validateLP("", ri); code != 0 {
+					return code, msg
+				}
+			}
+		}
+	}
+	return 0, ""
+}
+
+func (s *Server) authorizePayloadMediaRefsForScheduled(ctx context.Context, claims *Claims, payload map[string]any, allowedScheduledID string) (int, string) {
+	if payload == nil {
+		return 0, ""
+	}
+	payloadHasTTL := false
+	for k, val := range payload {
+		folded := models.FoldJSONKeyASCII(k)
+		if (folded == "ttl_seconds" || folded == "media_ttl") && intFromAny(val) > 0 {
+			payloadHasTTL = true
+			break
+		}
+	}
+	if code, msg := s.authorizePayloadMapDirect(ctx, claims, payload, allowedScheduledID, payloadHasTTL); code != 0 {
+		return code, msg
+	}
+	for k, val := range payload {
+		if val == nil {
+			continue
+		}
+		switch models.FoldJSONKeyASCII(k) {
+		case "items", "media", "attachments":
+			if code, msg := s.authorizeNestedMediaValueForScheduled(ctx, claims, val, 1, allowedScheduledID, payloadHasTTL); code != 0 {
+				return code, msg
+			}
+		case "media_json":
+			rawMJ, ok := val.(string)
+			if !ok {
+				return http.StatusBadRequest, "无效的选项媒体元数据"
+			}
+			if strings.TrimSpace(rawMJ) != "" {
+				if code, msg := s.authorizePollOptionMediaJSONDepthForScheduled(ctx, claims, rawMJ, 1, allowedScheduledID, payloadHasTTL); code != 0 {
+					return code, msg
+				}
+			}
+		case "option_meta_json":
+			rawOM, ok := val.(string)
+			if !ok {
+				return http.StatusBadRequest, "无效的选项扩展元数据"
+			}
+			if trimmed := strings.TrimSpace(rawOM); trimmed != "" && trimmed != "{}" {
+				if code, msg := s.authorizePollOptionMetaJSONDepthForScheduled(ctx, claims, trimmed, 1, allowedScheduledID, payloadHasTTL); code != 0 {
+					return code, msg
+				}
+			}
+		case "poll":
+			switch typed := val.(type) {
+			case map[string]any:
+				if code, msg := s.authorizeInlinePollPayloadMediaDepthForScheduled(ctx, claims, typed, 0, allowedScheduledID, payloadHasTTL); code != 0 {
+					return code, msg
+				}
+			case *models.Poll:
+				if code, msg := s.authorizeInlinePollMedia(ctx, claims, typed); code != 0 {
+					return code, msg
+				}
+			default:
+				return http.StatusBadRequest, "无效的投票数据"
+			}
+		}
+	}
+	return 0, ""
+}
+
+const maxMediaNestDepth = 6
+
+// authorizeNestedMediaValue recursively validates every map/slice and nested media_json/option_meta_json string
+// case-insensitively against authorizePayloadMapDirect (SRV-R31-02: welcome messages, poll options, scheduled inline polls).
+// Fails CLOSED with HTTP 400 whenever nesting depth exceeds maxMediaNestDepth or container/string types are malformed.
+func (s *Server) authorizeNestedMediaValue(ctx context.Context, claims *Claims, v any, depth int) (int, string) {
+	return s.authorizeNestedMediaValueForScheduled(ctx, claims, v, depth, "", false)
+}
+
+func (s *Server) authorizeNestedMediaValueForScheduled(
+	ctx context.Context,
+	claims *Claims,
+	v any,
+	depth int,
+	allowedScheduledID string,
+	payloadHasTTL bool,
+) (int, string) {
+	if v == nil {
+		return 0, ""
+	}
+	if depth > maxMediaNestDepth {
+		return http.StatusBadRequest, "媒体元数据嵌套过深"
+	}
+	switch typed := v.(type) {
+	case map[string]any:
+		if code, msg := s.authorizePayloadMapDirect(ctx, claims, typed, allowedScheduledID, payloadHasTTL); code != 0 {
+			return code, msg
+		}
+		for k, val := range typed {
+			if val == nil {
+				continue
+			}
+			switch models.FoldJSONKeyASCII(k) {
+			case "media_json":
+				rawMJ, ok := val.(string)
+				if !ok {
+					return http.StatusBadRequest, "无效的选项媒体元数据"
+				}
+				if strings.TrimSpace(rawMJ) != "" {
+					if code, msg := s.authorizePollOptionMediaJSONDepthForScheduled(ctx, claims, rawMJ, depth+1, allowedScheduledID, payloadHasTTL); code != 0 {
+						return code, msg
+					}
+				}
+			case "option_meta_json":
+				rawOM, ok := val.(string)
+				if !ok {
+					return http.StatusBadRequest, "无效的选项扩展元数据"
+				}
+				if trimmed := strings.TrimSpace(rawOM); trimmed != "" && trimmed != "{}" {
+					if code, msg := s.authorizePollOptionMetaJSONDepthForScheduled(ctx, claims, trimmed, depth+1, allowedScheduledID, payloadHasTTL); code != 0 {
+						return code, msg
+					}
+				}
+			case "options":
+				rawOpts, ok := val.([]any)
+				if !ok {
+					return http.StatusBadRequest, "无效的投票选项"
+				}
+				if code, msg := s.authorizeNestedMediaValueForScheduled(ctx, claims, rawOpts, depth+1, allowedScheduledID, payloadHasTTL); code != 0 {
+					return code, msg
+				}
+			case "poll":
+				switch pVal := val.(type) {
+				case map[string]any:
+					if code, msg := s.authorizeInlinePollPayloadMediaDepthForScheduled(ctx, claims, pVal, depth+1, allowedScheduledID, payloadHasTTL); code != 0 {
+						return code, msg
+					}
+				case *models.Poll:
+					if code, msg := s.authorizeInlinePollMedia(ctx, claims, pVal); code != 0 {
+						return code, msg
+					}
+				default:
+					return http.StatusBadRequest, "无效的投票数据"
+				}
+			case "items", "media", "attachments":
+				if code, msg := s.authorizeNestedMediaValueForScheduled(ctx, claims, val, depth+1, allowedScheduledID, payloadHasTTL); code != 0 {
+					return code, msg
+				}
+			}
+		}
+	case []any:
+		for _, elem := range typed {
+			if code, msg := s.authorizeNestedMediaValueForScheduled(ctx, claims, elem, depth+1, allowedScheduledID, payloadHasTTL); code != 0 {
 				return code, msg
 			}
 		}
 	}
-	if lpMap, ok := payload["link_preview"].(map[string]any); ok && lpMap != nil {
-		rawFID, _ := lpMap["image_file_id"].(string)
-		rawFID = strings.TrimSpace(rawFID)
-		rawImg, _ := lpMap["image_url"].(string)
-		rawImg = strings.TrimSpace(rawImg)
-		urlFID, _ := extractSignedPathMediaFileID(rawImg)
-		if rawFID != "" || strings.Contains(rawImg, "/api/v1/media/") || extractOSSStorageKeyFromURL(rawImg) != "" {
-			if rawFID != "" && urlFID != "" && rawFID != urlFID {
-				return http.StatusForbidden, "无权引用该链接预览缩略图"
+	return 0, ""
+}
+
+func (s *Server) authorizePollOptionMediaJSON(ctx context.Context, claims *Claims, rawMediaJSON string) (int, string) {
+	return s.authorizePollOptionMediaJSONDepth(ctx, claims, rawMediaJSON, 0)
+}
+
+func (s *Server) authorizePollOptionMediaJSONDepth(ctx context.Context, claims *Claims, rawMediaJSON string, depth int) (int, string) {
+	return s.authorizePollOptionMediaJSONDepthForScheduled(ctx, claims, rawMediaJSON, depth, "", false)
+}
+
+func (s *Server) authorizePollOptionMediaJSONDepthForScheduled(
+	ctx context.Context,
+	claims *Claims,
+	rawMediaJSON string,
+	depth int,
+	allowedScheduledID string,
+	payloadHasTTL bool,
+) (int, string) {
+	trimmed := strings.TrimSpace(rawMediaJSON)
+	if trimmed == "" {
+		return 0, ""
+	}
+	if depth > maxMediaNestDepth {
+		return http.StatusBadRequest, "媒体元数据嵌套过深"
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil || parsed == nil {
+		return http.StatusBadRequest, "无效的选项媒体元数据"
+	}
+	return s.authorizeNestedMediaValueForScheduled(ctx, claims, parsed, depth, allowedScheduledID, payloadHasTTL)
+}
+
+func (s *Server) authorizePollOptionMetaJSON(ctx context.Context, claims *Claims, optionMetaJSON string) (int, string) {
+	return s.authorizePollOptionMetaJSONDepthForScheduled(ctx, claims, optionMetaJSON, 0, "", false)
+}
+
+func (s *Server) authorizePollOptionMetaJSONDepthForScheduled(
+	ctx context.Context,
+	claims *Claims,
+	optionMetaJSON string,
+	depth int,
+	allowedScheduledID string,
+	payloadHasTTL bool,
+) (int, string) {
+	trimmed := strings.TrimSpace(optionMetaJSON)
+	if trimmed == "" || trimmed == "{}" {
+		return 0, ""
+	}
+	if depth > maxMediaNestDepth {
+		return http.StatusBadRequest, "媒体元数据嵌套过深"
+	}
+	var metaMap map[string]map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &metaMap); err != nil || metaMap == nil {
+		return http.StatusBadRequest, "无效的选项扩展元数据"
+	}
+	for _, entry := range metaMap {
+		if entry == nil {
+			return http.StatusBadRequest, "无效的选项扩展元数据"
+		}
+		if code, msg := s.authorizeNestedMediaValueForScheduled(ctx, claims, entry, depth, allowedScheduledID, payloadHasTTL); code != 0 {
+			return code, msg
+		}
+	}
+	return 0, ""
+}
+
+func (s *Server) authorizeInlinePollMedia(ctx context.Context, claims *Claims, p *models.Poll) (int, string) {
+	if p == nil {
+		return 0, ""
+	}
+	if code, msg := s.authorizePollOptionMetaJSON(ctx, claims, p.OptionMetaJSON); code != 0 {
+		return code, msg
+	}
+	for _, opt := range p.Options {
+		if strings.TrimSpace(opt.MediaJSON) != "" {
+			if code, msg := s.authorizePollOptionMediaJSON(ctx, claims, opt.MediaJSON); code != 0 {
+				return code, msg
 			}
-			candFID := urlFID
-			if candFID == "" {
-				candFID = rawFID
+		}
+	}
+	return 0, ""
+}
+
+func (s *Server) authorizeInlinePollPayloadMedia(ctx context.Context, claims *Claims, pollMap map[string]any) (int, string) {
+	return s.authorizeInlinePollPayloadMediaDepthForScheduled(ctx, claims, pollMap, 0, "", false)
+}
+
+func (s *Server) authorizeInlinePollPayloadMediaDepthForScheduled(
+	ctx context.Context,
+	claims *Claims,
+	pollMap map[string]any,
+	depth int,
+	allowedScheduledID string,
+	payloadHasTTL bool,
+) (int, string) {
+	if pollMap == nil {
+		return 0, ""
+	}
+	if depth > maxMediaNestDepth {
+		return http.StatusBadRequest, "媒体元数据嵌套过深"
+	}
+	if code, msg := s.authorizePayloadMapDirect(ctx, claims, pollMap, allowedScheduledID, payloadHasTTL); code != 0 {
+		return code, msg
+	}
+	for k, val := range pollMap {
+		if val == nil {
+			continue
+		}
+		switch models.FoldJSONKeyASCII(k) {
+		case "option_meta_json":
+			rawOptMeta, ok := val.(string)
+			if !ok {
+				return http.StatusBadRequest, "无效的选项扩展元数据"
 			}
-			if !strings.HasPrefix(candFID, "wpt_") || s.store == nil {
-				return http.StatusForbidden, "无权引用该链接预览缩略图"
+			if trimmed := strings.TrimSpace(rawOptMeta); trimmed != "" && trimmed != "{}" {
+				if code, msg := s.authorizePollOptionMetaJSONDepthForScheduled(ctx, claims, trimmed, depth, allowedScheduledID, payloadHasTTL); code != 0 {
+					return code, msg
+				}
 			}
-			mf, err := s.store.GetMediaFile(ctx, candFID)
-			if err != nil || mf == nil || !strings.EqualFold(mf.Kind, "webpage_thumb") || !strings.HasPrefix(mf.FileID, "wpt_") {
-				return http.StatusForbidden, "无权引用该链接预览缩略图"
+		case "options":
+			rawOpts, ok := val.([]any)
+			if !ok {
+				return http.StatusBadRequest, "无效的投票选项"
+			}
+			for _, elem := range rawOpts {
+				if code, msg := s.authorizeNestedMediaValueForScheduled(ctx, claims, elem, depth, allowedScheduledID, payloadHasTTL); code != 0 {
+					return code, msg
+				}
+			}
+		case "media_json":
+			rawMJ, ok := val.(string)
+			if !ok {
+				return http.StatusBadRequest, "无效的选项媒体元数据"
+			}
+			if strings.TrimSpace(rawMJ) != "" {
+				if code, msg := s.authorizePollOptionMediaJSONDepthForScheduled(ctx, claims, rawMJ, depth+1, allowedScheduledID, payloadHasTTL); code != 0 {
+					return code, msg
+				}
+			}
+		case "items", "media", "attachments":
+			if code, msg := s.authorizeNestedMediaValueForScheduled(ctx, claims, val, depth+1, allowedScheduledID, payloadHasTTL); code != 0 {
+				return code, msg
+			}
+		case "poll":
+			switch pVal := val.(type) {
+			case map[string]any:
+				if code, msg := s.authorizeInlinePollPayloadMediaDepthForScheduled(ctx, claims, pVal, depth+1, allowedScheduledID, payloadHasTTL); code != 0 {
+					return code, msg
+				}
+			case *models.Poll:
+				if code, msg := s.authorizeInlinePollMedia(ctx, claims, pVal); code != 0 {
+					return code, msg
+				}
+			default:
+				return http.StatusBadRequest, "无效的投票数据"
 			}
 		}
 	}
@@ -792,27 +1180,38 @@ func (s *Server) handleQRLoginStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := time.Now()
 	var acceptedUID, status, devName, platform string
 	s.qrLocalMu.Lock()
 	meta := s.qrLocalTokens[tokB64]
+	if meta != nil && now.After(meta.ExpiresAt) {
+		delete(s.qrLocalTokens, tokB64)
+		meta = nil
+	}
 	if meta != nil {
 		devName = meta.DeviceName
 		platform = meta.Platform
 	}
 	s.qrLocalMu.Unlock()
 
+	// SRV-R31-03: Require a live REST-origin local meta entry before touching the MTProto bridge!
+	if meta == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "expired"})
+		return
+	}
+
 	if bridge := s.getQRLoginBridge(); bridge != nil {
 		acceptedUID, status = bridge.ConsumeWebQRLoginToken(rawTok)
 	} else {
-		now := time.Now()
 		s.qrLocalMu.Lock()
-		if meta == nil || now.After(meta.ExpiresAt) {
+		cur := s.qrLocalTokens[tokB64]
+		if cur == nil || now.After(cur.ExpiresAt) {
 			delete(s.qrLocalTokens, tokB64)
 			status = "expired"
-		} else if meta.AcceptedUID == "" {
+		} else if cur.AcceptedUID == "" {
 			status = "pending"
 		} else {
-			acceptedUID = meta.AcceptedUID
+			acceptedUID = cur.AcceptedUID
 			delete(s.qrLocalTokens, tokB64)
 			status = "authorized"
 		}

@@ -263,6 +263,7 @@ type qrLoginEntry struct {
 	Token               []byte
 	WaiterSession       *liveSession
 	WaiterPermAuthKeyID int64
+	IsWebOrigin         bool
 	AcceptedUID         string
 	ExpiresAt           time.Time
 }

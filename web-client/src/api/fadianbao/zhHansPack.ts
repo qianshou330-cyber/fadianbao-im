@@ -3857,6 +3857,7 @@ export const ZH_HANS_STRINGS: Record<string, LangPackStringValue> = {
   AiTonePreviewRemoveStyle: "移除风格",
   AiTonePreviewStyleAdded: "风格已添加",
   AiToneLimitReached: "自定义风格数量已达上限。",
+  AiToneLimitReachedPremium: "自定义风格数量已达上限。",
   AiTonePreviewCreatedBy: "创建者：{author}。",
   AiTonePreviewUsedByCreatedBy: "{usedBy} {createdBy}",
   AiAlwaysUseStyledLanguage: "{style} {language}",

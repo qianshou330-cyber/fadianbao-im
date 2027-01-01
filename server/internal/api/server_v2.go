@@ -504,10 +504,38 @@ func (s *Server) resolveAndAuthorizeScheduledPoll(
 		return nil, errors.New("invalid scheduled poll payload")
 	}
 	targetCanonChID := auditChannelKey(creatorUID, targetChannelID, targetChannelType)
-	srcPollID := strings.TrimSpace(firstStringField(payload, "poll_id"))
-	pollMap, _ := payload["poll"].(map[string]any)
+	srcPollID := ""
+	var pollMap map[string]any
+	seenPoll := false
+	for k, v := range payload {
+		folded := models.FoldJSONKeyASCII(k)
+		if folded == "poll_id" {
+			if sv, ok := v.(string); ok && strings.TrimSpace(sv) != "" {
+				srcPollID = strings.TrimSpace(sv)
+			}
+		} else if folded == "poll" {
+			if seenPoll {
+				return nil, errors.New("invalid scheduled poll payload")
+			}
+			seenPoll = true
+			if v != nil {
+				pm, ok := v.(map[string]any)
+				if !ok {
+					return nil, errors.New("invalid scheduled poll payload")
+				}
+				pollMap = pm
+			}
+		}
+	}
 	if srcPollID == "" && pollMap != nil {
-		srcPollID = strings.TrimSpace(firstStringField(pollMap, "poll_id"))
+		for k, v := range pollMap {
+			if models.FoldJSONKeyASCII(k) == "poll_id" {
+				if sv, ok := v.(string); ok && strings.TrimSpace(sv) != "" {
+					srcPollID = strings.TrimSpace(sv)
+					break
+				}
+			}
+		}
 	}
 	allowPollExt := senderClaims != nil && s.checkFeature(ctx, senderClaims, "allow_poll_extensions")
 	var srcPoll *models.Poll
@@ -559,13 +587,30 @@ func (s *Server) resolveAndAuthorizeScheduledPoll(
 		}
 		srcPoll = p
 	} else if pollMap != nil {
-		rawOptMeta := strings.TrimSpace(firstStringField(pollMap, "option_meta_json"))
+		hasRawOptMeta := false
+		for k, v := range pollMap {
+			if models.FoldJSONKeyASCII(k) == "option_meta_json" && v != nil {
+				sv, ok := v.(string)
+				if !ok {
+					return nil, errors.New("invalid scheduled poll payload")
+				}
+				if trimmed := strings.TrimSpace(sv); trimmed != "" && trimmed != "{}" {
+					hasRawOptMeta = true
+				}
+			}
+		}
 		parsed, _, err := ValidateAndNormalizeInlinePoll(pollMap, MaxPollOptions)
 		if err != nil {
 			return nil, err
 		}
-		if rawOptMeta != "" && rawOptMeta != "{}" && !allowPollExt {
+		if hasRawOptMeta && !allowPollExt {
 			return nil, errors.New("poll extensions disabled by admin")
+		}
+		if code, msg := s.authorizeInlinePollPayloadMedia(ctx, senderClaims, pollMap); code != 0 {
+			return nil, errors.New(msg)
+		}
+		if code, msg := s.authorizeInlinePollMedia(ctx, senderClaims, parsed); code != 0 {
+			return nil, errors.New(msg)
 		}
 		srcPoll = parsed
 	}
@@ -579,6 +624,78 @@ func (s *Server) resolveAndAuthorizeScheduledPoll(
 		return nil, errors.New("poll extensions disabled by admin")
 	}
 	return srcPoll, nil
+}
+
+// validateAndAuthorizeScheduledInlinePollPayload mirrors delivery-time resolveAndAuthorizeScheduledPoll
+// at scheduled-message creation time so mixed-case keys, malformed option_meta_json/options, or
+// unauthorized/protected/TTL inline poll media are rejected immediately (HTTP 400/403) before persistence.
+func (s *Server) validateAndAuthorizeScheduledInlinePollPayload(ctx context.Context, claims *Claims, payload map[string]any) (int, string, string) {
+	if payload == nil {
+		return 0, "", ""
+	}
+	var pollMap map[string]any
+	seenPoll := false
+	hasPollID := false
+	seenPollID := false
+	for k, v := range payload {
+		folded := models.FoldJSONKeyASCII(k)
+		if folded == "poll_id" {
+			if seenPollID || k != "poll_id" {
+				return http.StatusBadRequest, "MESSAGE_POLL_INVALID", "无效的投票数据"
+			}
+			seenPollID = true
+			if sv, ok := v.(string); ok && strings.TrimSpace(sv) != "" {
+				hasPollID = true
+			}
+			continue
+		}
+		if folded == "poll" {
+			if seenPoll || k != "poll" {
+				return http.StatusBadRequest, "MESSAGE_POLL_INVALID", "无效的投票数据"
+			}
+			seenPoll = true
+			if v == nil {
+				continue
+			}
+			pm, ok := v.(map[string]any)
+			if !ok {
+				return http.StatusBadRequest, "MESSAGE_POLL_INVALID", "无效的投票数据"
+			}
+			pollMap = pm
+		}
+	}
+	if pollMap == nil {
+		return 0, "", ""
+	}
+	if code, msg := s.authorizeInlinePollPayloadMedia(ctx, claims, pollMap); code != 0 {
+		return code, "", msg
+	}
+	seenNestedPollID := false
+	for k, v := range pollMap {
+		if models.FoldJSONKeyASCII(k) == "poll_id" {
+			if seenNestedPollID || k != "poll_id" {
+				return http.StatusBadRequest, "MESSAGE_POLL_INVALID", "无效的投票数据"
+			}
+			seenNestedPollID = true
+			if sv, ok := v.(string); ok && strings.TrimSpace(sv) != "" {
+				hasPollID = true
+			}
+		}
+	}
+	if hasPollID {
+		return 0, "", ""
+	}
+	parsed, errCode, err := ValidateAndNormalizeInlinePoll(pollMap, MaxPollOptions)
+	if err != nil {
+		return http.StatusBadRequest, errCode, err.Error()
+	}
+	if code, msg := s.authorizeInlinePollMedia(ctx, claims, parsed); code != 0 {
+		return code, "", msg
+	}
+	if strings.TrimSpace(parsed.OptionMetaJSON) != "" && parsed.OptionMetaJSON != "{}" {
+		pollMap["option_meta_json"] = parsed.OptionMetaJSON
+	}
+	return 0, "", ""
 }
 
 func (s *Server) createClonedPollForDelivery(
@@ -1780,6 +1897,10 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, metaErr.Error())
 		return
 	}
+	if code, msg := s.authorizePollOptionMetaJSON(r.Context(), claims, optMetaJSON); code != 0 {
+		writeErr(w, code, msg)
+		return
+	}
 	canonChannelID := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
 	msgID := uuid.NewString()
 	pollID := "poll_" + randomHex(6)
@@ -2240,6 +2361,26 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	if msgType == models.MsgTypePoll {
+		if !s.requireFeature(w, r, "allow_create_poll") {
+			return
+		}
+		if code, errCode, msg := s.validateAndAuthorizeScheduledInlinePollPayload(r.Context(), claims, req.Payload); code != 0 {
+			if errCode == "MESSAGE_TOO_LONG" {
+				writeValidationErr(w, errCode, msg)
+			} else {
+				writeErr(w, code, msg)
+			}
+			return
+		}
+	} else {
+		for k := range req.Payload {
+			folded := models.FoldJSONKeyASCII(k)
+			if folded == "poll" || folded == "poll_id" {
+				delete(req.Payload, k)
+			}
+		}
+	}
 	if code, errMsg := s.checkSecondaryPayloadMediaFlags(r.Context(), claims, msgType, req.Payload, attachedMF); code != 0 {
 		writeErr(w, code, errMsg)
 		return
@@ -2378,9 +2519,10 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 
 	wantsTTL := req.AutoDeleteTTLSec != nil || req.HistoryTTLSec != nil
 	wantsProtect := req.ProtectContent != nil
+	wantsTheme := req.ThemeEmoticon != nil
 	if req.ChannelType == models.ChannelTypePerson && models.IsSystemUser(req.ChannelID, "") {
-		if wantsTTL || wantsProtect {
-			writeErr(w, http.StatusForbidden, "官方服务通知账号不支持设置自动删除或防转发保护")
+		if wantsTTL || wantsProtect || wantsTheme {
+			writeErr(w, http.StatusForbidden, "官方服务通知账号不支持设置自动删除、防转发保护或会话主题")
 			return
 		}
 	}
@@ -2426,6 +2568,31 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 			}
 			if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
 				writeErr(w, http.StatusForbidden, "无权修改该会话的防转发保护")
+				return
+			}
+		}
+	}
+	if wantsTheme {
+		if req.ChannelType == models.ChannelTypeGroup {
+			if !models.IsAdminRole(claims.Role) {
+				if !s.requireGroupMember(w, r, req.ChannelID) {
+					return
+				}
+				if s.store.IsGroupBanned(r.Context(), req.ChannelID, claims.UID) {
+					writeErr(w, http.StatusForbidden, "您已被移出或封禁于该群组")
+					return
+				}
+			}
+			if !s.requireGroupAdminRight(w, r, req.ChannelID, "change_info", "仅群主或拥有修改群信息权限的管理员可修改群主题") {
+				return
+			}
+		} else if req.ChannelID != claims.UID {
+			if s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, req.ChannelID) {
+				writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法修改会话主题")
+				return
+			}
+			if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+				writeErr(w, http.StatusForbidden, "无权修改该会话的主题")
 				return
 			}
 		}
@@ -2584,6 +2751,18 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 		emo := strings.TrimSpace(*req.ThemeEmoticon)
 		if req.ChannelType == models.ChannelTypeGroup {
 			_ = s.store.SetGroupTheme(r.Context(), req.ChannelID, emo)
+		} else if req.ChannelID != "" && req.ChannelID != claims.UID {
+			if peerPref, peerFound, ppErr := s.store.GetChannelPref(r.Context(), req.ChannelID, claims.UID, models.ChannelTypePerson); ppErr == nil {
+				if !peerFound {
+					peerPref = models.ChannelPref{
+						UserUID:     req.ChannelID,
+						ChannelID:   claims.UID,
+						ChannelType: models.ChannelTypePerson,
+					}
+				}
+				peerPref.ThemeEmoticon = emo
+				_ = s.store.UpsertChannelPref(r.Context(), peerPref)
+			}
 		}
 		if s.hub != nil {
 			targets := []string{claims.UID}

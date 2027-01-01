@@ -128,7 +128,7 @@ func (g *Gateway) canManageWelcomeMT(ctx context.Context, grp *models.Group, me 
 	if !g.store.IsGroupMember(ctx, grp.GroupID, me.UID) || g.store.IsGroupBanned(ctx, grp.GroupID, me.UID) {
 		return false
 	}
-	if grp.OwnerUID == me.UID {
+	if grp.IsActiveOwner(me.UID) {
 		return true
 	}
 	return g.hasGroupAdminRight(ctx, grp, me, "manage_welcome_messages") || g.hasGroupAdminRight(ctx, grp, me, "change_info")
@@ -209,6 +209,52 @@ func (g *Gateway) buildTGEphemeralWelcomeMessage(ctx context.Context, groupID st
 	return em
 }
 
+func inferWelcomeDocMediaKind(mimeType string, attrs []tg.DocumentAttributeClass, mfKind string) string {
+	for _, a := range attrs {
+		switch at := a.(type) {
+		case *tg.DocumentAttributeSticker:
+			return "sticker"
+		case *tg.DocumentAttributeAnimated:
+			return "gif"
+		case *tg.DocumentAttributeAudio:
+			if at.Voice {
+				return "voice"
+			}
+		case *tg.DocumentAttributeVideo:
+			if at.RoundMessage {
+				return "video_note"
+			}
+			return "video"
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(mfKind)) {
+	case "image", "photo":
+		return "image"
+	case "voice":
+		return "voice"
+	case "video":
+		return "video"
+	case "video_note", "roundvideo", "round_video":
+		return "video_note"
+	case "sticker":
+		return "sticker"
+	case "gif":
+		return "gif"
+	}
+	mt := strings.ToLower(strings.TrimSpace(mimeType))
+	switch {
+	case mt == "image/gif":
+		return "gif"
+	case strings.HasPrefix(mt, "image/"):
+		return "image"
+	case strings.HasPrefix(mt, "video/"):
+		return "video"
+	case strings.HasPrefix(mt, "audio/ogg"):
+		return "voice"
+	}
+	return "file"
+}
+
 func (g *Gateway) attachWelcomeMediaToPayload(ctx context.Context, me *models.User, media tg.InputMediaClass, payloadMap map[string]any) error {
 	if media == nil {
 		return nil
@@ -217,6 +263,9 @@ func (g *Gateway) attachWelcomeMediaToPayload(ctx context.Context, me *models.Us
 	case *tg.InputMediaEmpty:
 		return nil
 	case *tg.InputMediaUploadedPhoto:
+		if err := g.checkMediaAllowed(ctx, me, "image"); err != nil {
+			return err
+		}
 		mf, w, h, err := g.commitInputFileWithPreCheckOpts(ctx, me.UID, m.File, nil, "image", "image/jpeg", false, nil, false)
 		if err != nil {
 			return tgerr.New(400, "PHOTO_INVALID")
@@ -232,26 +281,35 @@ func (g *Gateway) attachWelcomeMediaToPayload(ctx context.Context, me *models.Us
 			payloadMap["height"] = h
 		}
 	case *tg.InputMediaPhoto:
-		if ip, ok := m.ID.(*tg.InputPhoto); ok && ip != nil && ip.ID != 0 {
-			if fid := g.idMap.ResolveGoFileID(ip.ID); fid != "" {
-				payloadMap["media_kind"] = "photo"
-				payloadMap["file_id"] = fid
-				if mf, err := g.getMediaFileCached(ctx, fid); err == nil && mf != nil {
-					payloadMap["mime_type"] = mf.MimeType
-					payloadMap["size_bytes"] = mf.SizeBytes
-					if mf.Width > 0 {
-						payloadMap["width"] = mf.Width
-					}
-					if mf.Height > 0 {
-						payloadMap["height"] = mf.Height
-					}
-				}
-			}
+		if err := g.checkMediaAllowed(ctx, me, "image"); err != nil {
+			return err
+		}
+		ip, ok := m.ID.(*tg.InputPhoto)
+		if !ok || ip == nil || ip.ID <= 0 {
+			return tgerr.New(400, "PHOTO_INVALID")
+		}
+		mf, err := g.authorizeExistingMediaReuse(ctx, me, "photo", ip.ID, ip.AccessHash, true)
+		if err != nil {
+			return err
+		}
+		payloadMap["media_kind"] = "photo"
+		payloadMap["file_id"] = mf.FileID
+		payloadMap["mime_type"] = mf.MimeType
+		payloadMap["size_bytes"] = mf.SizeBytes
+		if mf.Width > 0 {
+			payloadMap["width"] = mf.Width
+		}
+		if mf.Height > 0 {
+			payloadMap["height"] = mf.Height
 		}
 	case *tg.InputMediaUploadedDocument:
 		mimeType := strings.TrimSpace(m.MimeType)
 		if mimeType == "" {
 			mimeType = "application/octet-stream"
+		}
+		docKind := inferWelcomeDocMediaKind(mimeType, m.Attributes, "")
+		if err := g.checkMediaAllowed(ctx, me, docKind); err != nil {
+			return err
 		}
 		thumbIn, _ := m.GetThumb()
 		mf, w, h, err := g.commitInputFileWithPreCheckOpts(ctx, me.UID, m.File, thumbIn, "file", mimeType, false, nil, false)
@@ -270,22 +328,28 @@ func (g *Gateway) attachWelcomeMediaToPayload(ctx context.Context, me *models.Us
 			payloadMap["height"] = h
 		}
 	case *tg.InputMediaDocument:
-		if idoc, ok := m.ID.(*tg.InputDocument); ok && idoc != nil && idoc.ID != 0 {
-			if fid := g.idMap.ResolveGoFileID(idoc.ID); fid != "" {
-				payloadMap["media_kind"] = "document"
-				payloadMap["file_id"] = fid
-				if mf, err := g.getMediaFileCached(ctx, fid); err == nil && mf != nil {
-					payloadMap["file_name"] = mf.FileName
-					payloadMap["mime_type"] = mf.MimeType
-					payloadMap["size_bytes"] = mf.SizeBytes
-					if mf.Width > 0 {
-						payloadMap["width"] = mf.Width
-					}
-					if mf.Height > 0 {
-						payloadMap["height"] = mf.Height
-					}
-				}
-			}
+		idoc, ok := m.ID.(*tg.InputDocument)
+		if !ok || idoc == nil || idoc.ID <= 0 {
+			return tgerr.New(400, "DOCUMENT_INVALID")
+		}
+		mf, err := g.authorizeExistingMediaReuse(ctx, me, "doc", idoc.ID, idoc.AccessHash, true)
+		if err != nil {
+			return err
+		}
+		docKind := inferWelcomeDocMediaKind(mf.MimeType, nil, mf.Kind)
+		if err := g.checkMediaAllowed(ctx, me, docKind); err != nil {
+			return err
+		}
+		payloadMap["media_kind"] = "document"
+		payloadMap["file_id"] = mf.FileID
+		payloadMap["file_name"] = mf.FileName
+		payloadMap["mime_type"] = mf.MimeType
+		payloadMap["size_bytes"] = mf.SizeBytes
+		if mf.Width > 0 {
+			payloadMap["width"] = mf.Width
+		}
+		if mf.Height > 0 {
+			payloadMap["height"] = mf.Height
 		}
 	}
 	return nil
@@ -1195,7 +1259,7 @@ func (g *Gateway) executeMTProtoEditCreator(r *reqCtx, me *models.User, gid stri
 	if err != nil || grp == nil {
 		return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 	}
-	if grp.OwnerUID != me.UID {
+	if !grp.IsActiveOwner(me.UID) {
 		return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 	}
 	if !models.IsAdminRole(me.Role) && g.store.IsGroupBanned(r.ctx, gid, me.UID) {
@@ -1214,7 +1278,7 @@ func (g *Gateway) executeMTProtoEditCreator(r *reqCtx, me *models.User, gid stri
 	if uErr != nil || targetUID == "" {
 		return nil, true, tgerr.New(400, "USER_ID_INVALID")
 	}
-	if targetUID == grp.OwnerUID {
+	if grp.IsActiveOwner(targetUID) {
 		return nil, true, tgerr.New(400, "USER_ID_INVALID")
 	}
 	if !g.store.IsGroupMember(r.ctx, gid, targetUID) || g.store.IsGroupBanned(r.ctx, gid, targetUID) {
@@ -1804,7 +1868,7 @@ func (g *Gateway) buildMTProtoReactionUpdate(ctx context.Context, rp *resolvedPe
 			continue
 		}
 		rc := tg.ReactionCount{
-			Reaction: &tg.ReactionEmoji{Emoticon: emo},
+			Reaction: decodeReactionKeyR27(emo),
 			Count:    len(uids),
 		}
 		for i, u := range uids {
@@ -2796,6 +2860,8 @@ func (g *Gateway) decodeStoredAIChatStyle(raw string) (*tg.InputAiComposeStyle, 
 	}
 	if tl, ok := m["to_lang"].(string); ok && strings.TrimSpace(tl) != "" {
 		st.SetToLang(strings.TrimSpace(tl))
+	} else if tl, ok := m["translate_to_lang"].(string); ok && strings.TrimSpace(tl) != "" {
+		st.SetToLang(strings.TrimSpace(tl))
 	}
 	switch tv := m["tone"].(type) {
 	case string:
@@ -3020,7 +3086,7 @@ func (g *Gateway) checkTakeoutHistoryAllowed(ctx context.Context, me *models.Use
 	return nil
 }
 
-func (g *Gateway) checkTakeoutFileAllowed(ctx context.Context, me *models.User, takeoutID int64, fileSize int64) error {
+func (g *Gateway) checkTakeoutFileAllowed(ctx context.Context, me *models.User, takeoutID int64, goFileID string, fileSize int64) error {
 	if takeoutID == 0 {
 		return nil
 	}
@@ -3036,6 +3102,28 @@ func (g *Gateway) checkTakeoutFileAllowed(ctx context.Context, me *models.User, 
 	}
 	if entry.FileMaxSize > 0 && fileSize > entry.FileMaxSize {
 		return tgerr.New(400, "FILE_TOO_BIG")
+	}
+	if g.store != nil && strings.TrimSpace(goFileID) != "" {
+		// SRV-R31-10: Block burned & active view-once (TTL) media in Takeout file downloads (fail-closed on DB error).
+		if ttlErr := g.checkTTLMediaReuseBlocked(ctx, goFileID); ttlErr != nil {
+			return ttlErr
+		}
+		// SRV-R31-10: Enforce per-chat/group/story ProtectContent in Takeout file downloads (fail-closed on DB error).
+		adminBypass := false
+		if me != nil && models.IsAdminRole(me.Role) {
+			if settings, sErr := g.store.GetSettings(ctx); sErr == nil && settings.AdminBypassFlags {
+				adminBypass = true
+			}
+		}
+		if !adminBypass && me != nil {
+			protected, pErr := g.store.IsMediaFileProtectedForUser(ctx, me.UID, goFileID)
+			if pErr != nil {
+				return tgerr.New(500, "INTERNAL")
+			}
+			if protected {
+				return tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+			}
+		}
 	}
 	return nil
 }
@@ -3148,12 +3236,17 @@ func (g *Gateway) handleAccountFinishTakeoutSession(r *reqCtx) (bin.Encoder, boo
 		return nil, true, err
 	}
 	var clearedIDs []int64
+	var checkKVForID int64
 	g.takeoutMu.Lock()
 	if r.takeoutID != 0 {
-		if e, ok := g.takeoutSessions[r.takeoutID]; ok && e.UID == me.UID {
-			delete(g.takeoutSessions, r.takeoutID)
+		if e, ok := g.takeoutSessions[r.takeoutID]; ok {
+			if e.UID == me.UID {
+				delete(g.takeoutSessions, r.takeoutID)
+				clearedIDs = append(clearedIDs, r.takeoutID)
+			}
+		} else {
+			checkKVForID = r.takeoutID
 		}
-		clearedIDs = append(clearedIDs, r.takeoutID)
 	} else {
 		for id, e := range g.takeoutSessions {
 			if e.UID == me.UID {
@@ -3163,6 +3256,14 @@ func (g *Gateway) handleAccountFinishTakeoutSession(r *reqCtx) (bin.Encoder, boo
 		}
 	}
 	g.takeoutMu.Unlock()
+	if checkKVForID != 0 && g.store != nil {
+		if raw, kErr := g.store.GetSystemKV(r.ctx, takeoutKVKey(checkKVForID)); kErr == nil && strings.TrimSpace(raw) != "" {
+			var persisted takeoutSessionEntry
+			if json.Unmarshal([]byte(raw), &persisted) == nil && persisted.UID == me.UID {
+				clearedIDs = append(clearedIDs, checkKVForID)
+			}
+		}
+	}
 	if g.store != nil {
 		for _, id := range clearedIDs {
 			_ = g.store.SetSystemKV(r.ctx, takeoutKVKey(id), "")
